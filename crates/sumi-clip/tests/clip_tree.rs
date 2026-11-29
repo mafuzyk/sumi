@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clip_core::Image;
 use clip_core::blend;
 use clip_core::write::ClipWriter;
-use sumi_clip::{ImportError, ImportWarning, import};
+use sumi_clip::{ImportWarning, import};
 use sumi_engine::document::{BlendMode, LayerKind};
 
 /// A small `.clip` made for the test: a bottom layer with a mask whose coverage sits in its first
@@ -130,7 +130,7 @@ fn a_clip_layer_tree_keeps_groups_masks_modes_and_pixels() {
 }
 
 #[test]
-fn a_pass_through_group_with_opacity_is_refused_by_name() {
+fn a_pass_through_group_with_opacity_is_approximated_and_named() {
     let dir = std::env::temp_dir().join(format!("sumi-clip-tree-{}-pass", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -138,17 +138,18 @@ fn a_pass_through_group_with_opacity_is_refused_by_name() {
 
     let mut writer = ClipWriter::blank(8, 6).unwrap();
     let group = writer.add_folder(0, "Overlay").unwrap();
-    // `add_folder` writes CSP's pass-through composite; it cannot be kept at half opacity.
+    // `add_folder` writes CSP's pass-through composite; partial opacity approximates as isolated Normal.
     writer.set_layer_attr(group, None, Some(128), None, Some(true)).unwrap();
     writer.save(&path).unwrap();
 
-    match import(&path) {
-        Err(ImportError::Unsupported(message)) => {
-            assert!(message.contains("Overlay"), "the group is named: {message}");
-        }
-        Err(other) => panic!("expected Unsupported, got {other}"),
-        Ok(_) => panic!("a half-opaque pass-through group must not be approximated"),
-    }
+    let imported = import(&path).unwrap();
+    let group = imported.document.layers().iter().find(|layer| layer.name == "Overlay").expect("the group");
+    assert_eq!(group.blend, BlendMode::Normal);
+    assert!((group.opacity - 0.5).abs() < 1e-4, "opacity kept: {}", group.opacity);
+    assert_eq!(
+        imported.warnings,
+        [ImportWarning::GroupPassThroughApproximated { layer: "Overlay".to_owned() }]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -184,7 +185,7 @@ fn a_layer_clipped_to_a_group_is_reported_as_unclipped() {
 }
 
 #[test]
-fn a_glow_blend_mode_is_approximated_and_named() {
+fn a_glow_blend_mode_is_kept_directly_and_unknown_falls_back() {
     let dir = std::env::temp_dir().join(format!("sumi-clip-tree-{}-glow", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -200,25 +201,29 @@ fn a_glow_blend_mode_is_approximated_and_named() {
     let glow = writer.add_raster_layer(bottom, "Glow").unwrap();
     writer.set_layer_attr(glow, None, Some(256), Some(blend::MODE_ADD_GLOW), None).unwrap();
     writer.set_pixels(glow, &Image::filled(8, 6, [200, 100, 50, 255]).data, 8, 6).unwrap();
+    let dodge_glow = writer.add_raster_layer(glow, "DodgeGlow").unwrap();
+    writer.set_layer_attr(dodge_glow, None, Some(256), Some(blend::MODE_COLOR_DODGE_GLOW), None).unwrap();
+    writer.set_pixels(dodge_glow, &Image::filled(8, 6, [120, 80, 40, 255]).data, 8, 6).unwrap();
     writer.save(&path).unwrap();
 
     let imported = import(&path).unwrap();
     let glow_layer = imported.document.layers().iter().find(|layer| layer.name == "Glow").expect("the glow layer");
-    assert_eq!(glow_layer.blend, BlendMode::Add, "the glow mode is approximated by the plain one");
-    assert_eq!(imported.warnings, [ImportWarning::ApproximatedBlend { layer: "Glow".to_owned() }]);
+    assert_eq!(glow_layer.blend, BlendMode::AddGlow, "AddGlow is supported natively");
+    let dodge_layer =
+        imported.document.layers().iter().find(|layer| layer.name == "DodgeGlow").expect("the dodge glow layer");
+    assert_eq!(dodge_layer.blend, BlendMode::ColorDodgeGlow, "ColorDodgeGlow is supported natively");
+    assert!(imported.warnings.is_empty(), "glow modes require no warning: {:?}", imported.warnings);
 
-    // a mode with no counterpart at all still refuses the document
+    // An unknown mode falls back to Normal with ApproximatedBlend rather than aborting migration.
     let unknown_path = dir.join("unknown.clip");
-    let unknown = writer.add_raster_layer(glow, "Unknown").unwrap();
+    let unknown = writer.add_raster_layer(dodge_glow, "Unknown").unwrap();
     writer.set_layer_attr(unknown, None, None, Some(99), None).unwrap();
     writer.save(&unknown_path).unwrap();
-    match import(&unknown_path) {
-        Err(ImportError::Unsupported(message)) => {
-            assert!(message.contains("Unknown"), "the layer is named: {message}");
-        }
-        Err(other) => panic!("expected Unsupported, got {other}"),
-        Ok(_) => panic!("an unknown blend mode must not be approximated"),
-    }
+    let imported = import(&unknown_path).unwrap();
+    let unknown_layer =
+        imported.document.layers().iter().find(|layer| layer.name == "Unknown").expect("the unknown-blend layer");
+    assert_eq!(unknown_layer.blend, BlendMode::Normal);
+    assert_eq!(imported.warnings, [ImportWarning::ApproximatedBlend { layer: "Unknown".to_owned() }]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -287,7 +292,7 @@ fn a_group_mask_that_is_not_painted_is_not_an_error() {
 }
 
 #[test]
-fn a_text_layer_is_refused_by_name() {
+fn a_text_layer_is_rasterized_and_named() {
     let dir = std::env::temp_dir().join(format!("sumi-clip-tree-{}-text", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -298,19 +303,17 @@ fn a_text_layer_is_refused_by_name() {
         .db()
         .query_row("select MainId from Layer where LayerType=1 and LayerFolder&1=0 limit 1", [], |row| row.get(0))
         .unwrap();
-    writer.set_layer_attr(raster, Some("Caption"), None, None, None).unwrap();
+    writer.set_layer_attr(raster, Some("Caption"), Some(256), None, Some(true)).unwrap();
+    writer.set_pixels(raster, &Image::filled(8, 6, [10, 20, 30, 255]).data, 8, 6).unwrap();
     // The blank template has no text column; add the one CSP stores the glyphs in.
     writer.db().execute("alter table Layer add column TextLayerString BLOB", []).unwrap();
     writer.set_text_string(raster, "Caption").unwrap();
     writer.save(&path).unwrap();
 
-    match import(&path) {
-        Err(ImportError::Unsupported(message)) => {
-            assert!(message.contains("Caption"), "the text layer is named: {message}");
-        }
-        Err(other) => panic!("expected Unsupported, got {other}"),
-        Ok(_) => panic!("a .clip text layer's bubble shape must not pass for its text"),
-    }
+    let imported = import(&path).unwrap();
+    let layer = imported.document.layers().iter().find(|layer| layer.name == "Caption").expect("text layer imported");
+    assert_eq!(layer.kind, LayerKind::Paint);
+    assert_eq!(imported.warnings, [ImportWarning::RasterizedText { layer: "Caption".to_owned() }]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -380,19 +383,47 @@ fn a_hidden_clip_mask_with_no_coverage_says_nothing() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// CSP's `LayerLock` bits: the alpha lock and the reference flag are states the engine keeps, the
-/// position lock is not, so it is said rather than dropped.
+/// CSP's `LayerLock` bits: alpha lock, position lock, and reference-layer flag all map to native
+/// engine fields without dropping any of them.
 #[test]
-fn a_clip_lock_flag_is_kept_where_the_engine_has_it_and_said_where_it_has_not() {
+fn a_clip_lock_flags_keep_alpha_position_and_reference() {
     let path = masked("locks", Some((true, true, true)), true);
     let imported = import(&path).unwrap();
     let layer = imported.document.layers().iter().find(|layer| layer.name == "Inked").expect("the paint layer");
     assert!(layer.alpha_lock, "the alpha lock is kept");
+    assert!(layer.locked, "the position lock is kept natively");
     assert!(layer.reference, "the reference-layer flag is kept");
     assert!(
-        imported.warnings.contains(&ImportWarning::StateNotRead { layer: "Inked".to_owned(), what: "position lock" }),
-        "the position lock has no field here, so it is said: {:?}",
+        !imported.warnings.iter().any(|w| matches!(w, ImportWarning::StateNotRead { what: "position lock", .. })),
+        "position lock is kept rather than warned as lost: {:?}",
         imported.warnings
     );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn adjustment_layers_and_painted_group_masks_are_handled_with_warnings() {
+    let dir = std::env::temp_dir().join(format!("sumi-clip-tree-{}-adj", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("adj.clip");
+
+    let mut writer = ClipWriter::blank(8, 6).unwrap();
+    let group = writer.add_folder(0, "MaskedGroup").unwrap();
+    writer.add_folder_mask(group, 8, 6).unwrap();
+    let mut mask = vec![0_u8; 8 * 6 * 4];
+    for px in mask.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0, 0, 0, 255]);
+    }
+    writer.set_mask_pixels(group, &mask, 8, 6).unwrap();
+    let adj = writer.add_raster_layer_in(group, 0, "ToneCurve").unwrap();
+    writer.db().execute("update Layer set LayerType=4098 where MainId=?1", [adj]).unwrap();
+    writer.save(&path).unwrap();
+
+    let imported = import(&path).unwrap();
+    assert!(imported.document.layers().iter().any(|l| l.name == "MaskedGroup" && l.kind == LayerKind::Group));
+    assert!(!imported.document.layers().iter().any(|l| l.name == "ToneCurve"));
+    assert!(imported.warnings.contains(&ImportWarning::GroupMaskNotRead { layer: "MaskedGroup".to_owned() }));
+    assert!(imported.warnings.contains(&ImportWarning::SkippedAdjustment { layer: "ToneCurve".to_owned() }));
+    let _ = std::fs::remove_dir_all(&dir);
 }

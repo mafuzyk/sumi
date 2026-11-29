@@ -19,10 +19,6 @@ pub enum Format {
     Sumi,
     Package,
     Psd,
-    /// CLIP STUDIO PAINT's own document, its layers and masks kept.
-    Clip,
-    /// Krita's own document, its layers and masks kept.
-    Kra,
     Pdf,
     Png,
     Jpeg,
@@ -51,8 +47,6 @@ impl Format {
             Format::Sumi | Format::ModelArtwork => "Sumi (.sumi)",
             Format::Package => "Procreate",
             Format::Psd => "PSD",
-            Format::Clip => "CLIP STUDIO (.clip)",
-            Format::Kra => "Krita (.kra)",
             Format::Pdf | Format::LayersPdf => "PDF",
             Format::Png | Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelRender | Format::ModelTextures => {
                 "PNG"
@@ -75,8 +69,6 @@ impl Format {
             Format::Sumi | Format::ModelArtwork => "sumi",
             Format::Package => "procreate",
             Format::Psd => "psd",
-            Format::Clip => "clip",
-            Format::Kra => "kra",
             Format::Pdf | Format::LayersPdf => "pdf",
             Format::Png | Format::LayerPngs | Format::ChosenLayerPngs | Format::ModelRender | Format::ModelTextures => {
                 "png"
@@ -94,49 +86,6 @@ impl Format {
 /// for an app's data.
 pub fn app_dir() -> PathBuf {
     app_dir_named(if cfg!(any(windows, target_os = "macos")) { "Sumi" } else { "sumi" })
-}
-
-/// What writing the artwork as a native document (`.clip` or `.kra`) would do, as Share's rows
-/// say it before the file is picked.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ClipChanges {
-    /// Every line the writer would say, in its order: none when the format holds the artwork.
-    Kept(Vec<String>),
-    /// The first thing the format cannot hold: the write would be refused instead.
-    Refused(String),
-}
-
-impl ClipChanges {
-    /// What the core's pre-flight answered: its warnings, or the refusal it stopped on.
-    pub(crate) fn of(preflight: Result<Vec<String>, sumi_core::CanvasError>) -> ClipChanges {
-        match preflight {
-            Ok(lines) => ClipChanges::Kept(lines),
-            Err(sumi_core::CanvasError::File { reason }) => ClipChanges::Refused(reason),
-        }
-    }
-
-    /// The one line a row shows: `0 changes`, `N changes`, or what the format refuses.
-    pub(crate) fn line(&self) -> String {
-        match self {
-            ClipChanges::Kept(lines) => match lines.len() {
-                0 => "0 changes".to_owned(),
-                1 => "1 change".to_owned(),
-                count => format!("{count} changes"),
-            },
-            ClipChanges::Refused(refusal) => refusal.clone(),
-        }
-    }
-
-    /// The whole of what the line stands for, for the row's tooltip.
-    pub(crate) fn detail(&self) -> String {
-        match self {
-            ClipChanges::Kept(lines) if lines.is_empty() => {
-                "Nothing the artwork holds is lost in this format.".to_owned()
-            }
-            ClipChanges::Kept(lines) => lines.join("\n"),
-            ClipChanges::Refused(refusal) => refusal.clone(),
-        }
-    }
 }
 
 /// The folder the app used before it was named Sumi.
@@ -624,8 +573,8 @@ fn extension_of(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-/// What a palette's file can be: Swatches, Adobe Swatch Exchange and Photoshop's colour swatches.
-const PALETTE_EXTENSIONS: [&str; 3] = ["swatches", "ase", "aco"];
+/// What a palette's file can be: Swatches, Adobe Swatch Exchange, Photoshop swatches, and CLIP STUDIO PAINT colour sets.
+const PALETTE_EXTENSIONS: [&str; 5] = ["swatches", "ase", "aco", "cls", "pcs"];
 
 /// Same file-type policy for the native picker and the Linux in-window fallback.
 /// A folder remains visible in the in-window picker regardless of its extension.
@@ -987,8 +936,6 @@ pub fn export_to(
             Format::ModelArtwork => session.export_model_artwork(artwork.unwrap_or_default(), at).map(|()| Vec::new()),
             Format::Sumi | Format::Package => session.export_package(at, seed(), time_lapse).map(|()| Vec::new()),
             Format::Psd => session.export_psd(at).map(|()| Vec::new()),
-            Format::Clip => session.export_clip(at, false),
-            Format::Kra => session.export_clip(at, true),
             Format::Pdf => session.export_pdf(at, false, pdf_quality).map(|()| Vec::new()),
             Format::LayersPdf => session.export_pdf(at, true, pdf_quality).map(|()| Vec::new()),
             Format::Png => session.export_png(at).map(|()| Vec::new()),
@@ -1408,8 +1355,6 @@ pub fn write_artwork(
             s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir))).map(|()| Vec::new())
         }
         Format::Psd => s.export_psd(path).map(|()| Vec::new()),
-        Format::Clip => s.export_clip(path, false),
-        Format::Kra => s.export_clip(path, true),
         Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality).map(|()| Vec::new()),
         Format::Tiff => s.export_tiff(path).map(|()| Vec::new()),
         Format::Jpeg => s.export_jpeg(path).map(|()| Vec::new()),
@@ -1512,30 +1457,6 @@ mod tests {
         for (_, args) in other_dialogs("No drawing", "no GPU") {
             assert!(args.iter().any(|a| a.contains("no GPU")), "{args:?}");
         }
-    }
-
-    #[test]
-    fn a_preflight_line_counts_what_a_format_keeps_differently() {
-        let clean = ClipChanges::of(Ok(Vec::new()));
-        assert_eq!(clean.line(), "0 changes");
-        assert!(clean.detail().contains("Nothing the artwork holds"));
-
-        let one = ClipChanges::of(Ok(vec!["the text layer \"Title\" was written as pixels".to_owned()]));
-        assert_eq!(one.line(), "1 change");
-        assert_eq!(one.detail(), "the text layer \"Title\" was written as pixels");
-
-        let two = ClipChanges::of(Ok(vec!["one".to_owned(), "two".to_owned()]));
-        assert_eq!(two.line(), "2 changes");
-        assert_eq!(two.detail(), "one\ntwo");
-    }
-
-    #[test]
-    fn a_refused_preflight_line_is_the_refusal_itself() {
-        let refused = ClipChanges::of(Err(sumi_core::CanvasError::File {
-            reason: "Krita cannot represent the clipping the layer \"Ink\" holds".to_owned(),
-        }));
-        assert_eq!(refused.line(), "Krita cannot represent the clipping the layer \"Ink\" holds");
-        assert_eq!(refused.detail(), refused.line());
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -1735,12 +1656,6 @@ mod tests {
         assert_eq!(Format::Sumi.extension(), "sumi");
         assert_eq!(Format::ModelArtwork.extension(), "sumi");
         assert_eq!(DRAG_FORMATS[0], Format::Sumi);
-        // the native document formats keep the name and extension each app knows them by
-        assert_eq!(Format::Clip.name(), "CLIP STUDIO (.clip)");
-        assert_eq!(Format::Clip.extension(), "clip");
-        assert_eq!(Format::Kra.name(), "Krita (.kra)");
-        assert_eq!(Format::Kra.extension(), "kra");
-        assert!(!Format::Clip.package() && !Format::Kra.package());
     }
 
     #[test]

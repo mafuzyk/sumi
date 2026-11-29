@@ -19,7 +19,7 @@ fn main() {
             );
             for layer in imported.document.layers() {
                 println!(
-                    "  current={:?} id={:?} name={:?} kind={:?} parent={:?} visible={} opacity={:.3} blend={:?} clipped={}",
+                    "  current={:?} id={:?} name={:?} kind={:?} parent={:?} visible={} opacity={:.3} blend={:?} clipped={} locked={} collapsed={}",
                     imported.document.current(),
                     layer.id,
                     layer.name,
@@ -28,7 +28,9 @@ fn main() {
                     layer.visible,
                     layer.opacity,
                     layer.blend,
-                    layer.clipped
+                    layer.clipped,
+                    layer.locked,
+                    layer.collapsed
                 );
             }
             for (id, pixels) in &imported.pixels {

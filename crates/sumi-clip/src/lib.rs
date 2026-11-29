@@ -1,10 +1,9 @@
-//! Reading CLIP STUDIO PAINT (`.clip`) and Krita (`.kra`) documents into a native artwork, and
-//! writing a native artwork back out to either of them.
+//! Reading CLIP STUDIO PAINT (`.clip`) and Krita (`.kra`) documents into a native artwork,
+//! plus importing CLIP STUDIO PAINT colour sets (`.cls` and `.pcs`).
 //!
 //! The parsers live in `clip-core`; this crate maps their layer trees onto the engine's
-//! [`Document`] and pixel buffers, refusing what it would otherwise lose silently. Importing
-//! reads the original file and never writes it; [`export`] writes a new file at a destination of
-//! its own, and never reads the document an import came from.
+//! [`Document`] and pixel buffers, reporting what it cannot preserve natively instead of dropping
+//! it silently. Importing only reads the original file and never writes it.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,11 +14,10 @@ use clip_core::model::CanvasUnit;
 use clip_core::{ClipFile, Image, Layer as ClipLayer, layer_mask, layer_surface};
 use sumi_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind, canvas_edge_most, layer_cap_for};
 
-pub mod export;
-
-pub use export::{ExportError, ExportFormat, ExportWarning, export, preflight_export};
-
+pub mod palettes;
 mod preflight;
+
+pub use palettes::{ImportedPalette, PaletteImportError, import_palettes, import_palettes_bytes};
 
 /// CLIP STUDIO PAINT's `LayerLock` bits: 1 is the alpha lock, 2 the position lock and 16 the
 /// reference-layer flag. The first and last name states the engine keeps; a layer's other bits name
@@ -46,13 +44,24 @@ pub enum ImportWarning {
     RasterizedText { layer: String },
     /// A vector layer was imported as its painted pixels: the strokes are no longer editable.
     RasterizedVector { layer: String },
+    /// A frame border layer was imported without its live vector border/cutout.
+    RasterizedFrame { layer: String },
     /// A clone layer was imported as its painted pixels: it no longer follows its source.
     RasterizedClone { layer: String },
+    /// An adjustment layer is not supported natively yet and was skipped.
+    SkippedAdjustment { layer: String },
+    /// A layer type with no paint pixels here was skipped.
+    SkippedLayer { layer: String },
     /// The file clips a layer where the native document cannot: it was imported unclipped.
     Unclipped { layer: String },
     /// The file's group is isolated, which the native document cannot keep: its rendering is
     /// pass-through, where the file's is not.
     GroupIsolationLost { layer: String },
+    /// A pass-through group with partial opacity or non-normal blend was approximated as an
+    /// isolated group.
+    GroupPassThroughApproximated { layer: String },
+    /// A group's mask cannot be kept natively yet: the group was imported without its mask.
+    GroupMaskNotRead { layer: String },
     /// The layer's blend mode has no exact counterpart here: the closest one was used.
     ApproximatedBlend { layer: String },
     /// The paper layer held more than one colour: the canvas's background is the paper's colour
@@ -80,14 +89,32 @@ impl ImportWarning {
             ImportWarning::RasterizedVector { layer } => {
                 format!("the vector layer {layer:?} was imported as pixels and is no longer editable")
             }
+            ImportWarning::RasterizedFrame { layer } => {
+                format!("the frame border layer {layer:?} was imported without its live frame geometry")
+            }
             ImportWarning::RasterizedClone { layer } => {
                 format!("the clone layer {layer:?} was imported as pixels and no longer follows its source")
+            }
+            ImportWarning::SkippedAdjustment { layer } => {
+                format!("the adjustment layer {layer:?} is not supported yet and was skipped")
+            }
+            ImportWarning::SkippedLayer { layer } => {
+                format!("the layer {layer:?} is of a type not supported yet and was skipped")
             }
             ImportWarning::Unclipped { layer } => {
                 format!("the layer {layer:?} is clipped in the file but cannot be clipped here; imported unclipped")
             }
             ImportWarning::GroupIsolationLost { layer } => {
                 format!("the group {layer:?} is isolated in the file; it was imported as a pass-through group")
+            }
+            ImportWarning::GroupPassThroughApproximated { layer } => {
+                format!(
+                    "the pass-through group {layer:?} could not pass through with its blend or opacity; \
+                     imported as a normal group"
+                )
+            }
+            ImportWarning::GroupMaskNotRead { layer } => {
+                format!("the mask of the group {layer:?} is not supported yet; the group was imported without it")
             }
             ImportWarning::ApproximatedBlend { layer } => {
                 format!("the blend mode of the layer {layer:?} has no exact counterpart here: the closest one was used")
@@ -251,19 +278,27 @@ fn clip_nodes(
             continue;
         }
         if source.is_paper() {
-            if building.paper.replace(source.main_id).is_some() {
-                return Err(ImportError::Unsupported("the document has more than one paper layer".to_owned()));
+            if building.paper.is_none() {
+                building.paper = Some(source.main_id);
+                continue;
             }
+            // Extra paper layers become plain paint layers so nothing is refused or lost.
+            let id = building.id();
+            building.ids.insert(source.main_id, id);
+            building.layers.push(native_layer(id, source, parent, &mut building.warnings));
+            building.pixel_room()?;
+            building.pixels.push((id, clip_pixels(file, source, width, height, path)?));
+            building.painted += 1;
             continue;
         }
         if source.is_folder() {
-            // The engine has no group mask: attenuating everything a group holds cannot be kept.
-            // A mask CSP does not paint (its visibility bit clear) attenuates nothing.
-            if source.mask_mipmap != 0 && source.visibility & 2 != 0 {
-                return Err(ImportError::Unsupported(format!(
-                    "the mask of the group {:?} is not read yet",
-                    source.name
-                )));
+            // The engine has no group mask: warn when a visible painted mask is present, then still
+            // import the group and all of its children.
+            if source.mask_mipmap != 0 && source.visibility & 2 != 0 && clip_mask_painted(file, source) {
+                building.warnings.push(ImportWarning::GroupMaskNotRead { layer: source.name.clone() });
+            }
+            if source.special_render_type == 14 {
+                building.warnings.push(ImportWarning::RasterizedFrame { layer: source.name.clone() });
             }
             // The engine can only clip a paint layer: a clipped group's clip is lost, said here.
             if source.clip != 0 {
@@ -277,19 +312,20 @@ fn clip_nodes(
             let id = building.id();
             building.ids.insert(source.main_id, id);
             clip_nodes(file, &file.children(source.main_id), Some(id), width, height, path, building)?;
-            building.layers.push(clip_group(source, id, parent, &mut building.warnings)?);
+            building.layers.push(clip_group(source, id, parent, &mut building.warnings));
             continue;
         }
         if source.is_adjustment() {
-            return Err(ImportError::Unsupported(format!("the adjustment layer {:?} is not read yet", source.name)));
+            building.warnings.push(ImportWarning::SkippedAdjustment { layer: source.name.clone() });
+            continue;
         }
         if source.special_render_type == 14 {
-            return Err(ImportError::Unsupported(format!("the frame border layer {:?} is not read yet", source.name)));
+            building.warnings.push(ImportWarning::RasterizedFrame { layer: source.name.clone() });
         }
-        // A `.clip` text layer's surface is only its bubble shape: the glyphs stay in
-        // `TextLayerString`, so importing the pixels would lose the text.
+        // A `.clip` text layer's surface may hold only a balloon shape while glyphs stay in
+        // `TextLayerString`; import its surface if present and report the loss clearly.
         if file.has_text_layer(source.main_id) {
-            return Err(ImportError::Unsupported(format!("the text layer {:?} is not read yet", source.name)));
+            building.warnings.push(ImportWarning::RasterizedText { layer: source.name.clone() });
         }
         if !file.vector_objects(source.main_id).map_err(|e| unreadable(path, &e))?.is_empty() {
             building.warnings.push(ImportWarning::RasterizedVector { layer: source.name.clone() });
@@ -300,7 +336,7 @@ fn clip_nodes(
         if source.clip != 0 {
             building.clipped.push((id, source.name.clone()));
         }
-        building.layers.push(native_layer(id, source, parent, &mut building.warnings)?);
+        building.layers.push(native_layer(id, source, parent, &mut building.warnings));
         building.pixel_room()?;
         building.pixels.push((id, clip_pixels(file, source, width, height, path)?));
         building.painted += 1;
@@ -365,13 +401,19 @@ fn import_kra(path: &Path) -> Result<ImportedArtwork, ImportError> {
         next_id: 1,
         painted: 0,
         cap: layer_cap_for(width, height),
+        clipped: Vec::new(),
     };
-    kra_nodes(&file, &file.root_children, None, &mut building)?;
+    kra_nodes(&file, &file.root_children, None, &expected.meta, &mut building)?;
 
-    let Building { layers, mut pixels, warnings, .. } = building;
+    let Building { layers, mut pixels, mut warnings, clipped, .. } = building;
     // the topmost paint layer is the one a file opens on
     let current = layers.iter().rev().find(|layer| layer.kind == LayerKind::Paint).map_or(LayerId(1), |layer| layer.id);
     let mut document = Document::from_layers(width, height, layers, current);
+    for (id, name) in clipped {
+        if document.layer(id).is_some_and(|layer| !layer.clipped) {
+            warnings.push(ImportWarning::Unclipped { layer: name });
+        }
+    }
     document.dpi = file.ppi.clamp(1.0, 9999.0) as f32;
     // a `.kra` has no paper layer: nothing is painted behind the layers
     document.background_visible = false;
@@ -395,6 +437,8 @@ struct Building {
     painted: usize,
     /// The canvas's layer cap, fixed before the walk: see [`Building::pixel_room`].
     cap: usize,
+    /// Paint layers that asked to clip (`inheritalpha`), checked after `Document::from_layers`.
+    clipped: Vec<(LayerId, String)>,
 }
 
 impl Building {
@@ -421,6 +465,7 @@ fn kra_nodes(
     file: &KraDocument,
     nodes: &[KraNode],
     parent: Option<LayerId>,
+    meta_map: &HashMap<String, preflight::LayerMeta>,
     building: &mut Building,
 ) -> Result<(), ImportError> {
     for node in nodes {
@@ -432,11 +477,18 @@ fn kra_nodes(
                     )));
                 };
                 let id = building.id();
-                kra_nodes(file, &folder.children, Some(id), building)?;
+                kra_nodes(file, &folder.children, Some(id), meta_map, building)?;
                 let mut layer = plain_layer(id, folder.name.clone(), LayerKind::Group, parent);
                 layer.visible = folder.visible;
                 layer.opacity = folder.opacity as f32;
                 layer.blend = blend_mode(folder.blend_mode, &folder.name, &mut building.warnings)?;
+                if let Some(meta) = meta_map.get(&folder.filename) {
+                    layer.locked = meta.locked;
+                    layer.collapsed = meta.collapsed;
+                    if meta.clipped {
+                        building.warnings.push(ImportWarning::Unclipped { layer: folder.name.clone() });
+                    }
+                }
                 building.layers.push(layer);
             }
             KraNode::Layer(index) => {
@@ -445,33 +497,35 @@ fn kra_nodes(
                         "the document's layer tree names layer {index}, which it does not hold"
                     )));
                 };
-                kra_layer(file, source, parent, building)?;
+                kra_layer(file, source, parent, meta_map, building)?;
             }
         }
     }
     Ok(())
 }
 
-/// One paint layer (clone and vector layers included, as their resolved pixels) and its mask.
+/// One paint layer (clone, vector and cached non-paint layers included) and its mask.
 fn kra_layer(
     file: &KraDocument,
     source: &KraLayer,
     parent: Option<LayerId>,
+    meta_map: &HashMap<String, preflight::LayerMeta>,
     building: &mut Building,
 ) -> Result<(), ImportError> {
+    let meta = meta_map.get(&source.filename).copied().unwrap_or_default();
     let painted = source.data_path.is_some();
     if !painted && source.clone_from.is_none() && !has_coverage(&source.image) {
-        return Err(ImportError::Unsupported(format!(
-            "the layer {:?} has no paint data and no pixels: generator, filter and file layers are not read",
-            source.name
-        )));
+        building.warnings.push(ImportWarning::SkippedLayer { layer: source.name.clone() });
+        return Ok(());
     }
     if !painted {
-        // the reader resolved a vector or clone layer into pixels: nothing of it stays editable
+        // the reader resolved a vector, clone or cached layer into pixels: nothing stays editable
         let warning = if source.clone_from.is_some() {
             ImportWarning::RasterizedClone { layer: source.name.clone() }
-        } else {
+        } else if meta.is_shape {
             ImportWarning::RasterizedVector { layer: source.name.clone() }
+        } else {
+            ImportWarning::StateNotRead { layer: source.name.clone(), what: "rasterized non-paint layer" }
         };
         building.warnings.push(warning);
     }
@@ -480,7 +534,13 @@ fn kra_layer(
     layer.visible = source.own_visible;
     layer.opacity = source.own_opacity as f32;
     layer.blend = blend_mode(source.blend_mode, &source.name, &mut building.warnings)?;
+    layer.locked = meta.locked;
+    layer.collapsed = meta.collapsed;
+    layer.clipped = meta.clipped;
     let id = layer.id;
+    if meta.clipped {
+        building.clipped.push((id, source.name.clone()));
+    }
     building.layers.push(layer);
     building.pixel_room()?;
     building.pixels.push((id, place(&source.image, (0, 0), file.width, file.height)));
@@ -491,7 +551,7 @@ fn kra_layer(
         building.pixel_room()?;
         let mask_id = building.id();
         building.layers.push(plain_layer(mask_id, "Mask".to_owned(), LayerKind::Mask, Some(id)));
-        building.pixels.push((mask_id, coverage(mask, file.width, file.height)));
+        building.pixels.push((mask_id, coverage(mask, meta.mask_offset, file.width, file.height)));
         building.painted += 1;
     }
     Ok(())
@@ -524,13 +584,27 @@ fn has_coverage(image: &Image) -> bool {
     image.data.chunks_exact(4).any(|px| px.get(3).is_some_and(|alpha| *alpha != 0))
 }
 
-/// A transparency mask's coverage as an opaque grey layer: the coverage in every channel.
-fn coverage(image: &Image, width: u32, height: u32) -> Vec<u8> {
+/// A transparency mask's coverage as an opaque grey layer on the canvas: every channel the
+/// coverage, alpha 255, shifted by `offset` (`maindoc.xml`'s mask `x`, `y`) and clipped to it.
+fn coverage(image: &Image, offset: (i64, i64), width: u32, height: u32) -> Vec<u8> {
     let mut out = vec![0_u8; width as usize * height as usize * 4];
+    for dst in out.chunks_exact_mut(4) {
+        if let Some(alpha) = dst.get_mut(3) {
+            *alpha = 255;
+        }
+    }
+    if image.width == 0 || image.height == 0 {
+        return out;
+    }
     for (index, px) in image.data.chunks_exact(4).enumerate() {
         let Some(alpha) = px.get(3).copied() else { continue };
-        let at = index * 4;
-        let Some(dst) = out.get_mut(at..at + 4) else { break };
+        let x = offset.0 + (index % image.width as usize) as i64;
+        let y = offset.1 + (index / image.width as usize) as i64;
+        if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+            continue;
+        }
+        let at = ((y as u32 * width + x as u32) * 4) as usize;
+        let Some(dst) = out.get_mut(at..at + 4) else { continue };
         dst.copy_from_slice(&[alpha, alpha, alpha, 255]);
     }
     out
@@ -563,26 +637,24 @@ fn native_layer(
     source: &ClipLayer,
     parent: Option<LayerId>,
     warnings: &mut Vec<ImportWarning>,
-) -> Result<Layer, ImportError> {
+) -> Layer {
     let mut layer = plain_layer(id, source.name.clone(), LayerKind::Paint, parent);
     layer.visible = source.is_visible();
     layer.opacity = source.alpha();
-    layer.blend = blend_mode(source.composite, &source.name, warnings)?;
+    layer.blend = clip_blend_mode(source.composite, &source.name, warnings);
     layer.clipped = source.clip != 0;
     keep_lock_flags(&mut layer, source, warnings);
-    Ok(layer)
+    layer
 }
 
 /// CSP's `LayerLock` bit field as the engine's own layer state.
 ///
-/// The alpha lock and the reference-layer flag name states this app keeps, so they are mapped; the
-/// position lock and any bit beyond these three have no field here, and are said rather than dropped.
+/// The alpha lock, position lock and reference-layer flag all map to engine fields; any bit
+/// beyond these three has no field here, and is reported rather than dropped.
 fn keep_lock_flags(layer: &mut Layer, source: &ClipLayer, warnings: &mut Vec<ImportWarning>) {
     layer.alpha_lock = (source.lock_flags & LOCK_ALPHA) != 0;
+    layer.locked = (source.lock_flags & LOCK_POSITION) != 0;
     layer.reference = (source.lock_flags & LOCK_REFERENCE) != 0;
-    if (source.lock_flags & LOCK_POSITION) != 0 {
-        warnings.push(ImportWarning::StateNotRead { layer: source.name.clone(), what: "position lock" });
-    }
     if (source.lock_flags & !(LOCK_ALPHA | LOCK_POSITION | LOCK_REFERENCE)) != 0 {
         warnings.push(ImportWarning::StateNotRead { layer: source.name.clone(), what: "unrecognised lock flag" });
     }
@@ -611,39 +683,33 @@ fn clip_isolation_matters(file: &ClipFile, group: &ClipLayer) -> bool {
     })
 }
 
-/// A CSP group as the engine's: pass-through composites as normal only when the group is fully
-/// opaque, which is the case the engine's pass-through reproduces exactly.
+/// A CSP group as the engine's: pass-through composites as normal; partial opacity on pass-through
+/// is reported and approximated as an isolated Normal group.
 fn clip_group(
     source: &ClipLayer,
     id: LayerId,
     parent: Option<LayerId>,
     warnings: &mut Vec<ImportWarning>,
-) -> Result<Layer, ImportError> {
+) -> Layer {
     let blend = if source.composite == blend::MODE_PASS_THROUGH {
-        if source.alpha() >= 1.0 {
-            BlendMode::Normal
-        } else {
-            return Err(ImportError::Unsupported(format!(
-                "the group {:?} passes through at opacity {}, which has no counterpart here",
-                source.name,
-                source.alpha()
-            )));
+        if source.alpha() < 1.0 {
+            warnings.push(ImportWarning::GroupPassThroughApproximated { layer: source.name.clone() });
         }
+        BlendMode::Normal
     } else {
-        blend_mode(source.composite, &source.name, warnings)?
+        clip_blend_mode(source.composite, &source.name, warnings)
     };
     let mut layer = plain_layer(id, source.name.clone(), LayerKind::Group, parent);
     layer.visible = source.is_visible();
     layer.opacity = source.alpha();
     layer.blend = blend;
     keep_lock_flags(&mut layer, source, warnings);
-    Ok(layer)
+    layer
 }
 
-/// A layer's composite mode (CSP's or Krita's) as the engine's, refusing the ones it has no exact
-/// counterpart for; a glow mode is approximated by the plain one, and said so.
-fn blend_mode(composite: i64, layer: &str, warnings: &mut Vec<ImportWarning>) -> Result<BlendMode, ImportError> {
-    Ok(match composite {
+/// A CSP composite mode as the engine's; unknown modes fall back to `Normal` with a warning.
+fn clip_blend_mode(composite: i64, layer: &str, warnings: &mut Vec<ImportWarning>) -> BlendMode {
+    match composite {
         blend::MODE_NORMAL => BlendMode::Normal,
         blend::MODE_MULTIPLY => BlendMode::Multiply,
         blend::MODE_DARKEN => BlendMode::Darken,
@@ -654,15 +720,9 @@ fn blend_mode(composite: i64, layer: &str, warnings: &mut Vec<ImportWarning>) ->
         blend::MODE_LIGHTEN => BlendMode::Lighten,
         blend::MODE_SCREEN => BlendMode::Screen,
         blend::MODE_COLOR_DODGE => BlendMode::ColorDodge,
-        blend::MODE_COLOR_DODGE_GLOW => {
-            warnings.push(ImportWarning::ApproximatedBlend { layer: layer.to_owned() });
-            BlendMode::ColorDodge
-        }
+        blend::MODE_COLOR_DODGE_GLOW => BlendMode::ColorDodgeGlow,
         blend::MODE_ADD => BlendMode::Add,
-        blend::MODE_ADD_GLOW => {
-            warnings.push(ImportWarning::ApproximatedBlend { layer: layer.to_owned() });
-            BlendMode::Add
-        }
+        blend::MODE_ADD_GLOW => BlendMode::AddGlow,
         blend::MODE_LIGHTER_COLOR => BlendMode::LighterColor,
         blend::MODE_OVERLAY => BlendMode::Overlay,
         blend::MODE_SOFT_LIGHT => BlendMode::SoftLight,
@@ -678,12 +738,17 @@ fn blend_mode(composite: i64, layer: &str, warnings: &mut Vec<ImportWarning>) ->
         blend::MODE_COLOR => BlendMode::Color,
         blend::MODE_LUMINOSITY => BlendMode::Luminosity,
         blend::MODE_DIVIDE => BlendMode::Divide,
-        other => {
-            return Err(ImportError::Unsupported(format!(
-                "the blend mode {other} of the layer {layer:?} has no exact counterpart here"
-            )));
+        _ => {
+            warnings.push(ImportWarning::ApproximatedBlend { layer: layer.to_owned() });
+            BlendMode::Normal
         }
-    })
+    }
+}
+
+/// A `.kra` composite mode (mapped by `clip-core`) as the engine's; glow variants map directly
+/// and unrecognised modes fall back to `Normal` with a warning.
+fn blend_mode(composite: i64, layer: &str, warnings: &mut Vec<ImportWarning>) -> Result<BlendMode, ImportError> {
+    Ok(clip_blend_mode(composite, layer, warnings))
 }
 
 /// A layer's pixels on the canvas, premultiplied as the engine keeps them.

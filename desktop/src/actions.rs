@@ -4,7 +4,6 @@
 //! come do. Share writes the artwork to a file.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Align2, Color32, Id, Order, Painter, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
@@ -14,7 +13,7 @@ use sumi_core::{
 };
 
 use crate::animated_export::Animated;
-use crate::files::{ClipChanges, Format};
+use crate::files::Format;
 use crate::icons;
 use crate::look::{Look, Themed, Weight, argb, cubic_bezier, highlight, mix, pc, text, wrapped};
 use crate::menu::{Glass, Menu};
@@ -38,8 +37,6 @@ const CHOICE_MENU: Glass =
     Glass { fill: Themed(0xFF5A5C5B, 0xFFF0F0F0), edge: Some(0x33FFFFFF), frost: false, corner: 26.0, shadow: false };
 const RADIO_RING: Themed = Themed(0xFF606060, 0xFFB0B0B0);
 const ROW_HEIGHT: f32 = 44.0;
-/// The line under a row that says what a format cannot hold.
-const NOTE_HEIGHT: f32 = 22.0;
 const CHOICE_HEIGHT: f32 = 42.0;
 const SLIDE_HEIGHT: f32 = 63.0;
 const GROUP_GAP: f32 = 20.0;
@@ -157,9 +154,6 @@ enum Row {
     Switch(&'static str, bool, Option<Act>),
     /// A slider row this tall: its name, the value as shown, where it is (0..1), and what it sets.
     Slide(&'static str, String, f32, f32, Slid),
-    /// A line under the row it belongs to, saying what a format would keep differently (its whole
-    /// in a tooltip); it does nothing when tapped.
-    Note(String, String),
     Heading(&'static str),
 }
 
@@ -167,7 +161,6 @@ impl Row {
     fn height(&self) -> f32 {
         match self {
             Row::Heading(_) => HEADING_HEIGHT,
-            Row::Note(..) => NOTE_HEIGHT,
             Row::Slide(.., tall, _) => *tall,
             _ => ROW_HEIGHT,
         }
@@ -175,17 +168,9 @@ impl Row {
 }
 
 /// Whether a line goes between the rows `above` and `below`: none between two sliders (they read
-/// as one bar), none against a note (it belongs to the row above it), and none against a heading
-/// (its band sits over the group, not in it).
+/// as one bar), and none against a heading (its band sits over the group, not in it).
 fn lined(above: &Row, below: &Row) -> bool {
-    !matches!(
-        (above, below),
-        (Row::Slide(..), Row::Slide(..))
-            | (Row::Note(..), _)
-            | (_, Row::Note(..))
-            | (Row::Heading(_), _)
-            | (_, Row::Heading(_))
-    )
+    !matches!((above, below), (Row::Slide(..), Row::Slide(..)) | (Row::Heading(_), _) | (_, Row::Heading(_)))
 }
 
 /// The groups of a model's tab `tab` (Add, Canvas, Share or 3D).
@@ -291,9 +276,6 @@ pub struct Showing {
     pub svg: bool,
     /// What Share Image calls the files plugins make of the artwork's layers of kinds they add.
     pub plugin_exports: Vec<String>,
-    /// What writing the artwork as a `.clip` or a `.kra` would cost, said under their rows.
-    pub clip: ClipChanges,
-    pub kra: ClipChanges,
 }
 
 /// `label` for as long as the app runs, each once: a row's words are kept so.
@@ -363,11 +345,6 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 Button("Sumi (.sumi)", None, Some(Act::Share(Format::Sumi))),
                 Button("Procreate", None, Some(Act::Share(Format::Package))),
                 Button("PSD", None, Some(Act::Share(Format::Psd))),
-                Button("CLIP STUDIO (.clip)", None, Some(Act::Share(Format::Clip))),
-                // the writer's own pre-flight, under the format it is about
-                Row::Note(showing.clip.line(), showing.clip.detail()),
-                Button("Krita (.kra)", None, Some(Act::Share(Format::Kra))),
-                Row::Note(showing.kra.line(), showing.kra.detail()),
                 Button("PDF", None, Some(Act::Share(Format::Pdf))),
                 Button("JPEG", None, Some(Act::Share(Format::Jpeg))),
                 Button("PNG", None, Some(Act::Share(Format::Png))),
@@ -1605,16 +1582,6 @@ fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Opti
                     tapped = Some(Tapped::Slid(*which, at));
                 }
             }
-            Row::Note(line, detail) => {
-                let ink = argb(ACTIONS_DISABLED);
-                let galley = one_line(ui, line, 13.0, Weight::Regular, ink, cell.width() - 32.0);
-                let at = pos2(cell.left() + 16.0, cell.center().y - galley.size().y / 2.0);
-                ui.painter().galley(at, galley, ink);
-                let response = ui.interact(cell, ui.scope_id().with(("note", g, i)), Sense::hover());
-                if !detail.is_empty() {
-                    let _ = response.on_hover_text(detail.as_str());
-                }
-            }
             Row::Heading(_) => {}
         }
         y += row.height();
@@ -1718,21 +1685,6 @@ fn private_row(
 fn group_height_of(rows: &[&Row]) -> f32 {
     rows.iter().map(|r| r.height()).sum::<f32>()
         + rows.windows(2).filter(|pair| matches!(pair, [above, below] if lined(above, below))).count() as f32
-}
-
-/// `line` laid out on one line no wider than `width`, its end an ellipsis when it does not fit.
-fn one_line(ui: &Ui, line: &str, size: f32, weight: Weight, colour: Color32, width: f32) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    let format = egui::TextFormat { font_id: weight.font(size), color: colour, ..Default::default() };
-    job.append(line, 0.0, format);
-    let wrap = egui::text::TextWrapping {
-        max_width: width,
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('\u{2026}'),
-    };
-    job.wrap = wrap;
-    ui.painter().layout_job(job)
 }
 
 /// A slider row at `cell`: the name and value on top, the bar under them, blue up to a small white
@@ -2197,8 +2149,6 @@ mod tests {
             paint_through: false,
             svg: false,
             plugin_exports: Vec::new(),
-            clip: ClipChanges::Kept(Vec::new()),
-            kra: ClipChanges::Kept(Vec::new()),
         };
         let prefs = Prefs::default();
         let image_rows = groups(2, &showing, &prefs);
@@ -2208,18 +2158,11 @@ mod tests {
                 .flatten()
                 .any(|row| matches!(row, Row::Button("Sumi (.sumi)", None, Some(Act::Share(Format::Sumi)))))
         );
-        // the native document formats sit beside the PSD in the same list
         assert!(
-            image_rows
+            !image_rows
                 .iter()
                 .flatten()
-                .any(|row| matches!(row, Row::Button("CLIP STUDIO (.clip)", None, Some(Act::Share(Format::Clip)))))
-        );
-        assert!(
-            image_rows
-                .iter()
-                .flatten()
-                .any(|row| matches!(row, Row::Button("Krita (.kra)", None, Some(Act::Share(Format::Kra)))))
+                .any(|row| matches!(row, Row::Button("CLIP STUDIO (.clip)" | "Krita (.kra)", ..)))
         );
         let model_rows = model_groups(2, &showing);
         assert!(
@@ -2228,51 +2171,5 @@ mod tests {
                 .flatten()
                 .any(|row| matches!(row, Row::Button("Sumi (.sumi)", None, Some(Act::Share(Format::ModelArtwork)))))
         );
-    }
-
-    #[test]
-    fn share_native_format_rows_say_their_preflight_under_them() {
-        let showing = Showing {
-            can_paste: false,
-            animation: false,
-            pages: false,
-            time_lapse: false,
-            time_lapse_recorded: false,
-            reference: false,
-            guide: false,
-            side_bar: false,
-            model: false,
-            model_flat: false,
-            paint_through: false,
-            svg: false,
-            plugin_exports: Vec::new(),
-            clip: ClipChanges::Kept(vec!["the text layer \"Title\" was written as pixels".to_owned()]),
-            kra: ClipChanges::Refused("Krita cannot hold a 0 by 0 pixel canvas".to_owned()),
-        };
-        let prefs = Prefs::default();
-        let image_rows = groups(2, &showing, &prefs);
-        let share = &image_rows[0];
-        let rows: Vec<&Row> = share.iter().collect();
-        let note_under = |label: &str| -> Option<String> {
-            let at = rows.iter().position(|row| matches!(row, Row::Button(name, _, _) if *name == label))?;
-            match rows.get(at + 1)? {
-                Row::Note(line, _) => Some(line.clone()),
-                _ => None,
-            }
-        };
-        assert_eq!(note_under("CLIP STUDIO (.clip)").as_deref(), Some("1 change"));
-        assert_eq!(
-            note_under("Krita (.kra)").as_deref(),
-            Some("Krita cannot hold a 0 by 0 pixel canvas"),
-            "a refusal takes the line, so the row says why nothing would be written"
-        );
-        // the row is still a tap away: the line sits beside it, not over it
-        assert!(
-            rows.iter()
-                .any(|row| matches!(row, Row::Button("CLIP STUDIO (.clip)", None, Some(Act::Share(Format::Clip)))))
-        );
-        // the panel's height comes from the rows it draws, so the two lines cannot be cut off
-        assert_eq!(group_height(share), group_height_of(&rows));
-        assert_eq!(share.iter().filter(|row| matches!(row, Row::Note(..))).count(), 2);
     }
 }

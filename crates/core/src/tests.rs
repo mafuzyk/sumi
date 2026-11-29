@@ -773,7 +773,7 @@ fn merge_duplicate_blend_and_locks() {
     assert_eq!(s.layers().len(), 2);
     assert!(s.set_layer_blend(copy, sumi_engine::document::BlendMode::Multiply.id()));
     assert!(!s.set_layer_blend(copy, 999));
-    assert_eq!(crate::layers::blend_modes().len(), 27);
+    assert_eq!(crate::layers::blend_modes().len(), 29);
     assert!(s.merge_down(copy));
     assert_eq!(s.layers().len(), 1);
     // red multiplied by red is still red
@@ -1524,26 +1524,6 @@ fn a_layer_whose_file_cannot_be_read_is_never_saved_over_and_is_kept_aside_once_
 fn straight_alpha_undoes_premultiplying() {
     let px = crate::project::straight_alpha(&[64, 32, 0, 128, 0, 0, 0, 0, 255, 255, 255, 255]);
     assert_eq!(px, vec![128, 64, 0, 128, 0, 0, 0, 0, 255, 255, 255, 255]);
-}
-
-#[test]
-fn premultiplying_a_layer_for_an_export_rounds_exactly_and_clears_zero_alpha() {
-    // half opaque, opaque and fully transparent pixels
-    assert_eq!(
-        crate::project::premultiply_alpha(&[128, 64, 0, 128, 255, 254, 0, 255, 200, 100, 50, 0]),
-        vec![64, 32, 0, 128, 255, 254, 0, 255, 0, 0, 0, 0]
-    );
-    // the rounding goes to the nearer byte: (2 * 128 + 127) / 255 = 1, (3 * 128 + 127) / 255 = 2
-    assert_eq!(crate::project::premultiply_alpha(&[1, 2, 3, 128]), vec![1, 1, 2, 128]);
-    // a=255 keeps its channels, a=0 gives nothing at all
-    let all: Vec<u8> = (0..=255u8).flat_map(|g| [g, g, g, 255]).collect();
-    assert_eq!(crate::project::premultiply_alpha(&all), all);
-}
-
-#[test]
-fn a_mask_grows_to_the_opaque_grey_an_export_takes() {
-    assert_eq!(crate::project::mask_rgba(&[0, 128, 255]), vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]);
-    assert_eq!(crate::project::mask_rgba(&[]), Vec::<u8>::new());
 }
 
 #[test]
@@ -8832,8 +8812,12 @@ fn a_mixed_artwork_through_a_layered_package_comes_back_the_same() {
 #[test]
 fn a_mixed_artwork_through_a_psd_comes_back_the_same() {
     use sumi_engine::document::BlendMode;
-    // every mode the format names as it is (shade is written as darken)
-    let modes: Vec<u32> = BlendMode::ALL.iter().filter(|m| **m != BlendMode::Shade).map(|m| m.id()).collect();
+    // every mode the format names as it is (shade is written as darken; glow modes map to base)
+    let modes: Vec<u32> = BlendMode::ALL
+        .iter()
+        .filter(|m| !matches!(**m, BlendMode::Shade | BlendMode::ColorDodgeGlow | BlendMode::AddGlow))
+        .map(|m| m.id())
+        .collect();
     for seed in [9u32, 44] {
         let Some(s) = session(96, 96) else { return };
         s.set_brush_size(0.3);

@@ -125,17 +125,35 @@ impl Palettes {
         });
     }
 
-    /// A palette file (ours, or another program's colour swatch or swatch exchange file) added at
-    /// the end; false if it isn't one.
+    /// A palette file (ours, another program's colour swatch/exchange file, or a CSP `.cls`/`.pcs`
+    /// colour set, split across 30-swatch pages when larger) added at the end; false if it isn't
+    /// one.
     pub fn import_file(&self, bytes: Vec<u8>, file_name: Option<String>) -> bool {
-        let read = palette::read_swatches(&bytes).or_else(|| palette::read_other(&bytes, file_name.as_deref()));
-        match read {
-            Some(p) => {
-                self.change(|list, _| list.push(p));
-                true
-            }
-            None => false,
+        if let Some(p) = palette::read_swatches(&bytes).or_else(|| palette::read_other(&bytes, file_name.as_deref())) {
+            self.change(|list, _| list.push(p));
+            return true;
         }
+        let Ok(imported) = sumi_clip::import_palettes_bytes(&bytes, file_name.as_deref()) else {
+            return false;
+        };
+        if imported.is_empty() {
+            return false;
+        }
+        self.change(|list, _| {
+            for set in imported {
+                let chunks: Vec<&[u32]> = set.colors.chunks(palette::SLOTS).collect();
+                let total = chunks.len();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let name = if total == 1 {
+                        set.name.clone()
+                    } else {
+                        format!("{} ({}/{})", set.name, idx + 1, total)
+                    };
+                    list.push(Palette::new(name, chunk.iter().copied().map(Some)));
+                }
+            }
+        });
+        true
     }
 
     /// Palette `index` as a swatches file, to share.
@@ -346,5 +364,30 @@ mod tests {
         assert_eq!(colour_name(0x0000FF), "Blue");
         assert_eq!(colour_name(0xA0C8FF), "Light Sky Blue");
         assert_eq!(colour_name(0x8C7A7A), "Grayish Red");
+    }
+
+    #[test]
+    fn imports_cls_palettes_and_splits_oversized_sets() {
+        let p = Palettes::in_memory();
+        let before = p.list().len();
+        let mut data = Vec::new();
+        data.extend_from_slice(b"SLCC");
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&42u32.to_le_bytes());
+        data.extend_from_slice(&8u16.to_le_bytes());
+        data.extend_from_slice(b"CSP Set ");
+        data.resize(52, 0);
+        for i in 0..35_u8 {
+            data.extend_from_slice(&8u32.to_le_bytes());
+            data.extend_from_slice(&[i, i.saturating_mul(2), 0x80, 0xFF]);
+            data.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(p.import_file(data, Some("colors.cls".into())));
+        let list = p.list();
+        assert_eq!(list.len(), before + 2);
+        assert_eq!(list[before].name, "CSP Set (1/2)");
+        assert_eq!(list[before].colors.iter().filter(|c| c.is_some()).count(), palette::SLOTS);
+        assert_eq!(list[before + 1].name, "CSP Set (2/2)");
+        assert_eq!(list[before + 1].colors.iter().filter(|c| c.is_some()).count(), 5);
     }
 }

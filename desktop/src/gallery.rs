@@ -330,63 +330,13 @@ impl ShareRow {
             ShareRow::Animated(format) => format.title(),
         }
     }
-
-    /// The line under this row saying what the format cannot hold of the artworks: only the two
-    /// native documents are checked, as they are the ones that cannot hold everything.
-    fn note(self, notes: &ShareNotes) -> Option<String> {
-        match self {
-            ShareRow::Still(crate::files::Format::Clip) => Some(notes.clip.line()),
-            ShareRow::Still(crate::files::Format::Kra) => Some(notes.kra.line()),
-            _ => None,
-        }
-    }
-
-    /// Whether tapping the row can share in this format: a native document the pre-flight refused
-    /// cannot be written, so its row becomes a no-op while its note still says why.
-    fn actionable(self, notes: &ShareNotes) -> bool {
-        match self {
-            ShareRow::Still(crate::files::Format::Clip) => !matches!(notes.clip, crate::files::ClipChanges::Refused(_)),
-            ShareRow::Still(crate::files::Format::Kra) => !matches!(notes.kra, crate::files::ClipChanges::Refused(_)),
-            _ => true,
-        }
-    }
-}
-
-/// What each native document would keep differently of the artworks Share's formats are open for.
-#[derive(Clone)]
-struct ShareNotes {
-    clip: crate::files::ClipChanges,
-    kra: crate::files::ClipChanges,
-}
-
-/// What writing `list` as Krita's format (`kra`), or CLIP STUDIO PAINT's, would keep differently:
-/// the first refusal if one artwork refuses, every line the copies would carry otherwise, each
-/// named when there is more than one.
-///
-/// Each artwork's document is read from its `artwork.json` alone: no layer's pixels are opened and
-/// no GPU is asked for, so Share's formats can say this as they open.
-fn share_changes(list: &[GalleryArtwork], kra: bool) -> crate::files::ClipChanges {
-    let many = list.len() > 1;
-    let mut lines = Vec::new();
-    for artwork in list {
-        let named = |line: String| if many { format!("{}: {line}", artwork.name) } else { line };
-        match sumi_core::artwork_clip_preflight(artwork.dir.clone(), kra) {
-            Ok(changes) => lines.extend(changes.into_iter().map(|change| named(change))),
-            Err(sumi_core::CanvasError::File { reason }) => {
-                return crate::files::ClipChanges::Refused(named(reason));
-            }
-        }
-    }
-    crate::files::ClipChanges::Kept(lines)
 }
 
 /// Share's formats, as their list shows them, the animated ones last.
-const SHARE_ROWS: [ShareRow; 13] = [
+const SHARE_ROWS: [ShareRow; 11] = [
     ShareRow::Still(crate::files::Format::Sumi),
     ShareRow::Still(crate::files::Format::Package),
     ShareRow::Still(crate::files::Format::Psd),
-    ShareRow::Still(crate::files::Format::Clip),
-    ShareRow::Still(crate::files::Format::Kra),
     ShareRow::Still(crate::files::Format::Pdf),
     ShareRow::Still(crate::files::Format::Jpeg),
     ShareRow::Still(crate::files::Format::Png),
@@ -397,16 +347,12 @@ const SHARE_ROWS: [ShareRow; 13] = [
     ShareRow::Animated(Animated::Hevc),
 ];
 const FORMATS_WIDTH: f32 = 260.0;
-/// A row of Share's formats, and the line under the two native documents that says what they
-/// cannot hold.
 const FORMAT_ROW: f32 = 40.0;
-const FORMAT_NOTE: f32 = 20.0;
 
-/// What Share's formats list holds: a row for each format, the line under the two native
-/// documents, and a line between each two rows.
+/// What Share's formats list holds: a row for each format, and a line between each two rows.
 fn share_group_height() -> f32 {
     let n = SHARE_ROWS.len() as f32;
-    FORMAT_ROW * n + FORMAT_NOTE * 2.0 + (n - 1.0)
+    FORMAT_ROW * n + (n - 1.0)
 }
 
 /// Share's formats panel: its header, the list and its bottom, so nothing in it is cut off.
@@ -494,9 +440,6 @@ pub struct Gallery {
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
     /// Select's, where it last was).
     sharing: Option<(Vec<GalleryArtwork>, Option<Rect>)>,
-    /// What sharing those artworks as a `.clip` or a `.kra` would keep differently, read when
-    /// Share's formats opened: the folders and times it was read for, and the two lines.
-    share_checks: Option<(Vec<(String, i64)>, ShareNotes)>,
     share_button: Rect,
     /// What a hold lifted (by folder) and where it was taken (window points), and where the way
     /// back out of a stack is, to drop it there.
@@ -647,7 +590,6 @@ impl Gallery {
             deleting: None,
             dragged: egui::Vec2::ZERO,
             sharing: None,
-            share_checks: None,
             share_button: Rect::NOTHING,
             lifted: None,
             back: Rect::NOTHING,
@@ -2430,29 +2372,12 @@ impl Gallery {
         }
     }
 
-    /// What sharing these artworks as a `.clip` and a `.kra` would keep differently, read when
-    /// Share's formats open: each artwork's `artwork.json` alone, never its layers' pixels. The
-    /// answer is kept until the artworks or their files change.
-    fn share_notes(&mut self, list: &[GalleryArtwork]) -> ShareNotes {
-        let key: Vec<(String, i64)> = list.iter().map(|a| (a.dir.clone(), a.modified_ms)).collect();
-        if let Some((cached, notes)) = &self.share_checks
-            && *cached == key
-        {
-            return notes.clone();
-        }
-        let notes = ShareNotes { clip: share_changes(list, false), kra: share_changes(list, true) };
-        self.share_checks = Some((key, notes.clone()));
-        notes
-    }
-
     /// Share's formats: beside a swiped artwork's Share, pointing at it, on the side with more
     /// room (the other if that one is too narrow), kept 2 inside the window; or under Select's
     /// Share, centred on it, kept 4 inside. A tap on one shares in it, a tap off closes.
     fn formats(&mut self, ctx: &egui::Context, look: &mut Look, screen: Rect) -> Option<Asked> {
         let (list, from) = self.sharing.clone()?;
-        let notes = self.share_notes(&list);
         let width = FORMATS_WIDTH;
-        // the two native documents carry a line under their rows, part of the panel's height
         let group_height = share_group_height();
         let height = share_panel_height();
         let (rect, arrow) = match from {
@@ -2507,10 +2432,8 @@ impl Gallery {
             let group =
                 Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 55.0), vec2(width - 20.0, group_height));
             ui.painter().rect_filled(group, 18.0, argb(ACTIONS_GROUP));
-            let note_ink = argb(ACTIONS_DISABLED);
             let mut y = group.top();
             for (i, format) in SHARE_ROWS.into_iter().enumerate() {
-                let note = format.note(&notes);
                 let row = Rect::from_min_size(pos2(group.left(), y), vec2(group.width(), FORMAT_ROW));
                 if i > 0 {
                     let line = Rect::from_min_size(pos2(row.left(), row.top() - 1.0), vec2(row.width(), 1.0));
@@ -2525,19 +2448,10 @@ impl Gallery {
                     Weight::Regular,
                     ink,
                 );
-                if format.actionable(&notes)
-                    && ui.interact(row, ui.scope_id().with(("format", i)), Sense::click()).clicked()
-                {
+                if ui.interact(row, ui.scope_id().with(("format", i)), Sense::click()).clicked() {
                     chosen = Some(format);
                 }
                 y = row.bottom();
-                if let Some(note) = note {
-                    let band = Rect::from_min_size(pos2(group.left(), y), vec2(group.width(), FORMAT_NOTE));
-                    let line = one_line(ui, &note, 13.0, Weight::Regular, note_ink, band.width() - 32.0);
-                    let at = pos2(band.left() + 16.0, band.center().y - line.size().y / 2.0);
-                    ui.painter().galley(at, line, note_ink);
-                    y = band.bottom();
-                }
             }
         });
         if close || chosen.is_some() {
@@ -3157,9 +3071,8 @@ mod tests {
     }
 
     /// Both native documents the app now writes are offered beside the PSD, named as the
-    /// Actions panel names them (the rows show [`crate::files::Format::name`]).
     #[test]
-    fn share_rows_offer_the_native_clip_studio_and_krita_documents_beside_psd() {
+    fn share_rows_exclude_clip_and_krita_export() {
         let stills: Vec<crate::files::Format> = SHARE_ROWS
             .iter()
             .filter_map(|row| match *row {
@@ -3167,51 +3080,17 @@ mod tests {
                 ShareRow::Animated(_) => None,
             })
             .collect();
-        let psd = stills.iter().position(|f| *f == crate::files::Format::Psd).expect("the PSD is shared");
-        assert_eq!(stills.get(psd + 1).copied(), Some(crate::files::Format::Clip));
-        assert_eq!(stills.get(psd + 2).copied(), Some(crate::files::Format::Kra));
-        assert_eq!(ShareRow::Still(crate::files::Format::Clip).name(), "CLIP STUDIO (.clip)");
-        assert_eq!(ShareRow::Still(crate::files::Format::Kra).name(), "Krita (.kra)");
+        assert!(stills.contains(&crate::files::Format::Psd));
+        assert!(stills.contains(&crate::files::Format::Sumi));
+        assert_eq!(SHARE_ROWS.len(), 11);
     }
 
-    /// The two lines under the native documents are part of the panel's height: the formats list
-    /// is one row per format, one line between each two, and one under each native document.
     #[test]
-    fn share_formats_leave_room_for_what_the_native_documents_cannot_hold() {
+    fn share_formats_height_matches_rows_and_separators() {
         let rows = SHARE_ROWS.len() as f32;
-        let without_notes = 55.0 + FORMAT_ROW * rows + (rows - 1.0) + 10.0;
-        assert_eq!(share_panel_height(), without_notes + 2.0 * super::FORMAT_NOTE);
+        let expected = 55.0 + FORMAT_ROW * rows + (rows - 1.0) + 10.0;
+        assert_eq!(share_panel_height(), expected);
         assert_eq!(share_group_height(), share_panel_height() - 65.0);
-    }
-
-    /// Only the two native documents say what they cannot hold: every other format holds the
-    /// artwork whole, so their rows carry no line.
-    #[test]
-    fn only_the_native_documents_carry_a_preflight_line() {
-        let notes = super::ShareNotes {
-            clip: crate::files::ClipChanges::Kept(Vec::new()),
-            kra: crate::files::ClipChanges::Refused("Krita cannot hold the clipping".to_owned()),
-        };
-        assert_eq!(ShareRow::Still(crate::files::Format::Clip).note(&notes).as_deref(), Some("0 changes"));
-        assert_eq!(
-            ShareRow::Still(crate::files::Format::Kra).note(&notes).as_deref(),
-            Some("Krita cannot hold the clipping")
-        );
-        assert!(ShareRow::Still(crate::files::Format::Psd).note(&notes).is_none());
-        assert!(ShareRow::Animated(crate::animated_export::Animated::Gif).note(&notes).is_none());
-    }
-
-    /// A native document the pre-flight refused is shown but cannot be tapped to share; one it can
-    /// write, and every other format, stay choosable.
-    #[test]
-    fn a_refused_native_document_cannot_be_chosen_to_share() {
-        let notes = super::ShareNotes {
-            clip: crate::files::ClipChanges::Refused("cannot hold the clipping".to_owned()),
-            kra: crate::files::ClipChanges::Kept(Vec::new()),
-        };
-        assert!(!ShareRow::Still(crate::files::Format::Clip).actionable(&notes), "a refused .clip row is a no-op");
-        assert!(ShareRow::Still(crate::files::Format::Kra).actionable(&notes), "an accepted .kra row can be chosen");
-        assert!(ShareRow::Still(crate::files::Format::Psd).actionable(&notes), "other formats are always choosable");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use sumi_clip::{ImportError, import};
+use sumi_clip::{ImportWarning, import};
 use sumi_engine::document::{BlendMode, LayerKind};
 
 /// Writes a `.kra` holding `maindoc.xml` and the named ZIP entries, made here, never a sample file.
@@ -154,22 +154,18 @@ fn a_kra_layer_tree_keeps_groups_masks_modes_and_pixels() {
 }
 
 #[test]
-fn a_file_layer_is_refused_by_name() {
+fn a_file_layer_without_pixels_is_skipped_with_warning() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <DOC xmlns="http://www.calligra.org/DTD/krita" syntaxVersion="2.0">
  <IMAGE width="8" height="6" x-res="72" y-res="72" name="file" colorspacename="RGBA">
   <layers>
-   <layer visible="1" opacity="255" compositeop="normal" nodetype="filelayer" name="Linked" filename="layer0" x="0" y="0"/>
+   <layer visible="1" opacity="255" compositeop="normal" nodetype="filelayer" name="Linked" filename="layer0" uuid="{6f1d0000-0000-4000-8000-000000000001}" x="0" y="0"/>
   </layers>
  </IMAGE>
 </DOC>"#;
     let path = fixture("linked", xml, &[]);
-    match import(&path) {
-        Err(ImportError::Unsupported(message)) => {
-            assert!(message.contains("Linked"), "the layer is named: {message}");
-        }
-        Err(other) => panic!("expected Unsupported, got {other}"),
-        Ok(_) => panic!("a file layer must not be imported"),
-    }
+    let imported = import(&path).unwrap();
+    assert!(!imported.document.layers().iter().any(|l| l.name == "Linked"));
+    assert_eq!(imported.warnings, [ImportWarning::SkippedLayer { layer: "Linked".to_owned() }]);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

@@ -153,7 +153,6 @@ pub use presets::{
     CanvasPreset, P3, SRGB, per_inch, preset_height, preset_label, preset_number, preset_width, presets_from_json,
     presets_json, profile_chip, standard_presets,
 };
-pub use project::artwork_clip_preflight;
 pub use project::{ArtworkInfo, export_file_name, read_signature, save_failure_said, write_photo, write_signature};
 pub use project::{ClipOutcome, PagesOutcome, PsdOutcome, import_clip, import_pages, import_psd};
 pub use project::{PackageTimeLapse, artwork_plays, package_time_lapse};

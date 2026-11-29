@@ -299,15 +299,17 @@ fn a_cmyk_document_is_refused_by_name() {
 }
 
 #[test]
-fn an_erase_blend_mode_is_refused_by_name() {
+fn an_erase_blend_mode_is_approximated_with_warning() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="255" compositeop="erase" nodetype="paintlayer" name="Eraser"
           filename="layer0" uuid="{6f1d0008-0000-4000-8000-000000000001}"/>"#,
     );
-    let message = refusal("erase", &xml, &[]);
-    assert!(message.contains("erase"), "the blend mode is named: {message}");
-    assert!(message.contains("Eraser"), "the layer is named: {message}");
+    let file = fixture("erase", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255]))]);
+    let imported = import(file.path()).unwrap();
+    let layer = imported.document.layers().iter().find(|l| l.name == "Eraser").expect("layer kept");
+    assert_eq!(layer.blend, BlendMode::Normal);
+    assert!(imported.warnings.contains(&ImportWarning::ApproximatedBlend { layer: "Eraser".to_owned() }));
 }
 
 #[test]
@@ -325,7 +327,7 @@ fn a_two_byte_paint_tile_is_refused_by_name() {
 }
 
 #[test]
-fn a_transform_mask_is_refused_by_name() {
+fn a_transform_mask_is_warned_as_state_not_read() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="Moved"
@@ -335,13 +337,15 @@ fn a_transform_mask_is_refused_by_name() {
     </masks>
    </layer>"#,
     );
-    let message = refusal("transformmask", &xml, &[]);
-    assert!(message.contains("Moved"), "the layer is named: {message}");
-    assert!(message.contains("transform mask"), "the unsupported mask is named: {message}");
+    let file = fixture("transformmask", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255]))]);
+    let imported = import(file.path()).unwrap();
+    assert!(imported
+        .warnings
+        .contains(&ImportWarning::StateNotRead { layer: "Moved".to_owned(), what: "transform mask" }));
 }
 
 #[test]
-fn a_filter_mask_is_refused_by_name() {
+fn a_filter_mask_is_warned_as_state_not_read() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="Filtered"
@@ -351,9 +355,11 @@ fn a_filter_mask_is_refused_by_name() {
     </masks>
    </layer>"#,
     );
-    let message = refusal("filtermask", &xml, &[]);
-    assert!(message.contains("Filtered"), "the layer is named: {message}");
-    assert!(message.contains("blur"), "the filter is named: {message}");
+    let file = fixture("filtermask", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255]))]);
+    let imported = import(file.path()).unwrap();
+    assert!(imported
+        .warnings
+        .contains(&ImportWarning::StateNotRead { layer: "Filtered".to_owned(), what: "filter mask" }));
 }
 
 #[test]
@@ -619,7 +625,7 @@ fn an_isolated_group_whose_children_show_it_is_imported_with_a_warning() {
 }
 
 #[test]
-fn a_pass_through_group_at_partial_opacity_is_refused_by_name() {
+fn a_pass_through_group_at_partial_opacity_is_approximated_and_named() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="128" compositeop="normal" nodetype="grouplayer" passthrough="1"
@@ -630,25 +636,41 @@ fn a_pass_through_group_at_partial_opacity_is_refused_by_name() {
     </layers>
    </layer>"#,
     );
-    let message = refusal("pass-through-opacity", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [0; 4]))]);
-    assert!(message.contains("Translucent"), "the group is named: {message}");
-    assert!(message.contains("opacity"), "the lost property is named: {message}");
+    let file = fixture("pass-through-opacity", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [0; 4]))]);
+    let imported = import(file.path()).unwrap();
+    let group = imported.document.layers().iter().find(|l| l.name == "Translucent").expect("group imported");
+    assert_eq!(group.blend, BlendMode::Normal);
+    assert_eq!(
+        imported.warnings,
+        [ImportWarning::GroupPassThroughApproximated { layer: "Translucent".to_owned() }]
+    );
 }
 
 #[test]
-fn an_inherit_alpha_layer_is_refused_by_name() {
+fn an_inherit_alpha_layer_maps_to_clipped() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="Clipped"
-          filename="layer0" uuid="{6f1d0010-0000-4000-8000-000000000001}" inheritAlpha="1"/>"#,
+          filename="layer1" uuid="{6f1d0010-0000-4000-8000-000000000002}" inheritAlpha="1"/>
+   <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="Base"
+          filename="layer0" uuid="{6f1d0010-0000-4000-8000-000000000001}"/>"#,
     );
-    let message = refusal("inherit-alpha", &xml, &[]);
-    assert!(message.contains("Clipped"), "the layer is named: {message}");
-    assert!(message.contains("alpha"), "the lost clipping is named: {message}");
+    let file = fixture(
+        "inherit-alpha",
+        &xml,
+        &[
+            ("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255])),
+            ("canvas/layers/layer1", raster_tile(4, |_, _| [40, 50, 60, 255])),
+        ],
+    );
+    let imported = import(file.path()).unwrap();
+    let clipped = imported.document.layers().iter().find(|l| l.name == "Clipped").expect("clipped layer");
+    assert!(clipped.clipped, "inheritAlpha maps directly to Layer::clipped");
+    assert!(imported.warnings.is_empty(), "clean clip emits no warning: {:?}", imported.warnings);
 }
 
 #[test]
-fn a_mask_placed_away_from_the_origin_is_refused_by_name() {
+fn a_mask_placed_away_from_the_origin_shifts_coverage() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="Displaced"
@@ -658,9 +680,25 @@ fn a_mask_placed_away_from_the_origin_is_refused_by_name() {
     </masks>
    </layer>"#,
     );
-    let message = refusal("mask-offset", &xml, &[]);
-    assert!(message.contains("Displaced"), "the layer is named: {message}");
-    assert!(message.contains("3,2"), "the mask's own position is named: {message}");
+    let file = fixture(
+        "mask-offset",
+        &xml,
+        &[
+            ("canvas/layers/layer0", raster_tile(4, |_, _| [200, 100, 50, 255])),
+            ("canvas/layers/mask0.pixelselection", raster_tile(1, |x, y| [0, 0, 0, if x < 2 && y < 2 { 255 } else { 0 }])),
+        ],
+    );
+    let imported = import(file.path()).unwrap();
+    let mask = imported.document.layers().iter().find(|l| l.kind == LayerKind::Mask).expect("mask layer");
+    let (_, px) = imported.pixels.iter().find(|(id, _)| *id == mask.id).expect("mask pixels");
+    let at = |x: usize, y: usize| {
+        let i = (y * 8 + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(at(0, 0), [0, 0, 0, 255], "origin is uncovered after shifting to (3, 2)");
+    assert_eq!(at(3, 2), [255, 255, 255, 255], "mask shifted right by 3 and down by 2");
+    assert_eq!(at(4, 3), [255, 255, 255, 255], "bottom-right corner of 2x2 mask covered at (4, 3)");
+    assert_eq!(at(5, 2), [0, 0, 0, 255], "outside shifted mask remains black/opaque");
 }
 
 #[test]
@@ -942,10 +980,9 @@ fn more_layers_than_the_canvas_holds_is_refused_before_the_reader_runs() {
     assert!(message.contains(&cap.saturating_add(1).to_string()), "the layer over the cap is named: {message}");
 }
 
-/// The reader exposes neither `locked` nor `collapsed`, so both are read from `maindoc.xml` and
-/// said: dropping them in silence is the failure this guards.
+/// `locked` and `collapsed` are carried from `maindoc.xml` into native `Layer` fields.
 #[test]
-fn a_locked_or_collapsed_layer_is_said_rather_than_dropped() {
+fn a_locked_or_collapsed_layer_keeps_engine_fields() {
     let xml = document(
         "RGBA",
         r#"   <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="Kept"
@@ -953,8 +990,43 @@ fn a_locked_or_collapsed_layer_is_said_rather_than_dropped() {
     );
     let file = fixture("locked", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [1, 2, 3, 255]))]);
     let imported = import(file.path()).unwrap();
-    for what in ["lock", "collapsed state"] {
-        let wanted = ImportWarning::StateNotRead { layer: "Kept".to_owned(), what };
-        assert!(imported.warnings.contains(&wanted), "{wanted:?} is said: {:?}", imported.warnings);
-    }
+    let kept = imported.document.layers().iter().find(|l| l.name == "Kept").expect("kept layer");
+    assert!(kept.locked, "locked mapped natively");
+    assert!(kept.collapsed, "collapsed mapped natively");
+    assert!(imported.warnings.is_empty(), "no loss warning needed: {:?}", imported.warnings);
+}
+
+#[test]
+fn a_visible_group_mask_and_second_transparency_mask_warn_rather_than_fail() {
+    let xml = document(
+        "RGBA",
+        r#"   <layer visible="1" opacity="255" compositeop="normal" nodetype="grouplayer"
+          name="Group" filename="group0" uuid="{6f1d0027-0000-4000-8000-000000000001}">
+    <masks>
+     <mask visible="1" nodetype="transparencymask" name="GMask" filename="gmask0"/>
+    </masks>
+    <layers>
+     <layer visible="1" opacity="255" compositeop="normal" nodetype="paintlayer" name="TwoMasks"
+            filename="layer0" uuid="{6f1d0027-0000-4000-8000-000000000002}">
+      <masks>
+       <mask visible="1" nodetype="transparencymask" name="M1" filename="mask0" x="0" y="0"/>
+       <mask visible="1" nodetype="transparencymask" name="M2" filename="mask1" x="0" y="0"/>
+      </masks>
+     </layer>
+    </layers>
+   </layer>"#,
+    );
+    let file = fixture(
+        "group-and-two-masks",
+        &xml,
+        &[
+            ("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255])),
+            ("canvas/layers/mask0.pixelselection", raster_tile(1, |_, _| [0, 0, 0, 255])),
+        ],
+    );
+    let imported = import(file.path()).unwrap();
+    assert!(imported.warnings.contains(&ImportWarning::GroupMaskNotRead { layer: "Group".to_owned() }));
+    assert!(imported
+        .warnings
+        .contains(&ImportWarning::StateNotRead { layer: "TwoMasks".to_owned(), what: "extra transparency mask" }));
 }

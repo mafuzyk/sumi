@@ -223,11 +223,23 @@ fn oversized(path: &Path, bytes: u64) -> ImportError {
     )
 }
 
+/// Metadata the `.kra` reader drops or hides inside decoded pixels, carried beside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LayerMeta {
+    pub(crate) clipped: bool,
+    pub(crate) locked: bool,
+    pub(crate) collapsed: bool,
+    pub(crate) mask_offset: (i64, i64),
+    pub(crate) is_shape: bool,
+}
+
 /// What `maindoc.xml` says the document holds, in the reader's own bottom-up order.
 pub(crate) struct Expected {
     root: Vec<ExpectedNode>,
     /// What the reader cannot keep, reported rather than dropped in silence.
     pub(crate) warnings: Vec<ImportWarning>,
+    /// Per-layer attributes and offsets read from `maindoc.xml`, keyed by layer filename.
+    pub(crate) meta: HashMap<String, LayerMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,6 +321,7 @@ pub(crate) fn inspect(snapshot: &Snapshot) -> Result<Expected, ImportError> {
         base,
         collected: Collected::default(),
         warnings,
+        meta: HashMap::new(),
         cap: layer_cap_for(width, height),
         painted: 0,
     };
@@ -317,7 +330,7 @@ pub(crate) fn inspect(snapshot: &Snapshot) -> Result<Expected, ImportError> {
         None => Vec::new(),
     };
     walk.check_clones()?;
-    Ok(Expected { root, warnings: walk.warnings })
+    Ok(Expected { root, warnings: walk.warnings, meta: walk.meta })
 }
 
 /// The five leading rows of a tiled stream: enough to know whether the reader can decode it.
@@ -396,6 +409,7 @@ struct Walk<'a> {
     base: String,
     collected: Collected,
     warnings: Vec<ImportWarning>,
+    meta: HashMap<String, LayerMeta>,
     /// The canvas's layer cap: the reader builds one canvas-sized image per layer and mask, so the
     /// declared count is checked here, before `KraDocument::open` allocates any of them.
     cap: usize,
@@ -437,20 +451,20 @@ impl Walk<'_> {
                 describe(&node)
             )));
         };
-        if !matches!(nodetype, "paintlayer" | "grouplayer" | "shapelayer" | "clonelayer") {
-            return Err(ImportError::Unsupported(format!(
-                "the layer {} has the node type {nodetype:?}, which this import does not read",
-                describe(&node)
-            )));
-        }
         let Some(filename) = node.attribute("filename").filter(|name| !name.trim().is_empty()) else {
             return Err(unreadable(
                 path,
                 format!("the layer {} has no filename, so the reader would skip it", describe(&node)),
             ));
         };
-        let identity =
-            Identity { name: node.attribute("name").unwrap_or(filename).to_owned(), filename: filename.to_owned() };
+        let default_name = match nodetype {
+            "paintlayer" | "grouplayer" | "shapelayer" | "clonelayer" => filename,
+            other => node.attribute("generatorname").unwrap_or(other),
+        };
+        let identity = Identity {
+            name: node.attribute("name").unwrap_or(default_name).to_owned(),
+            filename: filename.to_owned(),
+        };
         self.claim_filename(filename, &identity)?;
         let Some(uuid) = node.attribute("uuid").filter(|uuid| !uuid.trim().is_empty()) else {
             return Err(unreadable(
@@ -458,38 +472,22 @@ impl Walk<'_> {
                 format!("the layer {} has no UUID, so clones could not be followed", identity.describe()),
             ));
         };
-        if let Some(blend) = node.attribute("compositeop") {
-            if !BLEND_NAMES.contains(&blend) {
-                return Err(ImportError::Unsupported(format!(
-                    "the blend mode {blend:?} of the layer {} is not one the reader keeps; it would \
-                     become Normal",
-                    identity.describe()
-                )));
-            }
-        }
-        // Krita's inherit-alpha is a clip against what lies below; the reader never reads the flag,
-        // so importing the layer would blend it with everything.
-        if let Some(inherit) = node.attributes().find(|attribute| attribute.name().eq_ignore_ascii_case("inheritalpha"))
+        if let Some(blend) = node.attribute("compositeop")
+            && !BLEND_NAMES.contains(&blend)
         {
-            let value = inherit.value();
-            if value == "1" || value.eq_ignore_ascii_case("true") {
-                return Err(ImportError::Unsupported(format!(
-                    "the layer {} inherits alpha from the layer below (clipping), which this import \
-                     does not keep",
-                    identity.describe()
-                )));
-            }
+            self.warnings.push(ImportWarning::ApproximatedBlend { layer: identity.name.clone() });
         }
-        // Krita's `locked` and `collapsed` attributes are not exposed by the reader at all: they
-        // are read here so they are said rather than dropped. Both are states this app has a field
-        // for (`Layer::locked`, `Layer::collapsed`), so mapping them would be the better fix, but
-        // that needs the reader (or a side channel beside it) to carry them; until then the honest
-        // import is the one that names the loss.
-        for (attribute, what) in [("locked", "lock"), ("collapsed", "collapsed state")] {
-            if node.attribute(attribute).is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")) {
-                self.warnings.push(ImportWarning::StateNotRead { layer: identity.name.clone(), what });
-            }
-        }
+        let bool_attr = |value: &str| value == "1" || value.eq_ignore_ascii_case("true");
+        let clipped = node
+            .attributes()
+            .find(|attribute| attribute.name().eq_ignore_ascii_case("inheritalpha"))
+            .is_some_and(|attribute| bool_attr(attribute.value()));
+        let locked = node.attribute("locked").is_some_and(bool_attr);
+        let collapsed = node.attribute("collapsed").is_some_and(bool_attr);
+        self.meta.insert(
+            identity.filename.clone(),
+            LayerMeta { clipped, locked, collapsed, mask_offset: (0, 0), is_shape: nodetype == "shapelayer" },
+        );
         match nodetype {
             "grouplayer" => self.group(node, identity, uuid),
             "paintlayer" => {
@@ -522,17 +520,25 @@ impl Walk<'_> {
                 self.remember(uuid, &identity, SeenKind::Clone, Some(target.to_owned()))?;
                 Ok(ExpectedNode::Layer { identity, mask })
             }
-            other => Err(ImportError::Unsupported(format!(
-                "the layer {} has the node type {other:?}, which this import does not read",
-                identity.describe()
-            ))),
+            _other => {
+                // Generator, fill, filter and file layers may hold cached tiles in `layers/<filename>`
+                // or no tile entry at all; keep bounding any present tile data before `KraDocument::open`.
+                self.room()?;
+                let mask = self.masks(node, &identity)?;
+                let entry = format!("{}/layers/{}", self.base, identity.filename);
+                if self.archive.by_name(&entry).is_ok() {
+                    self.layer_data(&identity)?;
+                }
+                self.remember(uuid, &identity, SeenKind::Paint, None)?;
+                Ok(ExpectedNode::Layer { identity, mask })
+            }
         }
     }
 
     /// A group: isolation is decided here, because `KraFolder` does not expose it.
     fn group(&mut self, node: Node<'_, '_>, identity: Identity, uuid: &str) -> Result<ExpectedNode, ImportError> {
         let path = self.path;
-        self.reject_group_masks(node, &identity)?;
+        self.warn_group_masks(node, &identity);
         let blend = node.attribute("compositeop").unwrap_or("normal");
         let passthrough = node.attribute("passthrough");
         let opacity = node.attribute("opacity").and_then(|value| value.parse::<f64>().ok()).unwrap_or(255.0) / 255.0;
@@ -556,21 +562,12 @@ impl Walk<'_> {
         };
         match passthrough {
             Some("1") => {
-                // A pass-through group has no blend or opacity of its own. The reader would still
-                // hand both to the engine, so only the neutral values are provable.
-                if blend != "normal" {
-                    return Err(ImportError::Unsupported(format!(
-                        "the pass-through group {} also declares the blend mode {blend:?}, which the \
-                         reader would apply to the group as a whole",
-                        identity.describe()
-                    )));
-                }
-                if opacity < 1.0 {
-                    return Err(ImportError::Unsupported(format!(
-                        "the pass-through group {} is at opacity {opacity:.2}; the engine can only pass \
-                         through at full opacity",
-                        identity.describe()
-                    )));
+                // A pass-through group has no blend or opacity of its own; approximate non-normal
+                // blends or partial opacity rather than failing the import.
+                if blend != "normal" || opacity < 1.0 {
+                    self.warnings.push(ImportWarning::GroupPassThroughApproximated {
+                        layer: identity.name.clone(),
+                    });
                 }
             }
             // `0` is an isolated group, and so is a missing attribute: Krita only writes the
@@ -591,7 +588,8 @@ impl Walk<'_> {
         Ok(ExpectedNode::Group { identity, children })
     }
 
-    /// Masks of a paint, shape or clone layer: only ordinary visible transparency masks stay.
+    /// Masks of a paint, shape or clone layer: the first visible transparency mask stays; other
+    /// visible mask types and extra transparency masks are warned about.
     ///
     /// Returns whether the reader must keep a transparency mask for this layer.
     fn masks(&mut self, layer: Node<'_, '_>, identity: &Identity) -> Result<bool, ImportError> {
@@ -613,35 +611,33 @@ impl Walk<'_> {
                     "transparencymask" | "transparency" => {
                         transparency += 1;
                         if transparency > 1 {
-                            return Err(ImportError::Unsupported(format!(
-                                "the layer {} has more than one visible transparency mask; the reader \
-                                 keeps only the first",
-                                identity.describe()
-                            )));
+                            self.warnings.push(ImportWarning::StateNotRead {
+                                layer: identity.name.clone(),
+                                what: "extra transparency mask",
+                            });
+                            continue;
                         }
-                        self.mask_data(&mask, identity)?;
+                        let offset = self.mask_data(&mask, identity)?;
+                        self.meta.entry(identity.filename.clone()).or_default().mask_offset = offset;
                         self.room()?;
                     }
                     "transformmask" => {
-                        return Err(ImportError::Unsupported(format!(
-                            "the layer {} has a visible transform mask, which this import does not keep",
-                            identity.describe()
-                        )));
+                        self.warnings.push(ImportWarning::StateNotRead {
+                            layer: identity.name.clone(),
+                            what: "transform mask",
+                        });
                     }
                     "filtermask" => {
-                        let filter = mask.attribute("filtername").unwrap_or("unknown");
-                        return Err(ImportError::Unsupported(format!(
-                            "the layer {} has a visible filter mask ({filter}), which this import does \
-                             not keep",
-                            identity.describe()
-                        )));
+                        self.warnings.push(ImportWarning::StateNotRead {
+                            layer: identity.name.clone(),
+                            what: "filter mask",
+                        });
                     }
-                    other => {
-                        return Err(ImportError::Unsupported(format!(
-                            "the layer {} has a visible mask of type {other:?}, which this import does \
-                             not read",
-                            identity.describe()
-                        )));
+                    _other => {
+                        self.warnings.push(ImportWarning::StateNotRead {
+                            layer: identity.name.clone(),
+                            what: "unsupported mask",
+                        });
                     }
                 }
             }
@@ -649,21 +645,17 @@ impl Walk<'_> {
         Ok(transparency > 0)
     }
 
-    /// A group's masks: the reader applies none of them, so any visible one is a loss.
-    fn reject_group_masks(&self, node: Node<'_, '_>, identity: &Identity) -> Result<(), ImportError> {
-        for masks in node.children().filter(|child| child.has_tag_name("masks")) {
-            for mask in masks.children().filter(|child| child.has_tag_name("mask")) {
-                if mask.attribute("visible") == Some("0") {
-                    continue;
-                }
-                return Err(ImportError::Unsupported(format!(
-                    "the group {} has a visible {} mask; the reader never applies a mask to a group",
-                    identity.describe(),
-                    mask.attribute("nodetype").unwrap_or("unknown")
-                )));
-            }
+    /// A group's masks: the reader applies none of them, so any visible one is reported.
+    fn warn_group_masks(&mut self, node: Node<'_, '_>, identity: &Identity) {
+        let has_visible = node.children().filter(|child| child.has_tag_name("masks")).any(|masks| {
+            masks
+                .children()
+                .filter(|child| child.has_tag_name("mask"))
+                .any(|mask| mask.attribute("visible") != Some("0"))
+        });
+        if has_visible {
+            self.warnings.push(ImportWarning::GroupMaskNotRead { layer: identity.name.clone() });
         }
-        Ok(())
     }
 
     /// A paint layer's tiled data: it must exist and store four bytes per pixel.
@@ -696,7 +688,9 @@ impl Walk<'_> {
     }
 
     /// A transparency mask's tiled data, looked up the way the reader looks it up.
-    fn mask_data(&mut self, mask: &Node<'_, '_>, identity: &Identity) -> Result<(), ImportError> {
+    ///
+    /// Returns its canvas `(x, y)` offset so the caller can shift the decoded mask pixels.
+    fn mask_data(&mut self, mask: &Node<'_, '_>, identity: &Identity) -> Result<(i64, i64), ImportError> {
         let path = self.path;
         let Some(filename) = mask.attribute("filename").filter(|name| !name.trim().is_empty()) else {
             return Err(unreadable(
@@ -712,17 +706,8 @@ impl Walk<'_> {
             filename,
             &Identity { name: format!("mask of {}", identity.describe()), filename: filename.to_owned() },
         )?;
-        // The reader decodes a mask at the origin, whatever `x`/`y` say: a displaced mask would be
-        // applied where it is not.
         let coordinate = |name: &str| mask.attribute(name).and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
-        let (x, y) = (coordinate("x"), coordinate("y"));
-        if x != 0 || y != 0 {
-            return Err(ImportError::Unsupported(format!(
-                "the transparency mask {filename:?} of the layer {} is placed at {x},{y}; the reader \
-                 applies masks at the origin",
-                identity.describe()
-            )));
-        }
+        let offset = (coordinate("x"), coordinate("y"));
         let base = format!("{}/layers/{filename}", self.base);
         let candidates = [format!("{base}.pixelselection"), format!("{base}.pixel_selection"), base];
         let mut entry = None;
@@ -752,7 +737,7 @@ impl Walk<'_> {
                 header.pixels
             )));
         }
-        Ok(())
+        Ok(offset)
     }
 
     /// The header and the tile table of `entry`, bounded before either is trusted.

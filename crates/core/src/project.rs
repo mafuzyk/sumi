@@ -41,18 +41,6 @@ pub fn artwork_plays(dir: String) -> bool {
     file.is_some_and(|f| f.document.animation.is_some() || f.model.is_some())
 }
 
-/// What writing the artwork saved in `dir` as a CLIP STUDIO PAINT (`.clip`) document, or with
-/// `kra` a Krita (`.kra`) one, would keep differently, a line each; the refusal that stops the
-/// write as the error, its reason alone.
-///
-/// Only `artwork.json` is read: its document holds the layer state the check needs, so no layer's
-/// pixels are opened and no GPU is asked for. A missing or foreign-sized layer is found only by
-/// the export buffer, when the file is written.
-pub fn artwork_clip_preflight(dir: String, kra: bool) -> Result<Vec<String>, CanvasError> {
-    let file = read_artwork_file(Path::new(&dir))?;
-    preflight_lines(&file.document.repaired(), export_format(kra))
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ArtworkFile {
     format: String,
@@ -186,23 +174,6 @@ fn read_artwork_file(dir: &Path) -> Result<ArtworkFile, CanvasError> {
         });
     }
     Ok(file)
-}
-
-/// What writing `document` as `format` keeps differently, a line each; the refusal that stops the
-/// write as the error, its reason alone so a row can show it.
-///
-/// It is the writer's own check without pixels: no layer is rendered, no cache rebuilt, no file
-/// touched.
-fn preflight_lines(document: &Document, format: sumi_clip::ExportFormat) -> Result<Vec<String>, CanvasError> {
-    match sumi_clip::preflight_export(document, format) {
-        Ok(warnings) => Ok(warnings.iter().map(sumi_clip::ExportWarning::message).collect()),
-        Err(refusal) => Err(CanvasError::File { reason: refusal.to_string() }),
-    }
-}
-
-/// `kra`'s format, or CLIP STUDIO PAINT's.
-fn export_format(kra: bool) -> sumi_clip::ExportFormat {
-    if kra { sumi_clip::ExportFormat::Kra } else { sumi_clip::ExportFormat::Clip }
 }
 
 /// What a save writes, taken under the lock: the artwork's file, the layers not already in the
@@ -1116,50 +1087,6 @@ impl CanvasSession {
         Ok(())
     }
 
-    /// The artwork as a native CLIP STUDIO PAINT (`.clip`), or with `kra` a Krita (`.kra`),
-    /// document at `path`; returns what the file keeps differently, a line each. The imported
-    /// source is never touched: only `path` is written.
-    pub fn export_clip(&self, path: String, kra: bool) -> Result<Vec<String>, CanvasError> {
-        let p = self.pictures(true)?;
-        let mut pixels = Vec::with_capacity(p.layers.len() + p.masks.len());
-        for l in p.doc.layers() {
-            match l.kind {
-                LayerKind::Paint => {
-                    if let Some(rgba) = p.layers.get(&l.id) {
-                        pixels.push((l.id, premultiply_alpha(rgba)));
-                    }
-                }
-                LayerKind::Mask => {
-                    if let Some(grey) = p.masks.get(&l.id) {
-                        pixels.push((l.id, mask_rgba(grey)));
-                    }
-                }
-                LayerKind::Group => {}
-            }
-        }
-        let format = export_format(kra);
-        let name = self.name();
-        self.exported(0.85);
-        let warnings = sumi_clip::export(Path::new(&path), format, &p.doc, &pixels, &name)
-            .map_err(|e| file_error("exporting", e))?;
-        self.exported(1.0);
-        Ok(warnings.iter().map(sumi_clip::ExportWarning::message).collect())
-    }
-
-    /// What writing the artwork as a native CLIP STUDIO PAINT (`.clip`) document, or with `kra` a
-    /// Krita (`.kra`) one, keeps differently, a line each; the refusal that would stop the write as
-    /// the error, its reason alone.
-    ///
-    /// It reads the document's layer state only, under the lock the painters already take: no
-    /// pixels are rendered, no stroke has to be finished and no file is touched, so Share can ask
-    /// it every frame its panel is open. A missing or foreign-sized layer is found only when the
-    /// file is written, as it needs the export buffer.
-    pub fn clip_preflight(&self, kra: bool) -> Result<Vec<String>, CanvasError> {
-        let format = export_format(kra);
-        let guard = self.shared.lock();
-        preflight_lines(&guard.doc, format)
-    }
-
     /// The flattened picture as a TIFF at `path`.
     pub fn export_tiff(&self, path: String) -> Result<(), CanvasError> {
         let p = self.pictures(false)?;
@@ -1798,29 +1725,6 @@ fn straight_piece(rgba: &[u8]) -> Vec<u8> {
         let alpha = u32::from(a);
         let un = |c: u8| (u32::from(c) * 255 + alpha / 2).checked_div(alpha).map_or(0, |v| v.min(255) as u8);
         out.extend_from_slice(&[un(r), un(g), un(b), a]);
-    }
-    out
-}
-
-/// [`straight_alpha`] undone: the premultiplied RGBA the native `.clip` and `.kra` writers take,
-/// `(c * a + 127) / 255` a channel and 0 where the alpha is.
-pub(crate) fn premultiply_alpha(rgba: &[u8]) -> Vec<u8> {
-    let (pixels, _) = rgba.as_chunks::<4>();
-    let mut out = Vec::with_capacity(rgba.len());
-    for &[r, g, b, a] in pixels {
-        let alpha = u32::from(a);
-        let pre = |c: u8| u8::try_from((u32::from(c) * alpha + 127) / 255).unwrap_or(u8::MAX);
-        out.extend_from_slice(&[pre(r), pre(g), pre(b), a]);
-    }
-    out
-}
-
-/// A mask's coverage (one grey byte a pixel, as [`Pictures`] reads it) as the opaque grey RGBA
-/// the native `.clip` and `.kra` writers take.
-pub(crate) fn mask_rgba(grey: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(grey.len().saturating_mul(4));
-    for &g in grey {
-        out.extend_from_slice(&[g, g, g, 255]);
     }
     out
 }

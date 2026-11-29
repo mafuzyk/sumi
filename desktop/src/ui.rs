@@ -2855,10 +2855,6 @@ impl Interface {
                     paint_through: self.model && session.paint_through(),
                     svg: session.exports_svg(),
                     plugin_exports: session.plugin_exports().into_iter().map(|e| e.label).collect(),
-                    // what the two native documents cannot hold, read under their rows: the
-                    // writer's own check, without pixels or files
-                    clip: crate::files::ClipChanges::of(session.clip_preflight(false)),
-                    kra: crate::files::ClipChanges::of(session.clip_preflight(true)),
                 };
                 let (shown, act) =
                     self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
