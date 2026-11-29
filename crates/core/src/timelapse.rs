@@ -87,6 +87,25 @@ pub fn time_lapse_picks(frames: u32, seconds: Option<u32>) -> Vec<u32> {
     }
 }
 
+/// Samples every `speed`-th frame out of `frames`, always preserving the first (`0`) and final
+/// (`frames - 1`) frames so a time-lapse exported at `2x`, `4x`, `8x` or `16x` finishes cleanly on
+/// the finished artwork.
+pub fn time_lapse_picks_speed(frames: u32, speed: u32) -> Vec<u32> {
+    if frames == 0 {
+        return Vec::new();
+    }
+    if speed <= 1 || frames <= 2 {
+        return (0..frames).collect();
+    }
+    let step = speed as usize;
+    let mut picks: Vec<u32> = (0..frames).step_by(step).collect();
+    let last = frames - 1;
+    if picks.last().copied() != Some(last) {
+        picks.push(last);
+    }
+    picks
+}
+
 pub struct TimeLapse {
     dir: PathBuf,
     state: Mutex<State>,
@@ -1260,5 +1279,21 @@ mod tests {
         t.segment_made(plan.clone(), 2, 2, true);
         assert_eq!(t.clips_with_pictures(), [TimeLapseClip { path: plan.path, first: 3, frames: 1 }]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_picks_preserve_endpoints_and_order() {
+        assert!(time_lapse_picks_speed(0, 2).is_empty());
+        assert_eq!(time_lapse_picks_speed(1, 8), vec![0]);
+        assert_eq!(time_lapse_picks_speed(2, 16), vec![0, 1]);
+        assert_eq!(time_lapse_picks_speed(10, 1), (0..10).collect::<Vec<_>>());
+        assert_eq!(time_lapse_picks_speed(10, 2), vec![0, 2, 4, 6, 8, 9]);
+        assert_eq!(time_lapse_picks_speed(10, 4), vec![0, 4, 8, 9]);
+        for speed in [2, 4, 8, 16] {
+            let picks = time_lapse_picks_speed(100, speed);
+            assert_eq!(picks.first().copied(), Some(0));
+            assert_eq!(picks.last().copied(), Some(99));
+            assert!(picks.windows(2).all(|w| w[0] < w[1]));
+        }
     }
 }

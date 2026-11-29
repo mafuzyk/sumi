@@ -316,6 +316,14 @@ impl ColourDrop {
         self.sliding = false;
     }
 
+    /// Arms click-to-flood-fill mode directly (ibisPaint bucket workflow), using the active brush
+    /// colour and Sumi's flood-fill threshold slider band.
+    pub fn start_filling(&mut self) {
+        self.band = Band::Filling;
+        self.swatch = None;
+        self.sliding = false;
+    }
+
     /// Draws the band hanging from `top` and the dragged colour's dot; keeps the touches filling
     /// with the colour (`current`, unless a swatch was dropped) while filling goes on.
     pub fn show(&mut self, ctx: &egui::Context, session: &CanvasSession, current: u32, top: f32) {
@@ -432,6 +440,7 @@ impl ColourDrop {
 fn over_bar(ctx: &egui::Context, p: Pos2) -> bool {
     p.y <= pc::BAR_HEIGHT
         || crate::panel::side_bar_shown_at(ctx).is_some_and(|bar| bar.contains(p))
+        || crate::tool_rail::shown_at(ctx).is_some_and(|rail| rail.contains(p))
         || crate::panel::layers_dock_shown_at(ctx).is_some_and(|dock| dock.contains(p))
         || crate::panel::colours_dock_shown_at(ctx).is_some_and(|dock| dock.contains(p))
 }

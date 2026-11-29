@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Id, Order, Rect, Sense, TextureHandle, pos2, vec2};
 use sumi_core::{
     CanvasSession, TIME_LAPSE_FPS, ThumbnailImage, TimeLapse, time_lapse_bits_per_pixel, time_lapse_picks,
-    time_lapse_side,
+    time_lapse_picks_speed, time_lapse_side,
 };
 
 use crate::alert::{Alert, Answer, Asking};
@@ -27,6 +27,23 @@ const GRID_LINE: Themed = panel::DOCK_EDGE;
 const EMPTY_INK: Themed = pc::BAR_TEXT;
 const PROGRESS: Themed = pc::ACTIVE;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportMode {
+    Full,
+    Seconds(u32),
+    Speed(u32),
+}
+
+impl ExportMode {
+    pub(crate) fn picks(self, frames: u32) -> Vec<u32> {
+        match self {
+            ExportMode::Full => time_lapse_picks(frames, None),
+            ExportMode::Seconds(s) => time_lapse_picks(frames, Some(s)),
+            ExportMode::Speed(mult) => time_lapse_picks_speed(frames, mult),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TimeLapseUi {
     /// The time-lapse of the artwork open, and its folder.
@@ -35,7 +52,7 @@ pub struct TimeLapseUi {
     recorded: Option<u64>,
     recording: Option<Receiver<()>>,
     replay: Option<TimeLapsePlayer>,
-    length: Alert,
+    export_picker: bool,
     /// Recording turned off with something recorded: whether to delete it.
     purge: Alert,
     /// The video being made, to save once made, as its card shows it; made, it waits for the card
@@ -159,21 +176,141 @@ It can't be brought back."
         self.replay.is_some()
     }
 
-    /// Export time-lapse video: how long, asked first.
+    /// Export time-lapse video: full length, 30 seconds, or 2x/4x/8x/16x speed.
     pub fn ask_length(&mut self) {
-        self.length.ask(Asking {
-            title: "Video length".into(),
-            message: String::new(),
-            action: "30 Seconds".into(),
-            icon: Some(&icons::CLOCK),
-            destructive: false,
-            extra: None,
-            first: Some("Full length".into()),
-            alone: false,
-        });
+        self.export_picker = true;
     }
 
-    /// The replay while it shows, the length alert, and a video being made (named after the
+    fn show_export_picker(&mut self, ctx: &egui::Context, look: &mut Look) -> Option<ExportMode> {
+        if !self.export_picker {
+            return None;
+        }
+        let screen = ctx.content_rect();
+        let w = 336.0_f32.min(screen.width() - 24.0);
+        let h = 264.0_f32.min(screen.height() - 24.0);
+        let rect = Rect::from_center_size(screen.center(), vec2(w, h));
+        let frame_count = self.lapse.as_ref().map_or(0, |(_, t)| t.count());
+        let mut chosen = None;
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Area::new(Id::unique("timelapse mp4 export sheet"))
+            .fixed_pos(rect.min)
+            .default_size(rect.size())
+            .constrain(false)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_size(rect.size());
+                ui.set_clip_rect(rect);
+                let mut backdrops = Vec::new();
+                panel::floating_frame(ui, look, "timelapse export sheet", rect, &mut backdrops);
+                text(
+                    ui.painter(),
+                    pos2(rect.center().x, rect.top() + 26.0),
+                    Align2::CENTER_CENTER,
+                    "Export Time-lapse (MP4)",
+                    15.5,
+                    Weight::SemiBold,
+                    argb(pc::TEXT),
+                );
+                let subtitle = if frame_count > 0 {
+                    format!("{frame_count} frames at {TIME_LAPSE_FPS} fps")
+                } else {
+                    format!("{TIME_LAPSE_FPS} fps H.264 / HEVC")
+                };
+                text(
+                    ui.painter(),
+                    pos2(rect.center().x, rect.top() + 47.0),
+                    Align2::CENTER_CENTER,
+                    &subtitle,
+                    12.0,
+                    Weight::Regular,
+                    argb(EMPTY_INK),
+                );
+
+                let options = [
+                    ("Full length", ExportMode::Full),
+                    ("30 Seconds", ExportMode::Seconds(30)),
+                    ("2× Speed", ExportMode::Speed(2)),
+                    ("4× Speed", ExportMode::Speed(4)),
+                    ("8× Speed", ExportMode::Speed(8)),
+                    ("16× Speed", ExportMode::Speed(16)),
+                ];
+                let cols = 2.0_f32;
+                let pad_x = 18.0;
+                let gap = 8.0;
+                let btn_w = ((rect.width() - pad_x * 2.0 - gap) / cols).floor();
+                let btn_h = 42.0;
+                let grid_top = rect.top() + 68.0;
+                for (idx, (label, mode)) in options.into_iter().enumerate() {
+                    let col = (idx % 2) as f32;
+                    let row = (idx / 2) as f32;
+                    let cell = Rect::from_min_size(
+                        pos2(rect.left() + pad_x + col * (btn_w + gap), grid_top + row * (btn_h + gap)),
+                        vec2(btn_w, btn_h),
+                    );
+                    let resp = ui
+                        .interact(cell, ui.scope_id().with(("tl opt", idx)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let fill = if resp.is_pointer_button_down_on() {
+                        argb(pc::ACTIVE)
+                    } else if resp.hovered() {
+                        argb(panel::DOCK_HEADER_FILL).linear_multiply(1.12)
+                    } else {
+                        argb(panel::DOCK_HEADER_FILL)
+                    };
+                    let fg = if resp.is_pointer_button_down_on() { Color32::WHITE } else { argb(pc::TEXT) };
+                    ui.painter().rect_filled(cell, 9.0, fill);
+                    let est = if frame_count > 0 {
+                        let out_frames = mode.picks(frame_count).len();
+                        let secs = (out_frames as f32 / TIME_LAPSE_FPS as f32).max(0.1);
+                        if secs >= 10.0 { format!("~{:.0}s", secs) } else { format!("~{:.1}s", secs) }
+                    } else {
+                        String::new()
+                    };
+                    let label_y = if est.is_empty() { cell.center().y } else { cell.center().y - 7.0 };
+                    text(ui.painter(), pos2(cell.center().x, label_y), Align2::CENTER_CENTER, label, 13.0, Weight::Medium, fg);
+                    if !est.is_empty() {
+                        text(
+                            ui.painter(),
+                            pos2(cell.center().x, cell.center().y + 9.0),
+                            Align2::CENTER_CENTER,
+                            &est,
+                            11.0,
+                            Weight::Regular,
+                            if resp.is_pointer_button_down_on() { Color32::WHITE } else { argb(EMPTY_INK) },
+                        );
+                    }
+                    if resp.clicked() {
+                        chosen = Some(mode);
+                    }
+                }
+
+                let cancel = Rect::from_min_size(
+                    pos2(rect.left() + pad_x, rect.bottom() - 44.0),
+                    vec2(rect.width() - pad_x * 2.0, 28.0),
+                );
+                let cancel_resp = ui
+                    .interact(cancel, ui.scope_id().with("tl cancel"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if cancel_resp.hovered() {
+                    ui.painter().rect_filled(cancel, 8.0, argb(panel::DOCK_HEADER_FILL));
+                }
+                text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, "Cancel", 13.0, Weight::Medium, argb(EMPTY_INK));
+                if cancel_resp.clicked() {
+                    close = true;
+                }
+            });
+
+        if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))) {
+            close = true;
+        }
+        if chosen.is_some() || close {
+            self.export_picker = false;
+        }
+        chosen
+    }
+
+    /// The replay while it shows, the export picker, and a video being made (named after the
     /// artwork's `name`); returns a message to show, if any.
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, name: &str) -> Option<&'static str> {
         if let Some(replay) = self.replay.as_mut()
@@ -189,10 +326,8 @@ It can't be brought back."
             self.recorded = None;
         }
         let mut said = None;
-        match self.length.show(ctx, look) {
-            Some(Answer::First) => said = self.export(None, name),
-            Some(Answer::Action) => said = self.export(Some(30), name),
-            _ => {}
+        if let Some(mode) = self.show_export_picker(ctx, look) {
+            said = self.export(mode, name);
         }
         if let Some((rx, exporting)) = &self.exporting {
             match rx.try_recv() {
@@ -225,9 +360,9 @@ It can't be brought back."
         said
     }
 
-    /// The video made off the window's thread: all the frames, or `seconds` of them spread
-    /// evenly; each fitted on white into the first one's size, within the settings' side.
-    fn export(&mut self, seconds: Option<u32>, name: &str) -> Option<&'static str> {
+    /// The video made off the window's thread: all frames, `seconds` spread evenly, or `2x..16x`
+    /// speed multiplier; each fitted on white into the first one's size, within settings' side.
+    fn export(&mut self, mode: ExportMode, name: &str) -> Option<&'static str> {
         let Some((_, lapse)) = &self.lapse else { return Some("There is no time-lapse to export yet.") };
         if lapse.count() == 0 {
             return Some("There is no time-lapse to export yet.");
@@ -249,7 +384,7 @@ It can't be brought back."
         let out = crate::video::export_temp_path(&name, "mp4");
         std::thread::spawn(move || {
             let made = (|| {
-                let picks = time_lapse_picks(lapse.count(), seconds);
+                let picks = mode.picks(lapse.count());
                 let frames = read_in_order(
                     Arc::clone(&lapse),
                     picks.clone(),
@@ -2000,7 +2135,7 @@ mod tests {
             let mut ui = TimeLapseUi::default();
             ui.lapse = Some((art.to_string_lossy().into_owned(), Arc::clone(&lapse)));
             let metrics = Arc::clone(&ui.export_reader_metrics);
-            assert!(ui.export(None, &format!("cancel-required-{attempt}")).is_none());
+            assert!(ui.export(ExportMode::Full, &format!("cancel-required-{attempt}")).is_none());
             assert!(ui.card.busy(), "a real export card is open");
             let (done, card_exporting) = ui.exporting.as_ref().expect("real UI export handle");
             let this_reader = card_exporting.cancellation_flag();
@@ -2362,7 +2497,7 @@ mod tests {
         let name = format!("proof-native-export-{}-{nanos}", std::process::id());
         let mut ui = TimeLapseUi::default();
         ui.lapse = Some((art.to_string_lossy().into_owned(), Arc::clone(&lapse)));
-        assert!(ui.export(None, &name).is_none(), "the export starts");
+        assert!(ui.export(ExportMode::Full, &name).is_none(), "the export starts");
         assert!(ui.card.busy(), "the export card is up while the video is made");
         let (rx, exporting) = ui.exporting.as_ref().expect("an export is waiting");
         assert!(!exporting.cancelled(), "the export was not cancelled");
@@ -2453,5 +2588,34 @@ mod tests {
         eprintln!("{got:?} in {:?}", started.elapsed());
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), wanted);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_mode_picks_match_full_seconds_and_speed_multipliers() {
+        assert_eq!(ExportMode::Full.picks(100).len(), 100);
+        assert_eq!(ExportMode::Seconds(1).picks(120).len(), TIME_LAPSE_FPS as usize);
+        assert_eq!(ExportMode::Speed(2).picks(10), vec![0, 2, 4, 6, 8, 9]);
+        assert_eq!(ExportMode::Speed(4).picks(10), vec![0, 4, 8, 9]);
+        assert_eq!(ExportMode::Speed(8).picks(20), vec![0, 8, 16, 19]);
+        assert_eq!(ExportMode::Speed(16).picks(20), vec![0, 16, 19]);
+    }
+
+    #[test]
+    fn export_picker_renders_without_panicking() {
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut look = Look::default();
+        let mut ui_tl = TimeLapseUi::default();
+        ui_tl.ask_length();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut picked = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            picked = ui_tl.show_export_picker(ui.ctx(), &mut look);
+        });
+        output.textures_delta.clear();
+        assert_eq!(picked, None);
     }
 }

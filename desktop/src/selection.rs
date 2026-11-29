@@ -70,6 +70,10 @@ pub struct Selection {
     popup: Popup,
     saved: u32,
     pictures: HashMap<u32, TextureHandle>,
+    /// True when armed directly from Tool Rail (ibisPaint workflow: hides Selection bottom bar).
+    direct_lasso: bool,
+    /// Cached rasterized polygon mask `(key, screen_rect, texture)` for live Lasso Fill/Erase preview.
+    lasso_preview: Option<(u64, Rect, TextureHandle)>,
 }
 
 impl Selection {
@@ -204,6 +208,8 @@ impl Default for Selection {
             popup: Popup::None,
             saved: 0,
             pictures: HashMap::new(),
+            direct_lasso: false,
+            lasso_preview: None,
         }
     }
 }
@@ -213,11 +219,56 @@ impl Selection {
     pub fn open(&mut self, session: &CanvasSession) {
         self.removes = false;
         self.lasso = None;
+        self.direct_lasso = false;
+        self.lasso_preview = None;
         self.cancel_polyline();
         self.on = true;
         self.has = session.has_selection();
         self.touches(session);
         self.look(session);
+    }
+
+    /// Opens directly in `LassoAction` (`Fill` or `Erase`), matching Sumi Legacy / ibisPaint
+    /// direct lasso tools without the Selection bottom toolbar.
+    pub fn open_lasso_action(&mut self, session: &CanvasSession, action: LassoAction) {
+        self.removes = false;
+        self.color_fill = false;
+        self.kind = SelectKind::Freehand;
+        self.lasso = Some(action);
+        self.direct_lasso = true;
+        self.lasso_preview = None;
+        self.cancel_polyline();
+        self.on = true;
+        self.has = session.has_selection();
+        self.touches(session);
+        self.look(session);
+    }
+
+    /// Opens directly in a specific selection mode (e.g. `SelectKind::Automatic` Magic Wand).
+    pub fn open_kind(&mut self, session: &CanvasSession, kind: SelectKind) {
+        self.removes = false;
+        self.lasso = None;
+        self.direct_lasso = false;
+        self.lasso_preview = None;
+        self.kind = kind;
+        self.cancel_polyline();
+        self.on = true;
+        self.has = session.has_selection();
+        self.touches(session);
+        self.look(session);
+    }
+
+    pub fn active_lasso(&self) -> Option<LassoAction> {
+        self.on.then_some(self.lasso).flatten()
+    }
+
+    pub fn active_kind(&self) -> Option<SelectKind> {
+        (self.on && self.lasso.is_none()).then_some(self.kind)
+    }
+
+    /// True when direct ibisPaint-style Lasso Fill/Erase is active (no bottom Selection toolbar).
+    pub fn is_direct_lasso(&self) -> bool {
+        self.on && self.direct_lasso && self.lasso.is_some()
     }
 
     /// The tool closes; a freehand path drawn is closed into a selection.
@@ -235,6 +286,8 @@ impl Selection {
         }
         session.set_touch_selecting(None);
         self.lasso = None;
+        self.direct_lasso = false;
+        self.lasso_preview = None;
         self.on = false;
         self.set_popup(session, Popup::None);
         self.drag = None;
@@ -315,6 +368,7 @@ impl Selection {
 
     /// Draws what shows while selecting and the toolbar with its popover (on a `model`, with
     /// X-Ray); does what was asked. Returns X-Ray as it is when it was turned on or off.
+    #[allow(dead_code)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -323,15 +377,34 @@ impl Selection {
         bar_top: f32,
         model: bool,
     ) -> Option<bool> {
+        self.show_with_paint(ctx, look, session, bar_top, model, [0.85, 0.35, 0.45], 1.0)
+    }
+
+    /// As [`Self::show`], using `paint_rgb` and `paint_opacity` for live ibisPaint / Sumi Legacy
+    /// translucent polygon fill previews during Lasso Fill / Erase.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_paint(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        bar_top: f32,
+        model: bool,
+        paint_rgb: [f32; 3],
+        paint_opacity: f32,
+    ) -> Option<bool> {
         if !self.on {
             self.cancel_polyline();
             self.taken.clear();
             self.taken_at = None;
+            self.lasso_preview = None;
             return None;
         }
         // A model's textures take no raster lasso: leave the mode rather than offer a no-op.
         if model && self.lasso.is_some() {
             self.lasso = None;
+            self.direct_lasso = false;
+            self.lasso_preview = None;
             session.set_touch_lasso(None);
         }
         if model && self.polyline_armed {
@@ -345,8 +418,23 @@ impl Selection {
             self.taken_at = Some(at);
         }
         let mut x_ray_set = None;
-        self.overlay(ctx, session, bar_top);
+        self.overlay(ctx, session, bar_top, paint_rgb, paint_opacity);
         let drawing = !session.freehand_path().is_empty();
+        // Direct Tool Rail Lasso Fill / Erase runs like ibisPaint: live fill preview + touch/pen
+        // commit on lift, with Escape cancelling the in-flight stroke or leaving the tool, and no
+        // Selection bottom toolbar.
+        if self.is_direct_lasso() {
+            if crate::ui::escape(ctx) {
+                if drawing {
+                    let _ = session.touch_cancel();
+                    self.lasso_preview = None;
+                } else {
+                    self.close(session);
+                }
+                ctx.request_repaint();
+            }
+            return None;
+        }
         let (has, joins) = (self.has, self.kind != SelectKind::Automatic);
         let mut segments: Vec<(&icons::Icon, &str, bool)> = KINDS
             .iter()
@@ -709,7 +797,14 @@ impl Selection {
         self.on && !self.taken.is_empty()
     }
 
-    fn overlay(&self, ctx: &egui::Context, session: &CanvasSession, bar_top: f32) {
+    fn overlay(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        bar_top: f32,
+        paint_rgb: [f32; 3],
+        paint_opacity: f32,
+    ) {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("selection overlay")));
         // the strokes the selection takes on a plugin's layer: their box, as the transform box shows
@@ -755,9 +850,52 @@ impl Selection {
         }
         let path: Vec<Pos2> =
             session.freehand_path().as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x, y) / ppp).collect();
-        if let Some(&first) = path.first() {
+        if let Some(action) = self.lasso {
+            if path.len() >= 2 {
+                let mut closed = path.clone();
+                if let Some(&first) = path.first() {
+                    closed.push(first);
+                }
+                if path.len() >= 3 {
+                    let screen = ctx.content_rect();
+                    let key = lasso_preview_key(&path);
+                    let needs_rebuild = self.lasso_preview.as_ref().is_none_or(|(k, _, _)| *k != key);
+                    if needs_rebuild {
+                        self.lasso_preview = rasterize_lasso_mask(&path, screen).map(|(rect, img)| {
+                            let tex = ctx.load_texture("lasso fill preview", img, egui::TextureOptions::LINEAR);
+                            (key, rect, tex)
+                        });
+                    }
+                    if let Some((_, rect, tex)) = &self.lasso_preview {
+                        let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let [r, g, b] = paint_rgb;
+                        let (base, alpha) = match action {
+                            LassoAction::Fill => {
+                                (Color32::from_rgb(ch(r), ch(g), ch(b)), (0.35 * paint_opacity).clamp(0.12, 0.6))
+                            }
+                            LassoAction::Erase => (Color32::from_rgb(235, 85, 92), 0.28),
+                        };
+                        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                        painter.image(tex.id(), *rect, uv, base.gamma_multiply(alpha));
+                    }
+                }
+                painter.add(Shape::line(closed.clone(), Stroke::new(2.5, Color32::from_black_alpha(145))));
+                painter.extend(Shape::dashed_line_with_offset(
+                    &closed,
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 248, 224, 240)),
+                    &[6.0],
+                    &[4.0],
+                    0.0,
+                ));
+            } else {
+                self.lasso_preview = None;
+            }
+        } else if let Some(&first) = path.first() {
+            self.lasso_preview = None;
             dashed(&painter, &path);
             painter.circle_filled(first, 5.5, argb(START_DOT));
+        } else {
+            self.lasso_preview = None;
         }
         if self.polyline_armed && !self.polyline.is_empty() {
             let points: Vec<Pos2> = self.polyline.iter().map(|&p| polyline_screen(session, p, ppp)).collect();
@@ -1682,10 +1820,118 @@ mod tests {
         // edit", not proof of undo-stack integrity.
         assert_eq!(session.edits(), edits_before, "Escape must not count an edit");
     }
+
+    #[test]
+    fn direct_lasso_hides_selection_bar_and_rasterizes_concave_preview() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        // Concave L-shape: top-right quadrant [50..80, 20..50] is outside the polygon.
+        let poly = [
+            pos2(20.0, 20.0),
+            pos2(50.0, 20.0),
+            pos2(50.0, 50.0),
+            pos2(80.0, 50.0),
+            pos2(80.0, 80.0),
+            pos2(20.0, 80.0),
+        ];
+        let (rect, img) = rasterize_lasso_mask(&poly, screen).expect("valid L-shaped preview");
+        let w = img.width();
+        let pixel_a = |x: f32, y: f32| -> u8 {
+            let ix = (x - rect.left()).round() as usize;
+            let iy = (y - rect.top()).round() as usize;
+            img.pixels[iy * w + ix].a()
+        };
+        assert!(pixel_a(35.0, 35.0) > 200, "inside vertical arm must be filled");
+        assert!(pixel_a(65.0, 65.0) > 200, "inside horizontal arm must be filled");
+        assert_eq!(pixel_a(65.0, 35.0), 0, "concave notch must stay transparent");
+
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut look = Look::default();
+        let session = CanvasSession::new(256, 256);
+        let mut selection = Selection::default();
+        selection.open_lasso_action(&session, LassoAction::Fill);
+        assert!(selection.is_direct_lasso());
+
+        let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut output = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx().clone();
+            _ = selection.show_with_paint(&ctx, &mut look, &session, 44.0, false, [0.8, 0.2, 0.3], 0.9);
+        });
+        let mut has_toolbar_text = false;
+        for clipped in &output.shapes {
+            if let Shape::Text(t) = &clipped.shape {
+                let s = t.galley.text();
+                if s == "Automatic" || s == "Clear" {
+                    has_toolbar_text = true;
+                }
+            }
+        }
+        output.textures_delta.clear();
+        assert!(!has_toolbar_text, "direct Lasso Fill must not show the Selection toolbar");
+    }
 }
 
 /// A path drawn as the selection's outline: thin dark dashes over light ones.
 fn dashed(painter: &egui::Painter, points: &[Pos2]) {
     painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH_GAP)), &[5.0], &[5.0], 5.0));
     painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH)), &[5.0], &[5.0], 0.0));
+}
+
+fn lasso_preview_key(points: &[Pos2]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    points.len().hash(&mut h);
+    for p in points {
+        ((p.x * 2.0).round() as i32).hash(&mut h);
+        ((p.y * 2.0).round() as i32).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Rasterizes a closed freehand polygon (`FillRule::EvenOdd`) bounded to `screen` as a premultiplied
+/// white alpha mask so any ink colour & opacity can tint it cheaply in [`egui`].
+fn rasterize_lasso_mask(points: &[Pos2], screen: Rect) -> Option<(Rect, egui::ColorImage)> {
+    let first = *points.first()?;
+    if points.len() < 3 {
+        return None;
+    }
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x;
+    let mut max_y = first.y;
+    for &p in points {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let bounds = Rect::from_min_max(pos2(min_x.floor(), min_y.floor()), pos2(max_x.ceil(), max_y.ceil()))
+        .intersect(screen);
+    if bounds.width() < 2.0 || bounds.height() < 2.0 {
+        return None;
+    }
+    let max_side = 1024.0_f32;
+    let scale = (max_side / bounds.width().max(bounds.height())).min(1.0);
+    let pw = (bounds.width() * scale).ceil().max(2.0) as u32;
+    let ph = (bounds.height() * scale).ceil().max(2.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    let mut pb = resvg::tiny_skia::PathBuilder::new();
+    pb.move_to((first.x - bounds.left()) * scale, (first.y - bounds.top()) * scale);
+    for &p in points.iter().skip(1) {
+        pb.line_to((p.x - bounds.left()) * scale, (p.y - bounds.top()) * scale);
+    }
+    pb.close();
+    let path = pb.finish()?;
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        resvg::tiny_skia::FillRule::EvenOdd,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
+    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data());
+    Some((bounds, img))
 }

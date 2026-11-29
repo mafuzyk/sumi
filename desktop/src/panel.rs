@@ -38,7 +38,8 @@ pub fn side_bar_at(ctx: &egui::Context, shown: bool, right: bool) {
 /// Where the side bar is this frame, if it shows.
 pub fn side_bar_shown_at(ctx: &egui::Context) -> Option<Rect> {
     let side = ctx.data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place")))?;
-    side.shown.then(|| crate::chrome::side_bar_rect(ctx.content_rect(), side.right))
+    let inset = crate::tool_rail::shown_at(ctx).map_or(0.0, |r| r.width() + 6.0);
+    side.shown.then(|| crate::chrome::side_bar_rect_inset(ctx.content_rect(), side.right, inset))
 }
 
 /// The Layers dock: how wide it is, and the narrowest window that shows it. Narrower windows keep
@@ -160,7 +161,8 @@ pub fn place(ctx: &egui::Context, width: f32, button_x: f32) -> (f32, f32) {
     let side = ctx
         .data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place")))
         .unwrap_or(SideBarPlace { shown: true, right: false });
-    let clear = if side.shown { pc::SIDE_BAR_WIDTH + POPOVER_GAP } else { POPOVER_GAP };
+    let rail = crate::tool_rail::shown_at(ctx).map_or(0.0, |r| r.width() + 6.0);
+    let clear = rail + if side.shown { pc::SIDE_BAR_WIDTH + POPOVER_GAP } else { POPOVER_GAP };
     let (min_left, min_right) = if side.right { (POPOVER_GAP, clear) } else { (clear, POPOVER_GAP) };
     let tip = button_x + ARROW_SHIFT;
     let lo = screen.left() + min_left;

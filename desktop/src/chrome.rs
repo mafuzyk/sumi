@@ -382,7 +382,7 @@ pub fn status_bar_fits_between(window_width: f32, left_dock: Option<Rect>, right
 }
 
 /// Desktop document tab bar height directly under the top bar.
-pub const TAB_BAR_HEIGHT: f32 = 30.0;
+pub const TAB_BAR_HEIGHT: f32 = 26.0;
 
 /// One open artwork tab displayed in [`tab_bar`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -692,11 +692,22 @@ pub fn status_bar_with(
 }
 
 /// Where the side bar is in `window`, against its right edge or its left.
+#[allow(dead_code)]
 pub fn side_bar_rect(window: Rect, right: bool) -> Rect {
+    side_bar_rect_inset(window, right, 0.0)
+}
+
+/// Where the side bar is in `window`, offset inward from that edge by `edge_inset` (e.g. for the
+/// docked Tool Rail).
+pub fn side_bar_rect_inset(window: Rect, right: bool, edge_inset: f32) -> Rect {
     let (top, track_height) = pc::side_bar_fit(window.height());
     // shorter tracks bring what is under each up with them
     let shorter = pc::SLIDER_HEIGHT - track_height;
-    let left = if right { window.right() - pc::SIDE_BAR_WIDTH } else { window.left() };
+    let left = if right {
+        window.right() - edge_inset - pc::SIDE_BAR_WIDTH
+    } else {
+        window.left() + edge_inset
+    };
     Rect::from_min_size(pos2(left, window.top() + top), vec2(pc::SIDE_BAR_WIDTH, pc::SIDE_BAR_HEIGHT - shorter * 2.0))
 }
 
@@ -782,14 +793,18 @@ impl SideBar {
         // shorter tracks bring what is under each up with them
         let shorter = pc::SLIDER_HEIGHT - track_height;
         let opacity_top = OPACITY_TRACK_TOP - shorter;
-        let bar = side_bar_rect(window, right);
+        let edge_inset = crate::tool_rail::shown_at(&ctx).map_or(0.0, |r| r.width() + 6.0);
+        let bar = side_bar_rect_inset(window, right, edge_inset);
         // a control's left edge in the bar, mirrored on the right
         let x = |left: f32, width: f32| if right { pc::SIDE_BAR_WIDTH - left - width } else { left };
         let at = |l: f32, y: f32, w: f32, h: f32| Rect::from_min_size(bar.min + vec2(x(l, w), y), vec2(w, h));
         let tracks = [(Slider::Size, SIZE_TRACK_TOP, info.size), (Slider::Opacity, opacity_top, info.opacity)];
-        // its frost goes past the window's edge, so that side's corners are square
+        // its frost goes past the window's edge when flush, so that side's corners are square
         let ppp = ctx.pixels_per_point();
-        let past = if right {
+        let floating = edge_inset > 0.0;
+        let past = if floating {
+            bar
+        } else if right {
             bar.with_max_x(bar.right() + pc::SIDE_BAR_CORNER)
         } else {
             bar.with_min_x(bar.left() - pc::SIDE_BAR_CORNER)
@@ -805,10 +820,16 @@ impl SideBar {
             // per-frame dim as the bars and dock. The dim is in the key so the cached fill is
             // redrawn as it settles and reused once it is still.
             let dim = crate::panel::chrome_dim(&ctx);
-            look.shape(ui, "side bar", (right, track_height.to_bits(), dim.to_bits()), bar, |pixmap, t| {
+            look.shape(ui, "side bar", (right, floating, track_height.to_bits(), dim.to_bits()), bar, |pixmap, t| {
                 let mut pb = tiny_skia::PathBuilder::new();
                 let c = pc::SIDE_BAR_CORNER;
-                let corners = if right { [c, 0.0, 0.0, c] } else { [0.0, c, c, 0.0] };
+                let corners = if floating {
+                    [c; 4]
+                } else if right {
+                    [c, 0.0, 0.0, c]
+                } else {
+                    [0.0, c, c, 0.0]
+                };
                 round_rect(&mut pb, Rect::from_min_size(pos2(0.0, 0.0), bar.size()), corners);
                 for (_, y, _) in tracks {
                     let track = Rect::from_min_size(

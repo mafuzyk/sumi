@@ -66,6 +66,7 @@ mod system_clipboard;
 mod text;
 mod timelapse;
 mod tool_header;
+mod tool_rail;
 mod touch_keyboard;
 mod transform;
 mod transform_numeric;

@@ -202,6 +202,13 @@ impl BackgroundPick {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StudioTab {
+    Colour,
+    Nav,
+    Comic,
+}
+
 pub struct Interface {
     pub actions: Vec<Action>,
     /// Where the canvas shows, clear of the bar (points).
@@ -210,6 +217,11 @@ pub struct Interface {
     dock_rect: Option<Rect>,
     /// The optional Colours dock's rect this frame, if it shows.
     colours_dock_rect: Option<Rect>,
+    /// Vertical studio Tool Rail rect this frame, if shown.
+    tool_rail_rect: Option<Rect>,
+    /// Upper tab shown in the right Studio Dock (`Colour | Nav | Comic`) and whether it is expanded.
+    studio_tab: StudioTab,
+    studio_top_open: bool,
     /// The window's width in points, updated when opened and each frame for status bar fitting.
     window_width: Option<f32>,
     /// A popover is open: a press on the canvas only closes it.
@@ -369,6 +381,9 @@ impl Default for Interface {
             canvas_rect: Rect::EVERYTHING,
             dock_rect: None,
             colours_dock_rect: None,
+            tool_rail_rect: None,
+            studio_tab: StudioTab::Colour,
+            studio_top_open: true,
             window_width: None,
             popover_open: false,
             panel_lets_through: false,
@@ -538,6 +553,7 @@ impl Interface {
         self.end_background_pick(session);
         self.dock_rect = None;
         self.colours_dock_rect = None;
+        self.tool_rail_rect = None;
         self.library.finish_importing(session);
         self.end_recolor(session);
         self.comic.open = false;
@@ -603,12 +619,18 @@ impl Interface {
     /// remaining strip beside the Layers dock is narrower than `STATUS_BAR_MIN_WIDTH`).
     fn left_right_docks(&self) -> (Option<Rect>, Option<Rect>) {
         let mid = self.window_width.unwrap_or(1440.0) * 0.5;
-        let (mut left, mut right) = (None, None);
-        for d in [self.dock_rect, self.colours_dock_rect].into_iter().flatten() {
+        let (mut left, mut right) = (None::<Rect>, None::<Rect>);
+        for d in [self.dock_rect, self.colours_dock_rect, self.tool_rail_rect].into_iter().flatten() {
             if d.center().x <= mid {
-                left = Some(d);
+                left = Some(match left {
+                    Some(prev) if prev.right() > d.right() => prev,
+                    _ => d,
+                });
             } else {
-                right = Some(d);
+                right = Some(match right {
+                    Some(prev) if prev.left() < d.left() => prev,
+                    _ => d,
+                });
             }
         }
         (left, right)
@@ -918,9 +940,11 @@ impl Interface {
             self.canvas_rect = Rect::EVERYTHING;
             self.dock_rect = None;
             self.colours_dock_rect = None;
+            self.tool_rail_rect = None;
             self.navigator.close();
             crate::panel::layers_dock_at(&ctx, None);
             crate::panel::colours_dock_at(&ctx, None);
+            crate::tool_rail::set_shown_at(&ctx, None);
             session.set_fit_insets(0.0, 0.0, 0.0, 0.0);
             self.hover_cursor(&ctx, session, &info, input);
             self.overlays.show(ui, &mut self.look, colour, false);
@@ -954,6 +978,13 @@ impl Interface {
         );
         self.colours_dock_rect = colours_dock;
         crate::panel::colours_dock_at(&ctx, colours_dock);
+        let colours_same_side = colours_dock
+            .is_some_and(|c| (c.center().x <= ctx.content_rect().center().x) == !self.prefs.right_handed);
+        let tool_rail = (!colours_same_side)
+            .then(|| crate::tool_rail::rect(ctx.content_rect(), self.top_inset(), self.prefs.right_handed))
+            .flatten();
+        self.tool_rail_rect = tool_rail;
+        crate::tool_rail::set_shown_at(&ctx, tool_rail);
         if colours_dock.is_some() && self.open == Some(Popover::Colour) {
             self.open = None;
         }
@@ -1068,7 +1099,7 @@ impl Interface {
         let adjusting = session.adjustment_shown();
         let side_bar = self.side_bar_shown
             && !self.transform.on
-            && !self.selection.on
+            && (!self.selection.on || self.selection.is_direct_lasso())
             && session.touch_layer_opacity().is_none()
             && !self.text.editing()
             && (adjusting.adjustment.is_none() || adjusting.pencil);
@@ -1105,6 +1136,98 @@ impl Interface {
         }
         if taps.modify_tapped && !used {
             self.tap_modify(&ctx, session);
+        }
+        if let Some(rail) = self.tool_rail_rect {
+            let rail_state = crate::tool_rail::RailState {
+                tool: info.tool,
+                bucket: self.drop.filling(),
+                lasso: self.selection.active_lasso(),
+                select_kind: self.selection.active_kind(),
+                transform: self.transform.on,
+                eyedropper: session.pick_next(),
+                guide_on: session.guide().on,
+                comic_open: self.comic.open
+                    || (self.dock_rect.is_some() && self.studio_top_open && self.studio_tab == StudioTab::Comic),
+                model: self.model,
+            };
+            if let Some(chosen) =
+                crate::tool_rail::show(&ctx, &mut self.look, rail, self.prefs.right_handed, &rail_state)
+            {
+                use crate::tool_rail::RailTool;
+                match chosen {
+                    RailTool::Brush | RailTool::Smudge | RailTool::Erase => {
+                        let tool = match chosen {
+                            RailTool::Smudge => ToolKind::Smudge,
+                            RailTool::Erase => ToolKind::Erase,
+                            _ => ToolKind::Paint,
+                        };
+                        let goes_on = self.switch_modes(session, ModeButton::Tool);
+                        if goes_on && info.tool == tool && self.open.is_none_or(|o| o == Popover::Brushes) {
+                            self.toggle(session, Popover::Brushes);
+                        } else {
+                            self.choose_tool(session, tool);
+                            self.open = None;
+                        }
+                    }
+                    RailTool::Bucket => {
+                        if self.drop.filling() {
+                            self.drop.end_filling();
+                        } else {
+                            self.switch_modes(session, ModeButton::Tool);
+                            self.open = None;
+                            self.drop.start_filling();
+                        }
+                    }
+                    RailTool::LassoFill => {
+                        if self.selection.active_lasso() == Some(sumi_core::LassoAction::Fill) {
+                            self.selection.close(session);
+                        } else {
+                            self.switch_modes(session, ModeButton::Selection);
+                            self.open = None;
+                            self.selection.open_lasso_action(session, sumi_core::LassoAction::Fill);
+                        }
+                    }
+                    RailTool::LassoErase => {
+                        if self.selection.active_lasso() == Some(sumi_core::LassoAction::Erase) {
+                            self.selection.close(session);
+                        } else {
+                            self.switch_modes(session, ModeButton::Selection);
+                            self.open = None;
+                            self.selection.open_lasso_action(session, sumi_core::LassoAction::Erase);
+                        }
+                    }
+                    RailTool::MagicWand => {
+                        if self.selection.active_kind() == Some(sumi_core::SelectKind::Automatic) {
+                            self.selection.close(session);
+                        } else {
+                            self.switch_modes(session, ModeButton::Selection);
+                            self.open = None;
+                            self.selection.open_kind(session, sumi_core::SelectKind::Automatic);
+                        }
+                    }
+                    RailTool::Selection => self.toggle_selection(session),
+                    RailTool::Transform => self.toggle_transform(session),
+                    RailTool::Eyedropper => session.set_pick_next(!session.pick_next()),
+                    RailTool::Text => self.add_text(&ctx, session),
+                    RailTool::Symmetry => _ = session.set_guide_on(!session.guide().on),
+                    RailTool::SymmetryEdit => {
+                        self.open = None;
+                        self.guide_editor.begin(&ctx, session);
+                    }
+                    RailTool::Comic => {
+                        if self.dock_rect.is_some() && !self.comic.open {
+                            if self.studio_top_open && self.studio_tab == StudioTab::Comic {
+                                self.studio_tab = StudioTab::Colour;
+                            } else {
+                                self.studio_tab = StudioTab::Comic;
+                                self.studio_top_open = true;
+                            }
+                        } else {
+                            self.comic.open = !self.comic.open;
+                        }
+                    }
+                }
+            }
         }
         self.hover_cursor(&ctx, session, &info, input);
         self.selection_pointer(&ctx, input);
@@ -1144,14 +1267,116 @@ impl Interface {
             // the background's picker, and raw touches never run under either or under a modal
             let interactive = dock_modal || (self.background_pick.is_none() && self.open.is_none());
             let gestures = self.background_pick.is_none() && self.open.is_none() && !dock_modal;
-            // the Navigator shares the dock, above the Layers: the same width and frame, where
-            // the dock is tall enough for both and the canvas is a page rather than a 3D scene
+            // Stacked Studio Dock header (`Colour | Nav | Comic`) + collapsible upper slot above Layers
             let model_scene = session.model_info().is_some() && !session.model_flat();
-            let (navigator, layers) = crate::navigator::Navigator::shown(dock, model_scene)
-                .map_or((None, dock), |(navigator, layers)| (Some(navigator), layers));
-            match navigator {
-                Some(section) => {
-                    // where the view is read: the window less the interface both keep clear
+            if model_scene && self.studio_tab == StudioTab::Nav {
+                self.studio_tab = StudioTab::Colour;
+            }
+            let (top_slot, layers) = if dock.height() >= 520.0 {
+                let header_h = 30.0;
+                let header = Rect::from_min_size(dock.min, vec2(dock.width(), header_h));
+                let slot_h = (dock.height() * 0.44).clamp(240.0, 320.0);
+                let top_rect = self
+                    .studio_top_open
+                    .then(|| Rect::from_min_size(egui::pos2(dock.left(), header.bottom()), vec2(dock.width(), slot_h)));
+                let layers_top = top_rect.map_or(header.bottom(), |r| r.bottom());
+                let layers_rect = Rect::from_min_max(egui::pos2(dock.left(), layers_top), dock.max);
+
+                let dim = crate::panel::chrome_dim(&ctx);
+                egui::Area::new(egui::Id::unique("studio dock tabs"))
+                    .fixed_pos(header.min)
+                    .default_size(header.size())
+                    .constrain(false)
+                    .order(egui::Order::Middle)
+                    .show(&ctx, |ui| {
+                        ui.set_max_size(header.size());
+                        ui.allocate_exact_size(header.size(), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(header, 0.0, crate::look::receded(argb(crate::panel::DOCK_HEADER_FILL), dim));
+                        let edge_x = if !self.prefs.right_handed { header.left() } else { header.right() };
+                        painter.line_segment(
+                            [egui::pos2(edge_x, header.top()), egui::pos2(edge_x, header.bottom())],
+                            Stroke::new(1.0, argb(crate::panel::DOCK_EDGE)),
+                        );
+                        painter.line_segment(
+                            [egui::pos2(header.left(), header.bottom() - 0.5), egui::pos2(header.right(), header.bottom() - 0.5)],
+                            Stroke::new(1.0, argb(crate::panel::DOCK_EDGE)),
+                        );
+                        let toggle_rect =
+                            Rect::from_min_size(egui::pos2(header.right() - 32.0, header.top() + 3.0), vec2(26.0, 24.0));
+                        let tabs = [(StudioTab::Colour, "Colour"), (StudioTab::Nav, "Nav"), (StudioTab::Comic, "Comic")];
+                        let tab_w = ((header.width() - 44.0) / 3.0).floor();
+                        for (i, (tab, label)) in tabs.into_iter().enumerate() {
+                            let disabled = tab == StudioTab::Nav && model_scene;
+                            let cell = Rect::from_min_size(
+                                egui::pos2(header.left() + 8.0 + i as f32 * tab_w, header.top() + 3.0),
+                                vec2(tab_w - 4.0, 24.0),
+                            );
+                            let active = self.studio_top_open && self.studio_tab == tab;
+                            if active {
+                                painter.rect_filled(cell, 6.0, argb(pc::ACCENT));
+                            }
+                            let fg = if active {
+                                argb(pc::ACCENT_INK)
+                            } else if disabled {
+                                argb(crate::panel::CHEVRON_GLYPH).gamma_multiply(0.5)
+                            } else {
+                                argb(pc::BAR_TEXT)
+                            };
+                            crate::look::text(
+                                painter,
+                                cell.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                12.0,
+                                crate::look::Weight::Medium,
+                                fg,
+                            );
+                            let resp = ui
+                                .interact(cell, ui.scope_id().with(("studio tab", i)), egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if !disabled && resp.clicked() {
+                                if self.studio_tab == tab && self.studio_top_open {
+                                    self.studio_top_open = false;
+                                } else {
+                                    self.studio_tab = tab;
+                                    self.studio_top_open = true;
+                                }
+                            }
+                        }
+                        let chev_resp = ui
+                            .interact(toggle_rect, ui.scope_id().with("studio top collapse"), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if self.studio_top_open { "Collapse panel" } else { "Expand panel" });
+                        if chev_resp.hovered() {
+                            painter.rect_filled(toggle_rect, 6.0, argb(crate::panel::CHEVRON_DISC));
+                        }
+                        let chev_c = toggle_rect.center();
+                        let pts = if self.studio_top_open {
+                            vec![
+                                egui::pos2(chev_c.x - 4.5, chev_c.y - 2.0),
+                                egui::pos2(chev_c.x + 4.5, chev_c.y - 2.0),
+                                egui::pos2(chev_c.x, chev_c.y + 3.0),
+                            ]
+                        } else {
+                            vec![
+                                egui::pos2(chev_c.x - 2.0, chev_c.y - 4.5),
+                                egui::pos2(chev_c.x + 3.0, chev_c.y),
+                                egui::pos2(chev_c.x - 2.0, chev_c.y + 4.5),
+                            ]
+                        };
+                        painter.add(egui::Shape::convex_polygon(pts, argb(pc::BAR_TEXT), Stroke::NONE));
+                        if chev_resp.clicked() {
+                            self.studio_top_open = !self.studio_top_open;
+                        }
+                    });
+                (top_rect, layers_rect)
+            } else {
+                (None, dock)
+            };
+
+            match (top_slot, self.studio_tab) {
+                (Some(section), StudioTab::Nav) if !model_scene => {
                     let area = self.canvas_area(ctx.content_rect());
                     if self.navigator.show(
                         &ctx,
@@ -1166,7 +1391,19 @@ impl Interface {
                         self.reference.on = !self.reference.on;
                     }
                 }
-                None => self.navigator.close(),
+                (Some(section), StudioTab::Colour) => {
+                    self.navigator.close();
+                    self.colours.set_triangle(self.prefs.plugins.colour_triangle());
+                    let picker =
+                        self.prefs.plugins.picker_on().then(|| (Arc::clone(&self.prefs.plugins), Arc::clone(session)));
+                    self.colours.set_picker(picker);
+                    self.colours.draw_compact_slot(&ctx, &mut self.look, session, &mut self.drop, section);
+                }
+                (Some(section), StudioTab::Comic) => {
+                    self.navigator.close();
+                    self.comic.draw_docked(&ctx, session, self.colours.rgb(), section);
+                }
+                _ => self.navigator.close(),
             }
             _ = self.layers.show_dock(
                 &ctx,
@@ -1256,7 +1493,15 @@ impl Interface {
         self.plugin_panel(&ctx, session, &mut backdrops);
         crate::model_picture::show(&ctx, &mut self.look, session);
         self.selection.pointer_suppressed = input.polyline_gesture;
-        if let Some(on) = self.selection.show(&ctx, &mut self.look, session, pc::BAR_HEIGHT, self.model) {
+        if let Some(on) = self.selection.show_with_paint(
+            &ctx,
+            &mut self.look,
+            session,
+            pc::BAR_HEIGHT,
+            self.model,
+            self.colours.rgb(),
+            info.opacity,
+        ) {
             self.prefs.selection_x_ray = on;
             self.prefs.keep();
         }
@@ -3092,7 +3337,12 @@ impl Interface {
                     Some(Act::AddText) => self.add_text(ctx, session),
                     Some(Act::ComicTools) => {
                         self.open = None;
-                        self.comic.open = true;
+                        if self.dock_rect.is_some() {
+                            self.studio_tab = StudioTab::Comic;
+                            self.studio_top_open = true;
+                        } else {
+                            self.comic.open = true;
+                        }
                     }
                     Some(
                         act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto),
@@ -3770,6 +4020,7 @@ mod layers_dock_tests {
             session.resize_window(width as u32, height as u32);
             session.show_in(width as u32, height as u32);
             let mut state = Interface::default();
+            state.prefs.layers_dock = true;
             state.opened(&session, 1.0, vec2(width, height));
             let mut input = Input::default();
             let raw = || egui::RawInput {
@@ -3786,13 +4037,26 @@ mod layers_dock_tests {
             }
             let section =
                 state.dock_rect.and_then(|dock| crate::navigator::Navigator::shown(dock, false)).map(|(s, _)| s);
-            assert_eq!(section.is_some(), shown, "the Navigator shows with the dock ({width}x{height})");
+            assert_eq!(section.is_some(), shown, "the dock shows upper studio slot ({width}x{height})");
             if let Some(section) = section {
+                let studio_colour = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("colours compact studio slot"));
+                assert_eq!(
+                    ctx.layer_id_at(section.center()),
+                    Some(studio_colour),
+                    "the Studio Dock opens with Colours slot at {width}x{height}"
+                );
+                state.studio_tab = StudioTab::Nav;
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(raw(), |ui| {
+                        let _ = state.show_frame(ui, &session, &mut input);
+                    });
+                    out.textures_delta.clear();
+                }
                 let navigator = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("navigator dock"));
                 assert_eq!(
                     ctx.layer_id_at(section.center()),
                     Some(navigator),
-                    "the Navigator paints in the dock at {width}x{height}"
+                    "the Navigator paints in the Nav studio tab at {width}x{height}"
                 );
             } else {
                 assert_eq!(state.dock_rect, None, "a compact window keeps the popover, and no Navigator");
@@ -4024,6 +4288,7 @@ mod brush_pill_tests {
             session.resize_window(width as u32, height as u32);
             session.show_in(width as u32, height as u32);
             let mut state = Interface::default();
+            state.prefs.layers_dock = true;
             state.opened(&session, 1.0, vec2(width, height));
             let mut harness = Harness { ctx, state, input: Input::default(), session, width, height, time: 0.0 };
             // Areas size on their first pass; warm up so the bar and its popover are interactable.

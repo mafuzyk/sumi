@@ -1246,6 +1246,157 @@ impl Colours {
         close_clicked
     }
 
+    /// Compact Colours picker inside the stacked right Studio Dock slot (`rect` ~240-320 px tall).
+    pub fn draw_compact_slot(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        drop: &mut ColourDrop,
+        rect: Rect,
+    ) {
+        let dim = crate::panel::chrome_dim(ctx);
+        let mut hex_row = Rect::NOTHING;
+
+        egui::Area::new(egui::Id::unique("colours compact studio slot"))
+            .fixed_pos(rect.min)
+            .default_size(rect.size())
+            .constrain(false)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                ui.set_max_size(rect.size());
+                ui.set_clip_rect(rect);
+                ui.allocate_exact_size(rect.size(), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, crate::look::receded(argb(panel::DOCK_FILL), dim));
+                ui.painter().line_segment(
+                    [pos2(rect.left(), rect.top()), pos2(rect.left(), rect.bottom())],
+                    egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
+                );
+                ui.painter().line_segment(
+                    [pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],
+                    egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
+                );
+
+                let mut y = rect.top() + 8.0;
+                let modes = [
+                    (Mode::Disc, "Disc"),
+                    (Mode::Classic, "Classic"),
+                    (Mode::Value, "Value"),
+                    (Mode::Palettes, "Palettes"),
+                ];
+                let strip = Rect::from_min_size(pos2(rect.left() + 10.0, y), vec2(rect.width() - 20.0, 24.0));
+                ui.painter().rect_filled(strip, 7.0, argb(SET_CELL));
+                let tab_w = strip.width() / modes.len() as f32;
+                for (i, (mode, label)) in modes.into_iter().enumerate() {
+                    let cell = Rect::from_min_size(pos2(strip.left() + i as f32 * tab_w, strip.top()), vec2(tab_w, 24.0));
+                    let active = self.mode == mode;
+                    if active {
+                        ui.painter().rect_filled(cell.shrink(2.0), 5.0, argb(pc::ACCENT));
+                    }
+                    let ink = if active { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) };
+                    text(ui.painter(), cell.center(), Align2::CENTER_CENTER, label, 11.5, Weight::Medium, ink);
+                    if ui.interact(cell, ui.scope_id().with(("compact col mode", i)), Sense::click()).clicked() {
+                        self.mode = mode;
+                        self.hex = None;
+                    }
+                }
+                y += 30.0;
+
+                let avail_h = (rect.bottom() - y - 8.0).max(96.0);
+                let side = (rect.width() - 32.0).clamp(140.0, avail_h.min(244.0));
+                let rgb = to_hex(self.rgb());
+
+                match self.mode {
+                    Mode::Palettes => {
+                        self.palettes_view(ui, look, session, rect, y, avail_h);
+                    }
+                    Mode::Disc | Mode::Harmony => {
+                        let picker = Rect::from_min_size(pos2(rect.center().x - side / 2.0, y), vec2(side, side));
+                        if self.model_disc(ui, picker) {
+                            self.send(session);
+                        }
+                        if self.model() == ColourModel::Hsb {
+                            let label = if self.pickers.disc_triangle { "Tri" } else { "Disc" };
+                            let pill = Rect::from_min_size(pos2(picker.right() - 40.0, picker.top() + 2.0), vec2(38.0, 20.0));
+                            let resp = ui
+                                .interact(pill, ui.scope_id().with("compact disc tri"), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Switch Disc / HSV Triangle");
+                            ui.painter().rect_filled(pill, 5.0, if resp.hovered() { argb(MODEL_BUTTON) } else { argb(SET_CELL) });
+                            text(ui.painter(), pill.center(), Align2::CENTER_CENTER, label, 11.0, Weight::Medium, argb(PANEL_TITLE));
+                            if resp.clicked() {
+                                self.pickers.disc_triangle = !self.pickers.disc_triangle;
+                                self.toggled_disc_triangle = true;
+                            }
+                        }
+                    }
+                    Mode::Classic => {
+                        let sq_h = (avail_h - 90.0).clamp(76.0, 152.0);
+                        let sq_w = (rect.width() - 28.0).clamp(160.0, 260.0);
+                        let sq = Rect::from_min_size(pos2(rect.center().x - sq_w / 2.0, y), vec2(sq_w, sq_h));
+                        if self.model_square(ui, sq) {
+                            self.send(session);
+                        }
+                        y = sq.bottom() + 6.0;
+                        for ch in 0..3 {
+                            let row = Rect::from_min_size(pos2(sq.left(), y), vec2(sq_w, 24.0));
+                            if self.model_slider(ui, row, &format!("compact classic {ch}"), ch) {
+                                self.send(session);
+                            }
+                            y += 27.0;
+                        }
+                    }
+                    Mode::Value => {
+                        let [r, g, b] = [rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF];
+                        let mut changed = None;
+                        for (idx, (label, val_u32, colours)) in [
+                            ("R", r, vec![rgb_of(0, g, b), rgb_of(255, g, b)]),
+                            ("G", g, vec![rgb_of(r, 0, b), rgb_of(r, 255, b)]),
+                            ("B", b, vec![rgb_of(r, g, 0), rgb_of(r, g, 255)]),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let row = Rect::from_min_size(pos2(rect.left() + 14.0, y), vec2(rect.width() - 28.0, 26.0));
+                            text(ui.painter(), pos2(row.left(), row.center().y), Align2::LEFT_CENTER, label, 11.5, Weight::Medium, argb(PANEL_TITLE));
+                            let track_rect = Rect::from_min_max(pos2(row.left() + 18.0, row.top() + 3.0), pos2(row.right(), row.bottom() - 3.0));
+                            if let Some(to) = slider_row(ui, track_rect, ("compact val", idx), val_u32 as f32 / 255.0, &colours) {
+                                let byte = (to * 255.0).round() as u32;
+                                changed = Some(match idx {
+                                    0 => byte << 16 | g << 8 | b,
+                                    1 => r << 16 | byte << 8 | b,
+                                    _ => r << 16 | g << 8 | byte,
+                                });
+                            }
+                            y += 30.0;
+                        }
+                        if let Some(new_rgb) = changed {
+                            self.set_rgb(session, new_rgb);
+                        }
+                        let hx = Rect::from_min_size(pos2(rect.left() + 14.0, y + 4.0), vec2(rect.width() - 28.0, 26.0));
+                        ui.painter().rect_filled(hx, 6.0, argb(HEX_FIELD));
+                        let hex_str = format!("#{:06X}", to_hex(self.rgb()));
+                        text(ui.painter(), hx.center(), Align2::CENTER_CENTER, &hex_str, 12.0, Weight::SemiBold, argb(PANEL_TITLE));
+                        if ui.interact(hx, ui.scope_id().with("compact hex"), Sense::click()).clicked() {
+                            self.hex = Some(String::new());
+                        }
+                        hex_row = hx;
+                        y = hx.bottom() + 8.0;
+                        if y + 44.0 < rect.bottom() {
+                            self.history_strip(ui, session, rect, y);
+                        }
+                    }
+                }
+                let _ = drop;
+            });
+
+        if self.mode == Mode::Value
+            && let Some(rgb) = hex_pad(ctx, look, &mut self.hex, hex_row)
+        {
+            self.set_rgb(session, rgb);
+        }
+    }
+
     /// The last ten colours painted with, in a strip 36 tall from `y`; one tapped is taken.
     fn history_strip(&mut self, ui: &Ui, session: &CanvasSession, body: Rect, y: f32) {
         let strip = Rect::from_min_size(pos2(body.left() + 8.0, y), vec2(body.width() - 16.0, 36.0));
