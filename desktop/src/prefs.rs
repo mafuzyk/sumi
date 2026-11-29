@@ -90,6 +90,14 @@ pub struct Prefs {
     pub drag_image_format: usize,
     /// Recolor's Flood, kept from one time to the next.
     pub recolor_threshold: f32,
+    /// Mineral accent theme for studio surfaces.
+    pub mineral_accent: crate::look::MineralAccent,
+    /// Optional docked Colours panel beside the canvas.
+    pub colours_dock: bool,
+    /// HSV triangle inside the Color Disc ring (instead of inner disc).
+    pub colour_disc_triangle: bool,
+    /// Periodic crash-recovery snapshots saved into `app_dir()/recovery`.
+    pub crash_recovery: bool,
 }
 
 impl Default for Prefs {
@@ -129,6 +137,10 @@ impl Default for Prefs {
             drag_format: 0,
             drag_image_format: 0,
             recolor_threshold: 0.0,
+            mineral_accent: crate::look::MineralAccent::Rose,
+            colours_dock: false,
+            colour_disc_triangle: false,
+            crash_recovery: true,
         }
     }
 }
@@ -192,6 +204,12 @@ impl Prefs {
                     p.drag_image_format = value.parse::<usize>().map_or(0, |t| t.min(DRAG_IMAGE_FORMATS.len() - 1))
                 }
                 "recolor_threshold" => p.recolor_threshold = unit.unwrap_or(0.0),
+                "mineral_accent" => {
+                    p.mineral_accent = crate::look::MineralAccent::of_key(value).unwrap_or(p.mineral_accent);
+                }
+                "colours_dock" => p.colours_dock = on,
+                "colour_disc_triangle" => p.colour_disc_triangle = on,
+                "crash_recovery" => p.crash_recovery = on,
                 "actions_tab" => p.actions_tab = value.parse::<usize>().map_or(0, |t| t.min(5)),
                 "curve" => {
                     let numbers: Vec<f32> = value.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -205,6 +223,7 @@ impl Prefs {
         }
         // the interface shows as it was left
         crate::look::set_light(p.light_interface);
+        crate::look::set_mineral_accent(p.mineral_accent);
         p
     }
 
@@ -244,6 +263,10 @@ impl Prefs {
             format!("drag_format {}", self.drag_format),
             format!("drag_image_format {}", self.drag_image_format),
             format!("recolor_threshold {}", self.recolor_threshold),
+            format!("mineral_accent {}", self.mineral_accent.key()),
+            format!("colours_dock {}", self.colours_dock),
+            format!("colour_disc_triangle {}", self.colour_disc_triangle),
+            format!("crash_recovery {}", self.crash_recovery),
         ];
         let lines: Vec<String> = lines.into_iter().chain(self.plugins.kept_lines()).collect();
         crate::files::keep_text("interface", &(lines.join("\n") + "\n"));
@@ -252,6 +275,7 @@ impl Prefs {
     /// The artwork follows them.
     pub fn apply(&self, session: &CanvasSession) {
         crate::look::set_light(self.light_interface);
+        crate::look::set_mineral_accent(self.mineral_accent);
         session.set_light_interface(self.light_interface);
         session.set_selection_x_ray(self.selection_x_ray);
         session.set_brush_scaling(self.brush_on_screen);

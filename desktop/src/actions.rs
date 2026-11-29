@@ -121,6 +121,10 @@ pub enum Act {
     BrushCursor,
     ProjectCanvas,
     ResetInput,
+    MineralAccent,
+    ColoursDock,
+    CrashRecovery,
+    ComicTools,
 }
 
 /// The panel's pages: the tabs, or one Prefs opened.
@@ -310,6 +314,7 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                 ),
                 Private("Take a photo", "Take a private photo", None, None),
                 Button("Add text", None, Some(Act::AddText)),
+                Button("Comic & Manga Tools…", None, Some(Act::ComicTools)),
             ],
             vec![
                 Button("Cut", None, Some(Act::Cut)),
@@ -385,7 +390,9 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
             vec![
                 vec![
                     Switch("Light interface", prefs.light_interface, Some(Act::LightInterface)),
+                    Button("Studio accent", Some(prefs.mineral_accent.name()), Some(Act::MineralAccent)),
                     Switch("Right-hand interface", prefs.right_handed, Some(Act::RightHanded)),
+                    Switch("Colours dock", prefs.colours_dock, Some(Act::ColoursDock)),
                     Button(
                         "Brush scaling",
                         Some(if prefs.brush_on_screen { "Screen" } else { "Canvas" }),
@@ -416,7 +423,10 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
                         Slid::SelectionVisibility,
                     ),
                 ],
-                vec![Switch("Size & Opacity sidebar", showing.side_bar, Some(Act::SideBar))],
+                vec![
+                    Switch("Size & Opacity sidebar", showing.side_bar, Some(Act::SideBar)),
+                    Switch("Crash recovery snapshots", prefs.crash_recovery, Some(Act::CrashRecovery)),
+                ],
             ]
         }
         _ => vec![
@@ -697,6 +707,19 @@ impl Actions {
             }
             Some(Tapped::Act(Act::LightInterface)) => {
                 prefs.light_interface = !prefs.light_interface;
+                Some(Act::Prefs)
+            }
+            Some(Tapped::Act(Act::MineralAccent)) => {
+                prefs.mineral_accent = prefs.mineral_accent.next();
+                crate::look::set_mineral_accent(prefs.mineral_accent);
+                Some(Act::Prefs)
+            }
+            Some(Tapped::Act(Act::ColoursDock)) => {
+                prefs.colours_dock = !prefs.colours_dock;
+                Some(Act::Prefs)
+            }
+            Some(Tapped::Act(Act::CrashRecovery)) => {
+                prefs.crash_recovery = !prefs.crash_recovery;
                 Some(Act::Prefs)
             }
             Some(Tapped::Act(Act::TipAttachment)) => {

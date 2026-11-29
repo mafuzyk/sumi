@@ -17,6 +17,7 @@ mod colour;
 mod colour_blob;
 mod colour_drag;
 mod colour_models;
+mod comic;
 mod crop;
 mod crop_edit;
 mod device;
@@ -114,6 +115,7 @@ pub use colour_models::{
     colour_model_square_side, colour_model_tracks, colour_models, oklab_of, oklab_of_hsv, oklab_slid, oklab_to_rgb,
     oklab_tracks, oklab_value_slid, oklab_value_tracks,
 };
+pub use comic::{ComicBalloonShape, ComicBalloonSpec, ComicFrameSpec, ComicScreentoneSpec};
 pub use crop_edit::CropShown;
 pub use device::keep_device;
 pub use frame::{configure, screen_profile};
@@ -305,6 +307,8 @@ pub struct CanvasInfo {
     pub can_undo: bool,
     pub can_redo: bool,
     pub zoom: f32,
+    /// Canvas rotation in radians (0 when upright).
+    pub rotation: f32,
     /// Frames shown with the canvas drawn on them.
     pub frames: u64,
     /// Time between the last two frames, milliseconds.
@@ -2338,6 +2342,7 @@ impl CanvasSession {
             ) || st.text_edit.as_ref().is_some_and(|e| e.has_step(false))
                 || st.plugin_steps().is_some_and(|(_, redo)| redo),
             zoom: st.view.map_or(1.0, |v| v.zoom()),
+            rotation: st.view.map_or(0.0, |v| v.rotation()),
             frames: st.frames,
             frame_interval_ms: st.frame_interval_ms,
             error: st.error.clone(),

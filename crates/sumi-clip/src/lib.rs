@@ -17,6 +17,7 @@ use sumi_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind, canv
 pub mod palettes;
 mod preflight;
 
+pub use clip_core::{Image as ComicImage, comic};
 pub use palettes::{ImportedPalette, PaletteImportError, import_palettes, import_palettes_bytes};
 
 /// CLIP STUDIO PAINT's `LayerLock` bits: 1 is the alpha lock, 2 the position lock and 16 the

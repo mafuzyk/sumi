@@ -36,9 +36,15 @@ const TOOL_HOLD_S: f64 = 0.4;
 const PICTURES: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"];
 const VIDEOS: [&str; 6] = ["mp4", "m4v", "mov", "wmv", "avi", "mkv"];
 
-/// The canvas, less the opaque Layers dock and opaque status bar.
-fn canvas_without_chrome(canvas: Rect, dock: Option<Rect>, status_bar: Option<Rect>) -> Rect {
-    let canvas = canvas_without_layers_dock(canvas, dock);
+/// The canvas, less any opaque side docks and opaque status bar.
+fn canvas_without_chrome(
+    canvas: Rect,
+    layers_dock: Option<Rect>,
+    colours_dock: Option<Rect>,
+    status_bar: Option<Rect>,
+) -> Rect {
+    let canvas = canvas_without_layers_dock(canvas, layers_dock);
+    let canvas = canvas_without_layers_dock(canvas, colours_dock);
     match status_bar.filter(|s| s.intersects(canvas)) {
         Some(status) => Rect::from_min_max(canvas.min, egui::pos2(canvas.max.x, canvas.max.y.min(status.top()))),
         None => canvas,
@@ -56,8 +62,38 @@ fn canvas_without_layers_dock(canvas: Rect, dock: Option<Rect>) -> Rect {
 }
 
 /// The canvas's fit insets (screen pixels: left, top, right, bottom): the side bar's, the top
-/// bar's, the Layers dock's, and the opaque status bar's. The opaque dock and opaque status bar
-/// keep their part even without Fit Canvas Inside Interface; full screen clears them all.
+/// bar's, optional left/right docks', and the opaque status bar's.
+#[allow(clippy::too_many_arguments)]
+fn fit_insets_docks(
+    fit_inside: bool,
+    bars_hidden: bool,
+    side_bar_shown: bool,
+    right_handed: bool,
+    left_dock_width: f32,
+    right_dock_width: f32,
+    top_bar_height: f32,
+    status_bar_shown: bool,
+    scale: f32,
+) -> [f32; 4] {
+    if bars_hidden {
+        return [0.0; 4];
+    }
+    let side =
+        if fit_inside && side_bar_shown { (pc::SIDE_BAR_WIDTH + crate::panel::POPOVER_GAP) * scale } else { 0.0 };
+    let top = if fit_inside { top_bar_height * scale } else { 0.0 };
+    let bottom = if status_bar_shown { crate::chrome::STATUS_BAR_HEIGHT * scale } else { 0.0 };
+    let mut left = if left_dock_width.is_finite() { left_dock_width.max(0.0) * scale } else { 0.0 };
+    let mut right = if right_dock_width.is_finite() { right_dock_width.max(0.0) * scale } else { 0.0 };
+    if right_handed {
+        right = right.max(side);
+    } else {
+        left = left.max(side);
+    }
+    [left, top, right, bottom]
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn fit_insets(
     fit_inside: bool,
     bars_hidden: bool,
@@ -67,16 +103,18 @@ fn fit_insets(
     status_bar_shown: bool,
     scale: f32,
 ) -> [f32; 4] {
-    if bars_hidden {
-        return [0.0; 4];
-    }
-    let dock = if dock_width.is_finite() { dock_width.max(0.0) } else { 0.0 } * scale;
-    let side =
-        if fit_inside && side_bar_shown { (pc::SIDE_BAR_WIDTH + crate::panel::POPOVER_GAP) * scale } else { 0.0 };
-    let top = if fit_inside { pc::BAR_HEIGHT * scale } else { 0.0 };
-    let bottom = if status_bar_shown { crate::chrome::STATUS_BAR_HEIGHT * scale } else { 0.0 };
-    // the dock sits opposite the side bar
-    if right_handed { [dock, top, side, bottom] } else { [side, top, dock, bottom] }
+    let (left_dock, right_dock) = if right_handed { (dock_width, 0.0) } else { (0.0, dock_width) };
+    fit_insets_docks(
+        fit_inside,
+        bars_hidden,
+        side_bar_shown,
+        right_handed,
+        left_dock,
+        right_dock,
+        pc::BAR_HEIGHT,
+        status_bar_shown,
+        scale,
+    )
 }
 
 /// Whether `path` is named as a picture is.
@@ -114,6 +152,10 @@ pub enum Action {
     Export(Format, u8),
     /// The file a plugin makes of the artwork's layers (by its place among those offered).
     PluginExport(u8),
+    SwitchTab(u64),
+    CloseTab(u64),
+    NextTab,
+    PrevTab,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -166,6 +208,8 @@ pub struct Interface {
     pub canvas_rect: Rect,
     /// The Layers dock's rect this frame, if it shows: the canvas and fitting keep clear of it.
     dock_rect: Option<Rect>,
+    /// The optional Colours dock's rect this frame, if it shows.
+    colours_dock_rect: Option<Rect>,
     /// The window's width in points, updated when opened and each frame for status bar fitting.
     window_width: Option<f32>,
     /// A popover is open: a press on the canvas only closes it.
@@ -182,6 +226,8 @@ pub struct Interface {
     /// The egui frame last stepped by the dim: egui can run the UI twice a frame (a pass discarded
     /// for layout), so the dim advances once per frame rather than once per pass.
     dim_frame: u64,
+    /// Optional document tabs shown beneath the top bar (synced each frame by `App`).
+    pub tabs: Vec<crate::chrome::TabItem>,
     /// The file the artwork was last saved to (or opened from, if it saves back there).
     pub path: Option<PathBuf>,
     /// The artwork's edits when it was last saved: anything else is unsaved.
@@ -291,6 +337,8 @@ pub struct Interface {
     time_lapse: crate::timelapse::TimeLapseUi,
     /// The brush studio, while open (the app draws its pad).
     pub studio: crate::studio::Studio,
+    /// Comic & Manga studio panel (speech balloons, panel grids, screentones).
+    comic: crate::comic::ComicPanel,
     /// Advanced settings' page is up.
     settings: bool,
     /// The single touch gestures companion, with Advanced settings' switch on.
@@ -320,12 +368,14 @@ impl Default for Interface {
             actions: Vec::new(),
             canvas_rect: Rect::EVERYTHING,
             dock_rect: None,
+            colours_dock_rect: None,
             window_width: None,
             popover_open: false,
             panel_lets_through: false,
             canvas_pressed: false,
             chrome_dim: 0.0,
             dim_frame: u64::MAX,
+            tabs: Vec::new(),
             path: None,
             saved_edits: 0,
             saving: None,
@@ -390,6 +440,7 @@ impl Default for Interface {
             exporting_from_gallery: false,
             time_lapse: crate::timelapse::TimeLapseUi::default(),
             studio: crate::studio::Studio::default(),
+            comic: crate::comic::ComicPanel::default(),
             settings: false,
             named: None,
             model: false,
@@ -452,6 +503,7 @@ impl Interface {
         self.prefs.apply(session);
         self.time_lapse.open(self.artwork_dir.as_deref(), session.edits());
         self.adjustments.menu_at = None;
+        self.colours.set_disc_triangle(self.prefs.colour_disc_triangle);
         self.colours.send(session);
         // as it was left, or fitted (Canvas Orientation Memory)
         if !self.prefs.orientation_memory {
@@ -459,9 +511,15 @@ impl Interface {
         }
         // the first fit keeps clear of the dock too: the session places its view in the window
         // when it is shown, and a later inset change only moves the fit target, not a kept view
-        self.dock_rect = crate::panel::layers_dock(
-            Rect::from_min_size(egui::Pos2::ZERO, window),
-            self.dock_wanted(session),
+        let win = Rect::from_min_size(egui::Pos2::ZERO, window);
+        let top_inset = self.top_inset();
+        self.dock_rect =
+            crate::panel::layers_dock_below(win, top_inset, self.dock_wanted(session), self.prefs.right_handed);
+        self.colours_dock_rect = crate::panel::colours_dock(
+            win,
+            top_inset,
+            self.colours_dock_wanted(session),
+            self.dock_rect,
             self.prefs.right_handed,
         );
         self.window_width = Some(window.x);
@@ -479,8 +537,10 @@ impl Interface {
         self.reference.keep(session);
         self.end_background_pick(session);
         self.dock_rect = None;
+        self.colours_dock_rect = None;
         self.library.finish_importing(session);
         self.end_recolor(session);
+        self.comic.open = false;
         session.set_touch_layer_opacity(None);
     }
 
@@ -524,6 +584,14 @@ impl Interface {
         self.prefs.project_canvas
     }
 
+    pub fn crash_recovery_enabled(&self) -> bool {
+        self.prefs.crash_recovery
+    }
+
+    fn top_inset(&self) -> f32 {
+        pc::BAR_HEIGHT + if self.tabs.is_empty() || self.bars_hidden { 0.0 } else { crate::chrome::TAB_BAR_HEIGHT }
+    }
+
     /// Project canvas goes off (its window closed on the other display).
     pub fn stop_projecting(&mut self) {
         self.prefs.project_canvas = false;
@@ -533,30 +601,46 @@ impl Interface {
     /// Whether the status bar shows at the bottom of the workspace in a window `window_width`
     /// points wide (hidden in full screen, under Canvas Info / Gesture Controls, or when the
     /// remaining strip beside the Layers dock is narrower than `STATUS_BAR_MIN_WIDTH`).
+    fn left_right_docks(&self) -> (Option<Rect>, Option<Rect>) {
+        let mid = self.window_width.unwrap_or(1440.0) * 0.5;
+        let (mut left, mut right) = (None, None);
+        for d in [self.dock_rect, self.colours_dock_rect].into_iter().flatten() {
+            if d.center().x <= mid {
+                left = Some(d);
+            } else {
+                right = Some(d);
+            }
+        }
+        (left, right)
+    }
+
     fn status_bar_shown(&self, window_width: f32) -> bool {
+        let (left, right) = self.left_right_docks();
         !self.bars_hidden
             && self.canvas_info.is_none()
             && !self.gesture_controls.open
-            && crate::chrome::status_bar_fits(window_width, self.dock_rect)
+            && crate::chrome::status_bar_fits_between(window_width, left, right)
     }
 
     /// Fitting the canvas keeps it clear of the bar and the side bar, and always clear of the
-    /// opaque Layers dock and opaque status bar when shown.
+    /// opaque docks and opaque status bar when shown.
     pub fn place_canvas(&self, session: &CanvasSession, scale: f32) {
         let [left, top, right, bottom] = self.fit_insets();
         session.set_fit_insets(left * scale, top * scale, right * scale, bottom * scale);
     }
 
-    /// The interface's fit insets this frame (points: left, top, right, bottom), as
-    /// [`fit_insets`] gives them for the canvas's scale.
+    /// The interface's fit insets this frame (points: left, top, right, bottom).
     fn fit_insets(&self) -> [f32; 4] {
         let window_width = self.window_width.unwrap_or(f32::INFINITY);
-        fit_insets(
+        let (left, right) = self.left_right_docks();
+        fit_insets_docks(
             self.prefs.fit_inside,
             self.bars_hidden,
             self.side_bar_shown,
             self.prefs.right_handed,
-            self.dock_rect.map_or(0.0, |r| r.width()),
+            left.map_or(0.0, |r| r.width()),
+            right.map_or(0.0, |r| r.width()),
+            self.top_inset(),
             self.status_bar_shown(window_width),
             1.0,
         )
@@ -623,7 +707,9 @@ impl Interface {
         sync_native_theme(&ctx);
         self.ended_export = None;
         self.dock_rect = None;
+        self.colours_dock_rect = None;
         crate::panel::layers_dock_at(&ctx, None);
+        crate::panel::colours_dock_at(&ctx, None);
         self.canvas_pressed = std::mem::take(&mut input.canvas_pressed);
         // looked at again soon while an insert is read, or brushes made
         let brushes_coming = self.brushes_added(session);
@@ -831,8 +917,10 @@ impl Interface {
             // full screen: the canvas alone (the overlays still show)
             self.canvas_rect = Rect::EVERYTHING;
             self.dock_rect = None;
+            self.colours_dock_rect = None;
             self.navigator.close();
             crate::panel::layers_dock_at(&ctx, None);
+            crate::panel::colours_dock_at(&ctx, None);
             session.set_fit_insets(0.0, 0.0, 0.0, 0.0);
             self.hover_cursor(&ctx, session, &info, input);
             self.overlays.show(ui, &mut self.look, colour, false);
@@ -857,6 +945,18 @@ impl Interface {
         let dock = self.layers_dock_rect(&ctx, session);
         self.dock_rect = dock;
         crate::panel::layers_dock_at(&ctx, dock);
+        let colours_dock = crate::panel::colours_dock(
+            ctx.content_rect(),
+            self.top_inset(),
+            self.colours_dock_wanted(session),
+            dock,
+            self.prefs.right_handed,
+        );
+        self.colours_dock_rect = colours_dock;
+        crate::panel::colours_dock_at(&ctx, colours_dock);
+        if colours_dock.is_some() && self.open == Some(Popover::Colour) {
+            self.open = None;
+        }
         // a popover left open from a narrow window gives way to the dock
         if Self::layers_dock_mode(&ctx) && self.open == Some(Popover::Layers) {
             self.open = None;
@@ -922,7 +1022,14 @@ impl Interface {
             let id = ui.scope_id().with("colour button");
             let rgb = to_hex(self.colours.rgb());
             match self.drop.source(ui, session, id, rect, rgb, false, true, None) {
-                Some(Touch::Tap) => self.toggle(session, Popover::Colour),
+                Some(Touch::Tap) => {
+                    if self.colours_dock_rect.is_some() {
+                        self.prefs.colours_dock = false;
+                        self.prefs.keep();
+                    } else {
+                        self.toggle(session, Popover::Colour);
+                    }
+                }
                 Some(Touch::Hold) => {
                     if self.colours.previous(session) {
                         self.overlays.notice("Previous colour", false);
@@ -932,12 +1039,27 @@ impl Interface {
                 None => {}
             }
         }
+        let (left_dock, right_dock) = self.left_right_docks();
         let status_rect = (self.canvas_info.is_none()
             && !self.gesture_controls.open
             && self.status_bar_shown(ctx.content_rect().width()))
-        .then(|| crate::chrome::status_bar_rect(ctx.content_rect(), dock))
+        .then(|| crate::chrome::status_bar_rect_between(ctx.content_rect(), left_dock, right_dock))
         .flatten();
-        self.canvas_rect = canvas_without_chrome(ui.available_rect_before_wrap(), dock, status_rect);
+        self.canvas_rect = canvas_without_chrome(ui.available_rect_before_wrap(), dock, colours_dock, status_rect);
+        if !self.tabs.is_empty() {
+            let tab_top = ctx.content_rect().top() + self.top_inset();
+            self.canvas_rect = Rect::from_min_max(
+                egui::pos2(self.canvas_rect.min.x, self.canvas_rect.min.y.max(tab_top)),
+                self.canvas_rect.max,
+            );
+            if let Some(tab_event) = crate::chrome::tab_bar(&ctx, &self.tabs) {
+                match tab_event {
+                    crate::chrome::TabEvent::Select(id) => self.actions.push(Action::SwitchTab(id)),
+                    crate::chrome::TabEvent::Close(id) => self.actions.push(Action::CloseTab(id)),
+                    crate::chrome::TabEvent::New => self.actions.push(Action::New),
+                }
+            }
+        }
         // the bars are glass over the canvas: the top bar's frost, the side bar's and its tracks'
         let (mut backdrops, mut windows) = (Vec::new(), Vec::new());
         let top_bar = ctx.content_rect().with_max_y(ctx.content_rect().top() + crate::look::pc::BAR_HEIGHT);
@@ -1062,6 +1184,20 @@ impl Interface {
             // no dock (compact window, full screen, a mode taking the canvas): no Navigator either
             self.navigator.close();
         }
+        if let Some(c_dock) = self.colours_dock_rect {
+            self.colours.set_triangle(self.prefs.plugins.colour_triangle());
+            let picker = self.prefs.plugins.picker_on().then(|| (Arc::clone(&self.prefs.plugins), Arc::clone(session)));
+            self.colours.set_picker(picker);
+            if self.colours.draw_docked(&ctx, &mut self.look, session, &mut self.drop, c_dock) {
+                self.prefs.colours_dock = false;
+                self.prefs.keep();
+            }
+        }
+        if self.colours.toggled_disc_triangle {
+            self.colours.toggled_disc_triangle = false;
+            self.prefs.colour_disc_triangle = self.colours.disc_triangle();
+            self.prefs.keep();
+        }
         if let Some(open) = self.open {
             self.popover(&ctx, session, open, anchor(open), &mut backdrops);
         }
@@ -1114,6 +1250,9 @@ impl Interface {
             self.actions_panel.closed();
         }
         self.transform.show(&ctx, &mut self.look, session, &mut backdrops);
+        if !self.bars_hidden && self.canvas_shown() {
+            self.comic.show(&ctx, &mut self.look, session, self.colours.rgb(), &mut backdrops);
+        }
         self.plugin_panel(&ctx, session, &mut backdrops);
         crate::model_picture::show(&ctx, &mut self.look, session);
         self.selection.pointer_suppressed = input.polyline_gesture;
@@ -1155,7 +1294,17 @@ impl Interface {
         let mut fit_rect = None;
         if self.canvas_info.is_none() && !self.gesture_controls.open {
             if self.status_bar_shown(ctx.content_rect().width()) {
-                fit_rect = crate::chrome::status_bar(&ctx, session, &info, self.dock_rect);
+                let (left_dock, right_dock) = self.left_right_docks();
+                let unsaved = self.path.is_some() && info.revision != self.saved_edits;
+                fit_rect = crate::chrome::status_bar_with(
+                    &ctx,
+                    session,
+                    &info,
+                    left_dock,
+                    right_dock,
+                    unsaved,
+                    self.prefs.crash_recovery.then_some("Recovery on"),
+                );
             }
             self.animation.tweens = self.prefs.plugins.tweens();
             self.animation.frame_actions = self.prefs.plugins.actions_in(sumi_core::PluginPlace::Frame);
@@ -1227,7 +1376,8 @@ impl Interface {
         let picker_open = self.background_pick.is_some()
             && !self.bars_hidden
             && (self.open == Some(Popover::Layers) || (Self::layers_dock_mode(&ctx) && self.prefs.layers_dock));
-        let dock_modal = self.dock_rect.is_some() && self.layers.modal();
+        let dock_modal = (self.dock_rect.is_some() && self.layers.modal())
+            || (self.colours_dock_rect.is_some() && self.colours.modal());
         self.popover_open = self.open.is_some() || self.settings || self.text.editing() || dock_modal || picker_open;
         self.panel_lets_through = self.open.is_some_and(|p| !self.modal(p))
             && !dock_modal
@@ -2564,9 +2714,25 @@ impl Interface {
             && !self.text.editing()
     }
 
+    fn colours_dock_wanted(&self, session: &CanvasSession) -> bool {
+        let adjusting = session.adjustment_shown();
+        self.prefs.colours_dock
+            && !self.bars_hidden
+            && self.canvas_shown()
+            && !self.transform.on
+            && !(adjusting.adjustment.is_some() && !adjusting.pencil)
+            && session.touch_layer_opacity().is_none()
+            && !self.text.editing()
+    }
+
     /// Where the persistent Layers dock shows this frame, if it does.
     fn layers_dock_rect(&self, ctx: &egui::Context, session: &CanvasSession) -> Option<Rect> {
-        crate::panel::layers_dock(ctx.content_rect(), self.dock_wanted(session), self.prefs.right_handed)
+        crate::panel::layers_dock_below(
+            ctx.content_rect(),
+            self.top_inset(),
+            self.dock_wanted(session),
+            self.prefs.right_handed,
+        )
     }
 
     /// Whether the window is wide enough for the dock; narrower windows keep the popover and
@@ -2924,6 +3090,10 @@ impl Interface {
                     }
                     Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
                     Some(Act::AddText) => self.add_text(ctx, session),
+                    Some(Act::ComicTools) => {
+                        self.open = None;
+                        self.comic.open = true;
+                    }
                     Some(
                         act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto),
                     ) => {
@@ -2980,6 +3150,9 @@ impl Interface {
                         | Act::ScalingMenu
                         | Act::TipAttachment
                         | Act::LightInterface
+                        | Act::MineralAccent
+                        | Act::ColoursDock
+                        | Act::CrashRecovery
                         | Act::RightHanded
                         | Act::BrushCursor
                         | Act::ProjectCanvas
@@ -3073,6 +3246,13 @@ impl Interface {
         });
         let mut asking = self.prefs.plugins.panel().is_some_and(|panel| panel.key_press);
         for (key, modifiers, repeat) in keys {
+            if key == Key::Tab && modifiers.command {
+                if !repeat {
+                    self.actions.push(if modifiers.shift { Action::PrevTab } else { Action::NextTab });
+                }
+                ctx.input_mut(|i| i.consume_key(modifiers, key));
+                continue;
+            }
             let Some(name) = key_name(key) else { continue };
             let press =
                 KeyCombo { key: name.into(), command: modifiers.command, shift: modifiers.shift, alt: modifiers.alt };
@@ -3127,6 +3307,11 @@ impl Interface {
                 // Ctrl+Shift+N is the core's (a new layer), not another new artwork
                 "n" if !press.shift => self.actions.push(Action::New),
                 "o" => self.actions.push(Action::Open),
+                "w" if !press.shift => {
+                    if let Some(id) = self.tabs.iter().find(|t| t.active).map(|t| t.id) {
+                        self.actions.push(Action::CloseTab(id));
+                    }
+                }
                 "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, KEY_ZOOM, 0.0),
                 "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / KEY_ZOOM, 0.0),
                 "0" => session.settle_to_fit(),

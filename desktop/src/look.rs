@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
@@ -41,21 +41,112 @@ const ACCENT_KEYS: [u32; 10] = [
     0xD4A8B0, 0x814C56,
 ];
 
+/// Sumi's mineral accent choices for both the dark atelier and light paper themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MineralAccent {
+    #[default]
+    Rose,
+    Indigo,
+    Vermilion,
+    Matcha,
+}
+
+impl MineralAccent {
+    pub const ALL: [MineralAccent; 4] =
+        [MineralAccent::Rose, MineralAccent::Indigo, MineralAccent::Vermilion, MineralAccent::Matcha];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            MineralAccent::Rose => "rose",
+            MineralAccent::Indigo => "indigo",
+            MineralAccent::Vermilion => "vermilion",
+            MineralAccent::Matcha => "matcha",
+        }
+    }
+
+    pub fn of_key(key: &str) -> Option<MineralAccent> {
+        MineralAccent::ALL.into_iter().find(|a| a.key().eq_ignore_ascii_case(key))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MineralAccent::Rose => "Rose Mineral",
+            MineralAccent::Indigo => "Sumi Indigo",
+            MineralAccent::Vermilion => "Vermilion Hanko",
+            MineralAccent::Matcha => "Matcha Celadon",
+        }
+    }
+
+    pub fn next(self) -> MineralAccent {
+        match self {
+            MineralAccent::Rose => MineralAccent::Indigo,
+            MineralAccent::Indigo => MineralAccent::Vermilion,
+            MineralAccent::Vermilion => MineralAccent::Matcha,
+            MineralAccent::Matcha => MineralAccent::Rose,
+        }
+    }
+
+    /// Dark and light RGB pairs tuned for ink-on-accent contrast.
+    pub const fn pair(self) -> (u32, u32) {
+        match self {
+            MineralAccent::Rose => (0xD4A8B0, 0x814C56),
+            MineralAccent::Indigo => (0x93AEE2, 0x3A588C),
+            MineralAccent::Vermilion => (0xDF8E82, 0x993D33),
+            MineralAccent::Matcha => (0x98C19F, 0x3D6A47),
+        }
+    }
+
+    fn from_u8(v: u8) -> MineralAccent {
+        match v {
+            1 => MineralAccent::Indigo,
+            2 => MineralAccent::Vermilion,
+            3 => MineralAccent::Matcha,
+            _ => MineralAccent::Rose,
+        }
+    }
+}
+
+static MINERAL_ACCENT: AtomicU8 = AtomicU8::new(0);
+
+pub fn mineral_accent() -> MineralAccent {
+    MineralAccent::from_u8(MINERAL_ACCENT.load(Ordering::Relaxed))
+}
+
+pub fn set_mineral_accent(accent: MineralAccent) {
+    MINERAL_ACCENT.store(accent as u8, Ordering::Relaxed);
+}
+
 /// The accent (0xRRGGBB) as a plugin gives it, or none: the interface's own active controls.
 pub fn set_accent(rgb: Option<u32>) {
     ACCENT_GIVEN.store(rgb.map_or(0, |rgb| 0xFF00_0000 | (rgb & 0xFF_FFFF)), Ordering::Relaxed);
 }
 
-/// `v` (0xAARRGGBB), or the accent a plugin gives where `v` is one of the interface's active keys
-/// (its alpha kept).
+/// `v` (0xAARRGGBB), or the plugin / mineral accent where `v` is one of the interface's active
+/// keys (its alpha kept).
 fn recoloured(v: u32) -> u32 {
-    recolour(v, ACCENT_GIVEN.load(Ordering::Relaxed))
+    let mineral = match mineral_accent() {
+        MineralAccent::Rose => 0,
+        other => {
+            let (dark, light_rgb) = other.pair();
+            0xFF00_0000 | if light() { light_rgb } else { dark }
+        }
+    };
+    recolour_with_mineral(v, ACCENT_GIVEN.load(Ordering::Relaxed), mineral)
 }
 
-/// `v` (0xAARRGGBB) with `given` (as [`ACCENT_GIVEN`] holds it) in place of the interface's active
-/// keys.
 fn recolour(v: u32, given: u32) -> u32 {
-    if given != 0 && ACCENT_KEYS.contains(&(v & 0xFF_FFFF)) { (v & 0xFF00_0000) | (given & 0xFF_FFFF) } else { v }
+    recolour_with_mineral(v, given, 0)
+}
+
+/// `v` (0xAARRGGBB) with `given` (or `mineral` when no plugin accent is active) in place of the
+/// interface's active keys.
+fn recolour_with_mineral(v: u32, given: u32, mineral: u32) -> u32 {
+    let chosen = if given != 0 { given } else { mineral };
+    if chosen != 0 && ACCENT_KEYS.contains(&(v & 0xFF_FFFF)) {
+        (v & 0xFF00_0000) | (chosen & 0xFF_FFFF)
+    } else {
+        v
+    }
 }
 
 /// A colour the interface shows as the first (0xAARRGGBB) while dark, the second while light.
@@ -827,7 +918,8 @@ pub fn dim_step_due(frame: u64, last_stepped: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHROME_DIM, argb, chrome_dim_target, dim_needs_repaint, dim_step_due, highlight, pc, receded, recolour,
+        CHROME_DIM, MineralAccent, Shade, argb, chrome_dim_target, dim_needs_repaint, dim_step_due, highlight,
+        light, mineral_accent, pc, receded, recolour, recoloured, set_accent, set_light, set_mineral_accent,
         settle_dim, spring,
     };
     use crate::menu;
@@ -1193,5 +1285,22 @@ mod tests {
             let got = contrast(surface, ink);
             assert!(got >= 4.5, "{what}: measured {got:.2}, wanted at least 4.5");
         }
+    }
+
+    #[test]
+    fn mineral_accent_recolours_dark_and_light_unless_plugin_overrides() {
+        let prev_light = light();
+        let prev_accent = mineral_accent();
+        set_accent(None);
+        set_light(false);
+        set_mineral_accent(MineralAccent::Indigo);
+        assert_eq!(recoloured(pc::ACTIVE.value()) & 0xFF_FFFF, MineralAccent::Indigo.pair().0);
+        set_light(true);
+        assert_eq!(recoloured(pc::ACTIVE.value()) & 0xFF_FFFF, MineralAccent::Indigo.pair().1);
+        set_accent(Some(0x112233));
+        assert_eq!(recoloured(pc::ACTIVE.value()) & 0xFF_FFFF, 0x112233);
+        set_accent(None);
+        set_mineral_accent(prev_accent);
+        set_light(prev_light);
     }
 }

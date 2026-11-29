@@ -10,7 +10,7 @@ fn sample(x: f32, y: f32, t: f64) -> PenSample {
 }
 
 /// A session on a headless GPU with a `window` × `window` "screen", or `None` without a GPU.
-fn session(canvas: u32, window: u32) -> Option<std::sync::Arc<CanvasSession>> {
+pub(crate) fn session(canvas: u32, window: u32) -> Option<std::sync::Arc<CanvasSession>> {
     let gpu = match Gpu::headless() {
         Ok(g) => g,
         Err(e) => {
@@ -37,7 +37,7 @@ fn no_streamline(s: &CanvasSession) {
 }
 
 /// Renders what is queued and returns the composite's pixel at canvas (x, y).
-fn pixel(s: &CanvasSession, x: u32, y: u32) -> [u8; 4] {
+pub(crate) fn pixel(s: &CanvasSession, x: u32, y: u32) -> [u8; 4] {
     let mut guard = s.shared.lock();
     let st = &mut *guard;
     let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());

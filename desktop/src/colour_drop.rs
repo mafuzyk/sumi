@@ -433,6 +433,7 @@ fn over_bar(ctx: &egui::Context, p: Pos2) -> bool {
     p.y <= pc::BAR_HEIGHT
         || crate::panel::side_bar_shown_at(ctx).is_some_and(|bar| bar.contains(p))
         || crate::panel::layers_dock_shown_at(ctx).is_some_and(|dock| dock.contains(p))
+        || crate::panel::colours_dock_shown_at(ctx).is_some_and(|dock| dock.contains(p))
 }
 
 /// Fills `shape` in `colour`: its triangles, their edges smoothed by its rims drawn a pixel wide.

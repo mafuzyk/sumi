@@ -353,14 +353,17 @@ const FIT_FILL_HOVER: Themed = crate::panel::DOCK_EDGE;
 /// Where the status bar sits along the bottom of `screen`, keeping clear of `dock` when shown, or
 /// none when the remaining strip is too narrow.
 pub fn status_bar_rect(screen: Rect, dock: Option<Rect>) -> Option<Rect> {
-    let right_edge = match dock {
-        Some(d) if d.left() > screen.center().x => d.left(),
-        _ => screen.right(),
-    };
-    let left_edge = match dock {
-        Some(d) if d.left() <= screen.center().x => d.right(),
-        _ => screen.left(),
-    };
+    match dock {
+        Some(d) if d.center().x <= screen.center().x => status_bar_rect_between(screen, Some(d), None),
+        Some(d) => status_bar_rect_between(screen, None, Some(d)),
+        None => status_bar_rect_between(screen, None, None),
+    }
+}
+
+/// Where the status bar sits between optional left and right docks, or none if too narrow.
+pub fn status_bar_rect_between(screen: Rect, left_dock: Option<Rect>, right_dock: Option<Rect>) -> Option<Rect> {
+    let left_edge = left_dock.map_or(screen.left(), |d| d.right().max(screen.left()));
+    let right_edge = right_dock.map_or(screen.right(), |d| d.left().min(screen.right()));
     let rect =
         Rect::from_min_max(pos2(left_edge, screen.bottom() - STATUS_BAR_HEIGHT), pos2(right_edge, screen.bottom()));
     (rect.width() >= STATUS_BAR_MIN_WIDTH && rect.height() > 0.0).then_some(rect)
@@ -372,12 +375,178 @@ pub fn status_bar_fits(window_width: f32, dock: Option<Rect>) -> bool {
     status_bar_rect(screen, dock).is_some()
 }
 
-/// The Sumi studio status bar along the bottom of the workspace: artwork name, pixel dimensions,
-/// layer count and active layer on the left; tool readout, "Fit" button and zoom percentage on the
-/// right. Its fill recedes by the chrome's dim this frame, as the top bar's does; its ink, plates
-/// and line do not.
+/// Whether the status bar shows for `window_width` between optional left and right docks.
+pub fn status_bar_fits_between(window_width: f32, left_dock: Option<Rect>, right_dock: Option<Rect>) -> bool {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(window_width.max(0.0), STATUS_BAR_HEIGHT));
+    status_bar_rect_between(screen, left_dock, right_dock).is_some()
+}
+
+/// Desktop document tab bar height directly under the top bar.
+pub const TAB_BAR_HEIGHT: f32 = 30.0;
+
+/// One open artwork tab displayed in [`tab_bar`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabItem {
+    pub id: u64,
+    pub title: String,
+    pub unsaved: bool,
+    pub active: bool,
+}
+
+/// Interaction triggered from [`tab_bar`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabEvent {
+    Select(u64),
+    Close(u64),
+    New,
+}
+
+/// Desktop document tab strip across the top of the workspace beneath [`top_bar`].
+pub fn tab_bar(ctx: &egui::Context, tabs: &[TabItem]) -> Option<TabEvent> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let screen = ctx.content_rect();
+    let rect = Rect::from_min_size(
+        pos2(screen.left(), screen.top() + pc::BAR_HEIGHT),
+        vec2(screen.width(), TAB_BAR_HEIGHT),
+    );
+    let dim = crate::panel::chrome_dim(ctx);
+    let mut event = None;
+    egui::Area::new(egui::Id::unique("sumi tab bar"))
+        .fixed_pos(rect.min)
+        .default_size(rect.size())
+        .constrain(false)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            ui.set_max_size(rect.size());
+            let (_, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 0.0, receded(argb(STATUS_BAR_FILL), dim));
+            painter.line_segment(
+                [pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],
+                Stroke::new(1.0, argb(crate::panel::DOCK_EDGE)),
+            );
+
+            let plus_w = 30.0;
+            let avail_w = (rect.width() - plus_w - 12.0).max(80.0);
+            let max_tab_w = 210.0;
+            let min_tab_w = 88.0;
+            let tab_w = (avail_w / tabs.len() as f32).clamp(min_tab_w, max_tab_w);
+            let mut x = rect.left() + 6.0;
+            for (idx, tab) in tabs.iter().enumerate() {
+                if x + 64.0 > rect.right() - plus_w {
+                    break;
+                }
+                let w = tab_w.min(rect.right() - plus_w - 4.0 - x);
+                let cell = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(w, TAB_BAR_HEIGHT - 3.0));
+                let close_rect = Rect::from_center_size(pos2(cell.right() - 13.0, cell.center().y), vec2(18.0, 18.0));
+                let close_resp = ui
+                    .interact(close_rect, ui.scope_id().with(("tab close", tab.id, idx)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Close tab (Ctrl+W)");
+                let select_rect = Rect::from_min_max(cell.min, pos2(close_rect.left() - 2.0, cell.bottom()));
+                let select_resp = ui
+                    .interact(select_rect, ui.scope_id().with(("tab select", tab.id, idx)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                let fill_col = if tab.active {
+                    argb(crate::panel::DOCK_HEADER_FILL)
+                } else if select_resp.hovered() || close_resp.hovered() {
+                    argb(FIT_FILL_HOVER)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                if fill_col != Color32::TRANSPARENT {
+                    painter.rect_filled(cell, egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, fill_col);
+                }
+                if tab.active {
+                    painter.line_segment(
+                        [pos2(cell.left() + 4.0, cell.bottom() - 1.0), pos2(cell.right() - 4.0, cell.bottom() - 1.0)],
+                        Stroke::new(2.0, argb(pc::ACCENT)),
+                    );
+                }
+                let ink = if tab.active { argb(STATUS_BAR_INK) } else { argb(STATUS_BAR_MUTED) };
+                let label = if tab.unsaved { format!("{} \u{2022}", tab.title) } else { tab.title.clone() };
+                let title_w = (close_rect.left() - cell.left() - 14.0).max(20.0);
+                let clipped_label = fitted_brush_name(painter, &label, title_w);
+                text(
+                    painter,
+                    pos2(cell.left() + 10.0, cell.center().y),
+                    Align2::LEFT_CENTER,
+                    &clipped_label,
+                    12.0,
+                    if tab.active { Weight::SemiBold } else { Weight::Regular },
+                    ink,
+                );
+                if close_resp.hovered() {
+                    painter.circle_filled(close_rect.center(), 8.0, argb(FIT_FILL));
+                }
+                let c = close_rect.center();
+                let r = 3.2;
+                let x_ink = if close_resp.hovered() { argb(STATUS_BAR_INK) } else { argb(STATUS_BAR_MUTED) };
+                painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], Stroke::new(1.3, x_ink));
+                painter.line_segment([pos2(c.x - r, c.y + r), pos2(c.x + r, c.y - r)], Stroke::new(1.3, x_ink));
+
+                if close_resp.clicked() {
+                    event = Some(TabEvent::Close(tab.id));
+                } else if select_resp.clicked() {
+                    event = Some(TabEvent::Select(tab.id));
+                }
+                x = cell.right() + 4.0;
+            }
+
+            let plus_rect = Rect::from_center_size(pos2(x + 12.0, rect.center().y), vec2(22.0, 22.0));
+            if plus_rect.right() <= rect.right() {
+                let plus_resp = ui
+                    .interact(plus_rect, ui.scope_id().with("tab new"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("New canvas tab (Ctrl+N)");
+                if plus_resp.hovered() {
+                    painter.rect_filled(plus_rect, 4.0, argb(FIT_FILL_HOVER));
+                }
+                text(
+                    painter,
+                    plus_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    14.0,
+                    Weight::Medium,
+                    argb(STATUS_BAR_INK),
+                );
+                if plus_resp.clicked() {
+                    event = Some(TabEvent::New);
+                }
+            }
+        });
+    event
+}
+
+/// The Sumi studio status bar along the bottom of the workspace.
+#[allow(dead_code)]
 pub fn status_bar(ctx: &egui::Context, session: &CanvasSession, info: &CanvasInfo, dock: Option<Rect>) -> Option<Rect> {
-    let rect = status_bar_rect(ctx.content_rect(), dock)?;
+    let screen = ctx.content_rect();
+    let (left, right) = match dock {
+        Some(d) if d.center().x <= screen.center().x => (Some(d), None),
+        Some(d) => (None, Some(d)),
+        None => (None, None),
+    };
+    status_bar_with(ctx, session, info, left, right, false, None)
+}
+
+/// Interactive desktop status bar along the bottom of the workspace, staying clear of `left_dock`
+/// and `right_dock`, showing unsaved state, DPI, optional rotation reset pill, Fit, and clickable
+/// zoom toggle (`100%` ↔ `Fit`).
+pub fn status_bar_with(
+    ctx: &egui::Context,
+    session: &CanvasSession,
+    info: &CanvasInfo,
+    left_dock: Option<Rect>,
+    right_dock: Option<Rect>,
+    unsaved: bool,
+    recovery_note: Option<&str>,
+) -> Option<Rect> {
+    let rect = status_bar_rect_between(ctx.content_rect(), left_dock, right_dock)?;
     let dim = crate::panel::chrome_dim(ctx);
     let mut fit_rect = None;
     egui::Area::new(egui::Id::unique("sumi status bar"))
@@ -397,14 +566,20 @@ pub fn status_bar(ctx: &egui::Context, session: &CanvasSession, info: &CanvasInf
             let layers = session.layers();
             let count = layers.iter().filter(|l| l.kind != sumi_core::LayerType::Mask).count();
             let current_name = layers.iter().find(|l| l.current).map_or("Layer", |l| l.name.as_str());
+            let unsaved_mark = if unsaved { " \u{2022}" } else { "" };
+            let recovery_suffix =
+                recovery_note.map(|note| format!("   \u{00b7}   {note}")).unwrap_or_default();
             let left_summary = format!(
-                "{}   {} \u{d7} {} px   \u{00b7}   {} {} ({})",
+                "{}{}   {} \u{d7} {} px   {:.0} dpi   \u{00b7}   {} {} ({}){}",
                 session.name(),
+                unsaved_mark,
                 info.width,
                 info.height,
+                info.dpi,
                 count,
                 if count == 1 { "layer" } else { "layers" },
-                current_name
+                current_name,
+                recovery_suffix,
             );
             text(
                 painter,
@@ -418,17 +593,34 @@ pub fn status_bar(ctx: &egui::Context, session: &CanvasSession, info: &CanvasInf
 
             let zoom_pct = (info.zoom * 100.0).round().clamp(1.0, 6400.0) as i32;
             let zoom_text = format!("{zoom_pct}%");
-            let zoom_box = text(
+            let zoom_w = (text_width(painter, &zoom_text, 12.0, Weight::SemiBold) + 12.0).max(40.0);
+            let zoom_btn = Rect::from_min_size(pos2(rect.right() - 12.0 - zoom_w, rect.center().y - 9.5), vec2(zoom_w, 19.0));
+            let zoom_resp = ui
+                .interact(zoom_btn, ui.scope_id().with("status zoom toggle"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Toggle 100% / Fit");
+            if zoom_resp.hovered() {
+                painter.rect_filled(zoom_btn, 4.0, argb(FIT_FILL_HOVER));
+            }
+            text(
                 painter,
-                pos2(rect.right() - 14.0, rect.center().y),
-                Align2::RIGHT_CENTER,
+                zoom_btn.center(),
+                Align2::CENTER_CENTER,
                 &zoom_text,
                 12.0,
                 Weight::SemiBold,
                 argb(STATUS_BAR_INK),
             );
+            if zoom_resp.clicked() {
+                if (info.zoom - 1.0).abs() > 0.02 {
+                    session.settle_to_actual_size();
+                } else {
+                    session.settle_to_fit();
+                }
+            }
+
             let fit_btn =
-                Rect::from_min_size(pos2(zoom_box.left() - 10.0 - 34.0, rect.center().y - 9.5), vec2(34.0, 19.0));
+                Rect::from_min_size(pos2(zoom_btn.left() - 8.0 - 34.0, rect.center().y - 9.5), vec2(34.0, 19.0));
             fit_rect = Some(fit_btn);
             let fit_resp = ui
                 .interact(fit_btn, ui.scope_id().with("status fit view"), Sense::click())
@@ -446,6 +638,41 @@ pub fn status_bar(ctx: &egui::Context, session: &CanvasSession, info: &CanvasInf
             if fit_resp.clicked() {
                 session.settle_to_fit();
             }
+
+            let mut tool_right = fit_btn.left() - 12.0;
+            if info.rotation.abs() > 0.01 {
+                let deg = info.rotation.to_degrees().round() as i32;
+                let rot_text = format!("{deg}\u{00b0}");
+                let rot_w = (text_width(painter, &rot_text, 11.0, Weight::Medium) + 14.0).max(34.0);
+                let rot_btn =
+                    Rect::from_min_size(pos2(fit_btn.left() - 8.0 - rot_w, rect.center().y - 9.5), vec2(rot_w, 19.0));
+                let rot_resp = ui
+                    .interact(rot_btn, ui.scope_id().with("status reset rotation"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Reset canvas rotation to 0\u{00b0}");
+                let rot_fill = if rot_resp.hovered() { argb(FIT_FILL_HOVER) } else { argb(FIT_FILL) };
+                painter.rect_filled(rot_btn, 4.0, rot_fill);
+                painter.rect_stroke(
+                    rot_btn,
+                    4.0,
+                    Stroke::new(1.0, argb(crate::panel::DOCK_EDGE)),
+                    egui::StrokeKind::Inside,
+                );
+                text(
+                    painter,
+                    rot_btn.center(),
+                    Align2::CENTER_CENTER,
+                    &rot_text,
+                    11.0,
+                    Weight::Medium,
+                    argb(STATUS_BAR_INK),
+                );
+                if rot_resp.clicked() {
+                    session.settle_upright();
+                }
+                tool_right = rot_btn.left() - 12.0;
+            }
+
             let tool_name = match info.tool {
                 ToolKind::Paint => "Brush",
                 ToolKind::Smudge => "Smudge",
@@ -453,7 +680,7 @@ pub fn status_bar(ctx: &egui::Context, session: &CanvasSession, info: &CanvasInf
             };
             text(
                 painter,
-                pos2(fit_btn.left() - 12.0, rect.center().y),
+                pos2(tool_right, rect.center().y),
                 Align2::RIGHT_CENTER,
                 tool_name,
                 11.5,
@@ -913,5 +1140,25 @@ mod tests {
         assert!(!status_bar_fits(200.0, None));
         let tight_dock = Rect::from_min_max(pos2(200.0, 44.0), pos2(500.0, 900.0));
         assert!(!status_bar_fits(500.0, Some(tight_dock)));
+    }
+
+    #[test]
+    fn tab_bar_renders_tabs_and_reports_clicks_without_panicking() {
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let tabs = vec![
+            TabItem { id: 1, title: "Panel 01".to_owned(), unsaved: false, active: true },
+            TabItem { id: 2, title: "Cover".to_owned(), unsaved: true, active: false },
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..egui::RawInput::default()
+        };
+        let mut fired = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            fired = tab_bar(ui.ctx(), &tabs);
+        });
+        output.textures_delta.clear();
+        assert_eq!(fired, None);
     }
 }

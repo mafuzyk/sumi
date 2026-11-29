@@ -54,17 +54,61 @@ pub const DOCK_EDGE: Themed = Themed(0xFF50484C, 0xFFD0C5B8);
 pub const DOCK_HEADER_HEIGHT: f32 = 52.0;
 
 /// Where the Layers dock goes: against the right edge when the side bar is on the left
-/// (`!right_handed`), else the left; from under the top bar to the window's bottom. None when it
-/// is off or the window is too narrow, where the popover takes its place.
-pub fn layers_dock(window: Rect, wanted: bool, right_handed: bool) -> Option<Rect> {
+/// (`!right_handed`), else the left; from `top_inset` down to the window's bottom.
+pub fn layers_dock_below(window: Rect, top_inset: f32, wanted: bool, right_handed: bool) -> Option<Rect> {
     if !wanted || window.width() < LAYERS_DOCK_MIN_WIDTH {
         return None;
     }
     let right = !right_handed;
     let left = if right { window.right() - LAYERS_DOCK_WIDTH } else { window.left() };
     let rect =
-        Rect::from_min_max(pos2(left, window.top() + pc::BAR_HEIGHT), pos2(left + LAYERS_DOCK_WIDTH, window.bottom()));
+        Rect::from_min_max(pos2(left, window.top() + top_inset), pos2(left + LAYERS_DOCK_WIDTH, window.bottom()));
     (rect.height() > 0.0).then_some(rect)
+}
+
+/// Where the Layers dock goes: against the right edge when the side bar is on the left
+/// (`!right_handed`), else the left; from under the top bar to the window's bottom. None when it
+/// is off or the window is too narrow, where the popover takes its place.
+pub fn layers_dock(window: Rect, wanted: bool, right_handed: bool) -> Option<Rect> {
+    layers_dock_below(window, pc::BAR_HEIGHT, wanted, right_handed)
+}
+
+/// Width and minimum window width for the optional Colours dock.
+pub const COLOURS_DOCK_WIDTH: f32 = 300.0;
+pub const COLOURS_DOCK_BOTH_MIN_WIDTH: f32 = 1140.0;
+
+/// Where the persistent Colours dock sits: on the side opposite `layers_dock` when both fit, or
+/// on the workspace side opposite the side bar when `layers_dock` is absent.
+pub fn colours_dock(
+    window: Rect,
+    top_inset: f32,
+    wanted: bool,
+    layers_dock: Option<Rect>,
+    right_handed: bool,
+) -> Option<Rect> {
+    if !wanted {
+        return None;
+    }
+    let min_width = if layers_dock.is_some() { COLOURS_DOCK_BOTH_MIN_WIDTH } else { LAYERS_DOCK_MIN_WIDTH };
+    if window.width() < min_width {
+        return None;
+    }
+    let right = match layers_dock {
+        Some(layers) => layers.center().x <= window.center().x,
+        None => !right_handed,
+    };
+    let left = if right { window.right() - COLOURS_DOCK_WIDTH } else { window.left() };
+    let rect =
+        Rect::from_min_max(pos2(left, window.top() + top_inset), pos2(left + COLOURS_DOCK_WIDTH, window.bottom()));
+    (rect.height() > 0.0).then_some(rect)
+}
+
+pub fn colours_dock_at(ctx: &egui::Context, rect: Option<Rect>) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("colours dock"), rect));
+}
+
+pub fn colours_dock_shown_at(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Option<Rect>>(egui::Id::unique("colours dock")).flatten())
 }
 
 /// The dock's opaque body, its header strip and the edge on its canvas side: no glass, so nothing

@@ -86,6 +86,83 @@ const SHORT_MENU_WIDTH: f32 = 252.0;
 const SHORT_MENU_EDGE: Themed = pc::COLOR_RING;
 const SHORT_MENU_CORNER: f32 = 17.0;
 
+mod disc_tri {
+    use egui::{Color32, ColorImage};
+
+    use super::{hsv_to_rgb, srgb};
+
+    const S: f64 = 0.96;
+    const HALF_H: f64 = 0.866_025_403_784_438_6 * S;
+
+    pub fn from_circle(cx: f64, cy: f64) -> (f64, f64) {
+        let x = (cx + 0.5 * S) / (1.5 * S);
+        let y = (cy + HALF_H) / (2.0 * HALF_H);
+        (x, y)
+    }
+
+    pub fn to_circle(nx: f64, ny: f64) -> (f64, f64) {
+        (-0.5 * S + nx * 1.5 * S, -HALF_H + ny * 2.0 * HALF_H)
+    }
+
+    /// `[white (top-left), black (bottom-left), hue (right)]`.
+    pub fn triangle_weights(x: f64, y: f64) -> [f64; 3] {
+        [1.0 - 0.5 * x - y, y - 0.5 * x, x]
+    }
+
+    pub fn clamp_weights(weights: [f64; 3]) -> [f64; 3] {
+        let mut w = weights.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        let sum: f64 = w.iter().sum();
+        if sum <= f64::EPSILON {
+            return [1.0, 0.0, 0.0];
+        }
+        for v in &mut w {
+            *v /= sum;
+        }
+        w
+    }
+
+    pub fn weights_to_hsv(weights: [f64; 3]) -> (f64, f64) {
+        let w = clamp_weights(weights);
+        let value = (w[0] + w[2]).clamp(0.0, 1.0);
+        let saturation = if value > f64::EPSILON { (w[2] / value).clamp(0.0, 1.0) } else { 0.0 };
+        (saturation, value)
+    }
+
+    pub fn hsv_to_weights(saturation: f64, value: f64) -> [f64; 3] {
+        let s = saturation.clamp(0.0, 1.0);
+        let v = value.clamp(0.0, 1.0);
+        [v * (1.0 - s), 1.0 - v, v * s]
+    }
+
+    pub fn triangle_position(weights: [f64; 3]) -> (f64, f64) {
+        let w = clamp_weights(weights);
+        (w[2], w[1] + 0.5 * w[2])
+    }
+
+    pub fn image(hue: f32, side: usize) -> ColorImage {
+        let side = side.max(8);
+        let pure = srgb(hsv_to_rgb([hue, 1.0, 1.0]));
+        let (hr, hg, hb) = (f64::from(pure.r()), f64::from(pure.g()), f64::from(pure.b()));
+        let mut pixels = vec![Color32::TRANSPARENT; side * side];
+        let aa = 2.0 / side as f64;
+        for (idx, px) in pixels.iter_mut().enumerate() {
+            let cx = ((idx % side) as f64 + 0.5) / side as f64 * 2.0 - 1.0;
+            let cy = ((idx / side) as f64 + 0.5) / side as f64 * 2.0 - 1.0;
+            let (nx, ny) = from_circle(cx, cy);
+            let w = triangle_weights(nx, ny);
+            let min_w = w[0].min(w[1]).min(w[2]);
+            if min_w < -aa {
+                continue;
+            }
+            let alpha = ((min_w + aa) / aa).clamp(0.0, 1.0);
+            let cw = clamp_weights(w);
+            let ch = |pure_c: f64| ((cw[0] * 255.0 + cw[2] * pure_c) * alpha).round().clamp(0.0, 255.0) as u8;
+            *px = Color32::from_rgba_premultiplied(ch(hr), ch(hg), ch(hb), (alpha * 255.0).round() as u8);
+        }
+        ColorImage::new([side, side], pixels)
+    }
+}
+
 /// The pickers' sizes, full or short: Classic's square's height, Harmony's wheel (its radius, the
 /// space above it and under it), Value's groups (their height, the gap between rows and above the
 /// first), and the palettes' list.
@@ -308,6 +385,8 @@ pub struct Colours {
     /// The header's transparent swatch was tapped: the interface switches to the Erase tool, as
     /// the toolbar's button and the `E` key do (`take_erase_request`).
     erase_requested: bool,
+    /// Set to true for one frame when the user toggles Disc <-> Triangle in the colour disc.
+    pub toggled_disc_triangle: bool,
 }
 
 /// Where the colour panel's header controls sit, left to right: the colour model's button (on the
@@ -379,6 +458,7 @@ impl Default for Colours {
             background: false,
             background_done: false,
             erase_requested: false,
+            toggled_disc_triangle: false,
         }
     }
 }
@@ -438,6 +518,16 @@ impl Colours {
     /// Whether Classic shows a plugin's triangle in place of its square.
     pub fn set_triangle(&mut self, on: bool) {
         self.pickers.triangle = on;
+    }
+
+    /// Whether the Color Disc shows an HSV triangle inside the hue ring instead of a disc.
+    pub fn disc_triangle(&self) -> bool {
+        self.pickers.disc_triangle
+    }
+
+    /// Switches the Color Disc inner picker between disc and HSV triangle.
+    pub fn set_disc_triangle(&mut self, on: bool) {
+        self.pickers.disc_triangle = on;
     }
 
     /// The picker plugin on, if any, and the session its picture is drawn with: Classic's square is
@@ -834,6 +924,24 @@ impl Colours {
                         if self.model_disc(ui, picker) {
                             self.send(session);
                         }
+                        if self.model() == ColourModel::Hsb {
+                            let label = if self.pickers.disc_triangle { "Tri" } else { "Disc" };
+                            let pill = Rect::from_min_size(pos2(picker.right() - 48.0, picker.top() + 4.0), vec2(44.0, 22.0));
+                            let resp = ui
+                                .interact(pill, ui.scope_id().with("disc tri toggle"), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Switch between Disc and HSV Triangle");
+                            ui.painter().rect_filled(
+                                pill,
+                                6.0,
+                                if resp.hovered() { argb(MODEL_BUTTON) } else { argb(SET_CELL) },
+                            );
+                            text(ui.painter(), pill.center(), Align2::CENTER_CENTER, label, 11.5, Weight::Medium, argb(PANEL_TITLE));
+                            if resp.clicked() {
+                                self.pickers.disc_triangle = !self.pickers.disc_triangle;
+                                self.toggled_disc_triangle = true;
+                            }
+                        }
                         // HSY′: its saturation and luma on sliders under the wheel
                         if self.model() == ColourModel::Hsy && self.luma_sliders(ui, body, picker.bottom() + 4.0) {
                             self.send(session);
@@ -938,6 +1046,204 @@ impl Colours {
             self.short_menu(ctx, look, history, history_shown, backdrops);
         }
         rect
+    }
+
+    /// Docked Colours panel rendered in an opaque workspace dock `rect`.
+    ///
+    /// Returns `true` if the user clicked the dock close button.
+    pub fn draw_docked(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        drop: &mut ColourDrop,
+        rect: Rect,
+    ) -> bool {
+        let mut close_clicked = false;
+        let right = rect.center().x > ctx.content_rect().center().x;
+        let mut hex_row = Rect::NOTHING;
+        egui::Area::new(egui::Id::unique("colours dock"))
+            .fixed_pos(rect.min)
+            .default_size(rect.size())
+            .constrain(false)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                ui.allocate_rect(rect, Sense::click());
+                panel::dock_frame(ui, rect, right);
+                let title_text = if self.mode == Mode::Palettes { "Palettes" } else { "Colors" };
+                let title_pos = pos2(rect.left() + 14.0, rect.top() + panel::DOCK_HEADER_HEIGHT / 2.0);
+                text(ui.painter(), title_pos, Align2::LEFT_CENTER, title_text, 16.0, Weight::SemiBold, argb(PANEL_TITLE));
+
+                let close = Rect::from_center_size(
+                    pos2(rect.right() - 20.0, rect.top() + panel::DOCK_HEADER_HEIGHT / 2.0),
+                    vec2(24.0, 24.0),
+                );
+                let close_resp = ui
+                    .interact(close, ui.scope_id().with("dock colours close"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Hide Colours dock");
+                if close_resp.hovered() {
+                    ui.painter().circle_filled(close.center(), 12.0, argb(SET_CELL));
+                }
+                let x = close.center();
+                let r = 4.5;
+                let x_stroke = egui::Stroke::new(1.5, argb(PANEL_TITLE));
+                ui.painter().line_segment([pos2(x.x - r, x.y - r), pos2(x.x + r, x.y + r)], x_stroke);
+                ui.painter().line_segment([pos2(x.x - r, x.y + r), pos2(x.x + r, x.y - r)], x_stroke);
+                close_clicked = close_resp.clicked();
+
+                let first_rect = Rect::from_min_size(
+                    pos2(close.left() - 10.0 - 28.0, rect.top() + (panel::DOCK_HEADER_HEIGHT - 20.0) / 2.0),
+                    vec2(28.0, 20.0),
+                );
+                let second_rect = Rect::from_min_size(
+                    pos2(first_rect.left() - 4.0 - 20.0, first_rect.top()),
+                    vec2(20.0, 20.0),
+                );
+                ui.painter().rect_filled(second_rect, 4.0, srgb(hsv_to_rgb(self.secondary)));
+                if ui.interact(second_rect, ui.scope_id().with("dock second swatch"), Sense::click()).clicked() {
+                    self.swap(session);
+                }
+                let rgb = to_hex(self.rgb());
+                let sw_id = ui.scope_id().with("dock first swatch");
+                ui.painter().rect_filled(first_rect, 4.0, srgb(self.rgb()));
+                ui.painter().rect_stroke(
+                    first_rect,
+                    4.0,
+                    egui::Stroke::new(1.2, argb(SWATCH_EDGE)),
+                    egui::StrokeKind::Inside,
+                );
+                match drop.source(ui, session, sw_id, first_rect, rgb, true, true, Some(rect)) {
+                    Some(Touch::Tap) | Some(Touch::Hold) => {
+                        let _ = self.previous(session);
+                    }
+                    Some(Touch::Dragged) | None => {}
+                }
+
+                // Mode strip directly below dock header
+                let mut y = rect.top() + panel::DOCK_HEADER_HEIGHT + 8.0;
+                let modes = [
+                    (Mode::Disc, "Disc"),
+                    (Mode::Classic, "Classic"),
+                    (Mode::Value, "Value"),
+                    (Mode::Palettes, "Palettes"),
+                ];
+                let strip = Rect::from_min_size(pos2(rect.left() + 10.0, y), vec2(rect.width() - 20.0, 26.0));
+                ui.painter().rect_filled(strip, 7.0, argb(SET_CELL));
+                let tab_w = strip.width() / modes.len() as f32;
+                for (i, (mode, label)) in modes.into_iter().enumerate() {
+                    let cell = Rect::from_min_size(pos2(strip.left() + i as f32 * tab_w, strip.top()), vec2(tab_w, 26.0));
+                    let active = self.mode == mode;
+                    if active {
+                        ui.painter().rect_filled(cell.shrink(2.0), 5.0, argb(pc::ACCENT));
+                    }
+                    let ink = if active { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) };
+                    text(ui.painter(), cell.center(), Align2::CENTER_CENTER, label, 11.5, Weight::Medium, ink);
+                    if ui.interact(cell, ui.scope_id().with(("dock mode", i)), Sense::click()).clicked() {
+                        self.mode = mode;
+                        self.hex = None;
+                    }
+                }
+                y += 34.0;
+                let inner = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), rect.bottom() - crate::chrome::STATUS_BAR_HEIGHT.max(12.0)));
+                let side = (rect.width() - 28.0).min(264.0).max(160.0);
+                match self.mode {
+                    Mode::Palettes => {
+                        let list_h = (inner.height() - 46.0).max(120.0);
+                        self.palettes_view(ui, look, session, inner, y, list_h);
+                    }
+                    Mode::Disc | Mode::Harmony => {
+                        let picker = Rect::from_min_size(pos2(rect.center().x - side / 2.0, y), vec2(side, side));
+                        if self.model_disc(ui, picker) {
+                            self.send(session);
+                        }
+                        if self.model() == ColourModel::Hsb {
+                            let label = if self.pickers.disc_triangle { "Tri" } else { "Disc" };
+                            let pill = Rect::from_min_size(pos2(picker.right() - 40.0, picker.top() + 2.0), vec2(38.0, 20.0));
+                            let resp = ui
+                                .interact(pill, ui.scope_id().with("dock disc tri"), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Switch Disc / HSV Triangle");
+                            ui.painter().rect_filled(pill, 5.0, if resp.hovered() { argb(MODEL_BUTTON) } else { argb(SET_CELL) });
+                            text(ui.painter(), pill.center(), Align2::CENTER_CENTER, label, 11.0, Weight::Medium, argb(PANEL_TITLE));
+                            if resp.clicked() {
+                                self.pickers.disc_triangle = !self.pickers.disc_triangle;
+                                self.toggled_disc_triangle = true;
+                            }
+                        }
+                        y = picker.bottom() + 10.0;
+                    }
+                    Mode::Classic => {
+                        let sq_h = (side * 0.72).min(inner.height() - 230.0).max(120.0);
+                        let sq = Rect::from_min_size(pos2(rect.center().x - side / 2.0, y), vec2(side, sq_h));
+                        if self.model_square(ui, sq) {
+                            self.send(session);
+                        }
+                        y = sq.bottom() + 6.0;
+                        for ch in 0..3 {
+                            let row = Rect::from_min_size(pos2(sq.left(), y), vec2(side, 28.0));
+                            if self.model_slider(ui, row, &format!("dock classic {ch}"), ch) {
+                                self.send(session);
+                            }
+                            y += 30.0;
+                        }
+                        y += 6.0;
+                    }
+                    Mode::Value => {
+                        let [r, g, b] = [rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF];
+                        let mut changed = None;
+                        for (idx, (label, val_u32, colours)) in [
+                            ("R", r, vec![rgb_of(0, g, b), rgb_of(255, g, b)]),
+                            ("G", g, vec![rgb_of(r, 0, b), rgb_of(r, 255, b)]),
+                            ("B", b, vec![rgb_of(r, g, 0), rgb_of(r, g, 255)]),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let row = Rect::from_min_size(pos2(rect.left() + 14.0, y), vec2(rect.width() - 28.0, 28.0));
+                            text(ui.painter(), pos2(row.left(), row.center().y), Align2::LEFT_CENTER, label, 11.5, Weight::Medium, argb(PANEL_TITLE));
+                            let track_rect = Rect::from_min_max(pos2(row.left() + 18.0, row.top() + 4.0), pos2(row.right(), row.bottom() - 4.0));
+                            if let Some(to) = slider_row(ui, track_rect, ("dock val", idx), val_u32 as f32 / 255.0, &colours) {
+                                let byte = (to * 255.0).round() as u32;
+                                changed = Some(match idx {
+                                    0 => byte << 16 | g << 8 | b,
+                                    1 => r << 16 | byte << 8 | b,
+                                    _ => r << 16 | g << 8 | byte,
+                                });
+                            }
+                            y += 32.0;
+                        }
+                        if let Some(new_rgb) = changed {
+                            self.set_rgb(session, new_rgb);
+                        }
+                        let hx = Rect::from_min_size(pos2(rect.left() + 14.0, y + 4.0), vec2(rect.width() - 28.0, 28.0));
+                        ui.painter().rect_filled(hx, 6.0, argb(HEX_FIELD));
+                        let hex_str = format!("#{:06X}", to_hex(self.rgb()));
+                        text(ui.painter(), hx.center(), Align2::CENTER_CENTER, &hex_str, 12.0, Weight::SemiBold, argb(PANEL_TITLE));
+                        if ui.interact(hx, ui.scope_id().with("dock hex"), Sense::click()).clicked() {
+                            self.hex = Some(String::new());
+                        }
+                        hex_row = hx;
+                        y = hx.bottom() + 12.0;
+                    }
+                }
+                if self.mode != Mode::Palettes && y + 140.0 < inner.bottom() {
+                    text(ui.painter(), pos2(rect.left() + 14.0, y), Align2::LEFT_TOP, "History", 12.5, Weight::SemiBold, argb(PANEL_TITLE));
+                    self.history_strip(ui, session, inner, y + 20.0);
+                    y += 64.0;
+                    if y + 115.0 < inner.bottom() {
+                        let pname = self.palette_name();
+                        text(ui.painter(), pos2(rect.left() + 14.0, y), Align2::LEFT_TOP, &pname, 12.5, Weight::SemiBold, argb(PANEL_TITLE));
+                        self.palette_rows(ui, session, drop, rect, inner, y + 20.0);
+                    }
+                }
+            });
+        if self.mode == Mode::Value
+            && let Some(rgb) = hex_pad(ctx, look, &mut self.hex, hex_row)
+        {
+            self.set_rgb(session, rgb);
+        }
+        close_clicked
     }
 
     /// The last ten colours painted with, in a strip 36 tall from `y`; one tapped is taken.
@@ -1071,9 +1377,12 @@ pub struct Pickers {
     /// The disc's picture for its hue, and the ring's (each with its size in pixels and the model
     /// it shows).
     disc: Option<(u32, usize, ColourModel, TextureHandle)>,
+    disc_tri: Option<(u32, usize, TextureHandle)>,
     ring: Option<(usize, ColourModel, TextureHandle)>,
     /// What a drag that started on the disc picker moves: the ring (true) or the disc.
     on_ring: Option<bool>,
+    /// Whether HSB Disc shows the HSV triangle inside the hue ring.
+    pub disc_triangle: bool,
     /// Classic's square for its hue (with the model it shows), and Harmony's wheel for its
     /// brightness.
     square: Option<(u32, usize, ColourModel, TextureHandle)>,
@@ -1093,7 +1402,7 @@ pub struct Pickers {
 impl Pickers {
     /// The disc picker in `rect` (364 square, or smaller and scaled alike): a hue ring (radii 124
     /// to 182, its hues running anticlockwise from the right) round the saturation/brightness disc
-    /// (radius 105). Returns whether it changed `hsv`.
+    /// (radius 105) or inscribed HSV triangle. Returns whether it changed `hsv`.
     pub fn disc(&mut self, ui: &Ui, hsv: &mut [f32; 3], rect: Rect) -> bool {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -1101,17 +1410,24 @@ impl Pickers {
         let (disc_radius, ring_inner, ring_outer) = (DISC_RADIUS * k, RING_INNER * k, RING_OUTER * k);
         let centre = rect.center();
         let before = *hsv;
+        let model = self.model;
+        let show_triangle = self.disc_triangle && model == ColourModel::Hsb;
         let response = ui.interact(rect, ui.scope_id().with("disc"), Sense::click_and_drag());
         if let Some(p) = response.interact_pointer_pos() {
             let d = p - centre;
             let ring = *self.on_ring.get_or_insert(d.length() > (disc_radius + ring_inner) / 2.0);
             if ring {
                 let turn = ((-d.y).atan2(d.x) / std::f32::consts::TAU + 1.0) % 1.0;
-                hsv[0] = self.model.ring_hue(turn);
+                hsv[0] = model.ring_hue(turn);
+            } else if show_triangle {
+                let (nx, ny) = disc_tri::from_circle(f64::from(d.x / disc_radius), f64::from(d.y / disc_radius));
+                let (sat, val) = disc_tri::weights_to_hsv(disc_tri::triangle_weights(nx, ny));
+                hsv[1] = sat as f32;
+                hsv[2] = val as f32;
             } else {
                 // (HSY′'s disc is Krita's wheel: hue round it and saturation out, worked out on
                 // linear light at the colour's luma; the ring and sliders on the encoded values)
-                *hsv = self.model.disc_pick(*hsv, [d.x / disc_radius, d.y / disc_radius]);
+                *hsv = model.disc_pick(*hsv, [d.x / disc_radius, d.y / disc_radius]);
             }
         }
         if !response.is_pointer_button_down_on() {
@@ -1119,38 +1435,52 @@ impl Pickers {
         }
         // the ring, drawn once for its size
         let side = (rect.width() * ppp).round() as usize;
-        let model = self.model;
         if self.ring.as_ref().is_none_or(|(at, m, _)| *at != side || *m != model) {
             let image = ring_image(side, ppp * k, model);
             self.ring = Some((side, model, ctx.load_texture("hue ring", image, TextureOptions::LINEAR)));
         }
-        // the disc is drawn for its hue (HSY′'s, all hues, for its linear luma)
-        let hue_key = model.disc_key(*hsv);
-        let disc_side = (disc_radius * 2.0 * ppp).round() as usize;
-        if self.disc.as_ref().is_none_or(|(h, at, m, _)| *h != hue_key || *at != disc_side || *m != model) {
-            let image = picture_image(&model.disc_picture(*hsv, disc_side as u32));
-            self.disc =
-                Some((hue_key, disc_side, model, ctx.load_texture("colour disc", image, TextureOptions::LINEAR)));
+        let disc_side = (disc_radius * 2.0 * ppp).round().max(8.0) as usize;
+        if show_triangle {
+            let hue_key = (hsv[0].rem_euclid(1.0) * 10_000.0).round() as u32;
+            if self.disc_tri.as_ref().is_none_or(|(h, at, _)| *h != hue_key || *at != disc_side) {
+                let image = disc_tri::image(hsv[0], disc_side);
+                self.disc_tri = Some((hue_key, disc_side, ctx.load_texture("hsv tri", image, TextureOptions::LINEAR)));
+            }
+        } else {
+            // the disc is drawn for its hue (HSY′'s, all hues, for its linear luma)
+            let hue_key = model.disc_key(*hsv);
+            if self.disc.as_ref().is_none_or(|(h, at, m, _)| *h != hue_key || *at != disc_side || *m != model) {
+                let image = picture_image(&model.disc_picture(*hsv, disc_side as u32));
+                self.disc =
+                    Some((hue_key, disc_side, model, ctx.load_texture("colour disc", image, TextureOptions::LINEAR)));
+            }
         }
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let painter = ui.painter();
         if let Some((_, _, t)) = &self.ring {
             painter.image(t.id(), rect, uv, Color32::WHITE);
         }
-        if let Some((_, _, _, t)) = &self.disc {
-            painter.image(
-                t.id(),
-                Rect::from_center_size(centre, vec2(disc_radius * 2.0, disc_radius * 2.0)),
-                uv,
-                Color32::WHITE,
-            );
+        let inner_rect = Rect::from_center_size(centre, vec2(disc_radius * 2.0, disc_radius * 2.0));
+        if show_triangle {
+            if let Some((_, _, t)) = &self.disc_tri {
+                painter.image(t.id(), inner_rect, uv, Color32::WHITE);
+            }
+        } else if let Some((_, _, _, t)) = &self.disc {
+            painter.image(t.id(), inner_rect, uv, Color32::WHITE);
         }
         // the ring's knob sits on the middle of the ring, where the hue is
         let turn = model.ring_turn(hsv[0]) * std::f32::consts::TAU;
         let mid = (ring_inner + ring_outer) / 2.0;
         knob(ui, centre + vec2(turn.cos() * mid, -turn.sin() * mid), 26.2 * k, srgb(model.pure(hsv[0])));
-        let [x, y] = model.disc_point(*hsv);
-        knob(ui, centre + vec2(x, y) * disc_radius, 10.75, srgb(model.to_rgb(*hsv)));
+        if show_triangle {
+            let w = disc_tri::hsv_to_weights(f64::from(hsv[1]), f64::from(hsv[2]));
+            let (tx, ty) = disc_tri::triangle_position(w);
+            let (cx, cy) = disc_tri::to_circle(tx, ty);
+            knob(ui, centre + vec2(cx as f32, cy as f32) * disc_radius, 10.75, srgb(model.to_rgb(*hsv)));
+        } else {
+            let [x, y] = model.disc_point(*hsv);
+            knob(ui, centre + vec2(x, y) * disc_radius, 10.75, srgb(model.to_rgb(*hsv)));
+        }
         *hsv != before
     }
 
@@ -2585,5 +2915,25 @@ mod tests {
         assert_eq!(colours.history.colours(), kept.2, "hover changed the history");
         assert_eq!(colours.palettes.list(), kept.3, "hover changed the palettes");
         assert_eq!(session.color(), kept.4, "hover sent a colour to the brush");
+    }
+
+    #[test]
+    fn hsv_triangle_geometry_preserves_vertices_round_trips_and_clamps() {
+        assert_eq!(disc_tri::triangle_weights(0.0, 0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(disc_tri::triangle_weights(0.0, 1.0), [0.0, 1.0, 0.0]);
+        let apex = disc_tri::triangle_weights(1.0, 0.5);
+        assert!((apex[0]).abs() < 1e-9 && (apex[1]).abs() < 1e-9 && (apex[2] - 1.0).abs() < 1e-9);
+        for s in [0.0, 0.25, 0.75, 1.0] {
+            for v in [0.0, 0.2, 0.8, 1.0] {
+                let (s2, v2) = disc_tri::weights_to_hsv(disc_tri::hsv_to_weights(s, v));
+                if v > 0.0 {
+                    assert!((s2 - s).abs() < 1e-9);
+                }
+                assert!((v2 - v).abs() < 1e-9);
+            }
+        }
+        let clamped = disc_tri::clamp_weights(disc_tri::triangle_weights(1.5, 0.9));
+        assert!(clamped.iter().all(|&v| v >= 0.0));
+        assert!((clamped.iter().sum::<f64>() - 1.0).abs() < 1e-9);
     }
 }

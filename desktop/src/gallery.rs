@@ -293,6 +293,8 @@ pub enum Asked {
     ShareAnimated(GalleryArtwork, Animated),
     /// The artwork lifted and dragged out of the window: handed to the system as a file.
     DragOut(GalleryArtwork),
+    /// A crash-recovery snapshot chosen from the Gallery banner.
+    OpenRecovery(std::path::PathBuf),
 }
 
 /// Share's formats (`size`, arrow left out) beside a swiped artwork's Share `pill`, pointing at it:
@@ -473,6 +475,8 @@ pub struct Gallery {
     /// flies back into a stack as it is left.
     stack_cells: HashMap<String, Rect>,
     drawn_cells: Vec<(GalleryEntry, Rect)>,
+    /// Crash-recovery snapshots available to reopen (active open tab IDs excluded).
+    pub recoveries: Vec<crate::autosave::RecoveryEntry>,
 }
 
 /// A stack just left: its folder and name, its artworks and where each was, and since when.
@@ -608,7 +612,13 @@ impl Gallery {
             leaving_stack: None,
             stack_cells: HashMap::new(),
             drawn_cells: Vec::new(),
+            recoveries: Vec::new(),
         }
+    }
+
+    /// Refreshes available crash-recovery snapshots, filtering out currently open tab IDs.
+    pub fn refresh_recoveries(&mut self, active_sessions: &[u64]) {
+        self.recoveries = crate::autosave::list_recoveries(active_sessions);
     }
 
     /// Reads what is in the gallery (or the stack open) again.
@@ -1224,10 +1234,15 @@ impl Gallery {
                 } else {
                     None
                 };
-                let grid = Self::grid_rect(screen, in_stack);
+                let mut grid = Self::grid_rect(screen, in_stack);
                 let right_header =
                     Rect::from_min_max(pos2(grid.left(), screen.top()), pos2(screen.right(), screen.bottom()));
-                let tapped = self.header(ui, look, right_header).or(deck_asked);
+                let mut tapped = self.header(ui, look, right_header).or(deck_asked);
+                if !in_stack && !self.recoveries.is_empty() && grid.height() > 140.0 {
+                    let banner = Rect::from_min_size(grid.min, vec2((grid.width() - 20.0).max(200.0), 40.0));
+                    tapped = tapped.or(self.recovery_banner(ui, banner));
+                    grid.min.y = banner.bottom() + 10.0;
+                }
                 let asked = if self.entries.is_empty() {
                     let at = grid.center();
                     text(
@@ -1361,6 +1376,65 @@ impl Gallery {
             asked = Some(Asked::DragOut(artwork));
         }
         asked
+    }
+
+    /// Renders a sleek recovery strip for the newest recoverable crash snapshot.
+    fn recovery_banner(&mut self, ui: &mut Ui, rect: Rect) -> Option<Asked> {
+        let entry = self.recoveries.first()?.clone();
+        let painter = ui.painter();
+        painter.rect_filled(rect, 6.0, argb(START_CARD_FILL));
+        painter.rect_stroke(
+            rect,
+            6.0,
+            Stroke::new(1.0, argb(START_ACCENT)),
+            egui::StrokeKind::Inside,
+        );
+        let label = format!(
+            "Recovered draft: {}  (click Open to inspect safely)",
+            entry.identity.name
+        );
+        text(
+            painter,
+            pos2(rect.left() + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &label,
+            13.0,
+            Weight::Medium,
+            argb(TITLE),
+        );
+        let discard = Rect::from_min_size(pos2(rect.right() - 10.0 - 68.0, rect.center().y - 13.0), vec2(68.0, 26.0));
+        let open = Rect::from_min_size(pos2(discard.left() - 8.0 - 60.0, rect.center().y - 13.0), vec2(60.0, 26.0));
+        let open_resp = ui
+            .interact(open, ui.scope_id().with("recovery open"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        painter.rect_filled(open, 5.0, argb(START_ACCENT));
+        text(
+            painter,
+            open.center(),
+            Align2::CENTER_CENTER,
+            "Open",
+            12.0,
+            Weight::SemiBold,
+            argb(crate::look::pc::ACCENT_INK),
+        );
+        let disc_resp = ui
+            .interact(discard, ui.scope_id().with("recovery discard"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        painter.rect_filled(
+            discard,
+            5.0,
+            if disc_resp.hovered() { argb(START_BUTTON_HOVER) } else { argb(START_BUTTON_FILL) },
+        );
+        text(painter, discard.center(), Align2::CENTER_CENTER, "Discard", 12.0, Weight::Regular, argb(TITLE));
+        if disc_resp.clicked() {
+            crate::autosave::remove_recovery(entry.identity.session_id);
+            self.recoveries.retain(|e| e.identity.session_id != entry.identity.session_id);
+            return None;
+        }
+        if open_resp.clicked() {
+            return Some(Asked::OpenRecovery(entry.path));
+        }
+        None
     }
 
     /// The artworks picked, in the gallery's order.
