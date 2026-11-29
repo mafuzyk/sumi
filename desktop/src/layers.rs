@@ -2652,6 +2652,11 @@ fn check_box(ui: &Ui, look: &mut Look, centre: Pos2, checked: bool, fill: Color3
 fn blend_code(modes: &[BlendModeInfo], blend: u32) -> String {
     const TWO_LETTERS: [&str; 6] = ["Darken", "Shade", "Lighten", "Subtract", "Divide", "Saturation"];
     let Some(name) = modes.iter().find(|m| m.id == blend).map(|m| m.name.as_str()) else { return "N".into() };
+    match name {
+        "Color Dodge (Glow)" => return "Dg".into(),
+        "Add (Glow)" => return "Ag".into(),
+        _ => {}
+    }
     if TWO_LETTERS.contains(&name) {
         return name.chars().take(2).collect();
     }

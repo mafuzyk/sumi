@@ -21,7 +21,9 @@ pub enum BlendMode {
     Lighten,
     Screen,
     ColorDodge,
+    ColorDodgeGlow,
     Add,
+    AddGlow,
     LighterColor,
     Overlay,
     SoftLight,
@@ -43,7 +45,7 @@ pub enum BlendMode {
 impl BlendMode {
     /// Every mode, in the order the layer panel lists them (grouped: darken, normal, lighten,
     /// contrast, difference, colour).
-    pub const ALL: [BlendMode; 27] = [
+    pub const ALL: [BlendMode; 29] = [
         BlendMode::Multiply,
         BlendMode::Darken,
         BlendMode::Shade,
@@ -54,7 +56,9 @@ impl BlendMode {
         BlendMode::Lighten,
         BlendMode::Screen,
         BlendMode::ColorDodge,
+        BlendMode::ColorDodgeGlow,
         BlendMode::Add,
+        BlendMode::AddGlow,
         BlendMode::LighterColor,
         BlendMode::Overlay,
         BlendMode::SoftLight,
@@ -74,9 +78,9 @@ impl BlendMode {
     ];
 
     /// The highest of the modes' numbers.
-    pub const MAX_ID: u32 = 26;
+    pub const MAX_ID: u32 = 31;
 
-    /// The renderer's number for the mode (stable: shaders switch on it).
+    /// The renderer's number for the mode (stable: shaders switch on it; 27..=29 are brush-only).
     pub fn id(self) -> u32 {
         match self {
             BlendMode::Normal => 0,
@@ -106,6 +110,8 @@ impl BlendMode {
             BlendMode::Color => 24,
             BlendMode::Luminosity => 25,
             BlendMode::Shade => 26,
+            BlendMode::ColorDodgeGlow => 30,
+            BlendMode::AddGlow => 31,
         }
     }
 
@@ -125,7 +131,9 @@ impl BlendMode {
             BlendMode::Lighten => "Lighten",
             BlendMode::Screen => "Screen",
             BlendMode::ColorDodge => "Color Dodge",
+            BlendMode::ColorDodgeGlow => "Color Dodge (Glow)",
             BlendMode::Add => "Add",
+            BlendMode::AddGlow => "Add (Glow)",
             BlendMode::LighterColor => "Lighter Color",
             BlendMode::Overlay => "Overlay",
             BlendMode::SoftLight => "Soft Light",

@@ -151,6 +151,38 @@ fn colour_modes_keep_the_backdrop_lightness() {
 }
 
 #[test]
+fn glow_blend_modes_scale_source_by_alpha() {
+    let Some((gpu, mut doc, mut canvas)) = setup() else { return };
+    let bottom = doc.current();
+    let top = doc.add_layer();
+    doc.background_visible = false;
+    fill(&mut canvas, &doc, bottom, [100, 120, 80]);
+    fill(&mut canvas, &doc, top, [160, 140, 200]);
+    doc.set_opacity(top, 0.5);
+
+    // Add (Glow) with as = 0.5, ab = 1.0: cb + 0.5 * cs
+    doc.set_blend(top, BlendMode::AddGlow);
+    canvas.invalidate();
+    let got = composite_at(&gpu, &mut doc, &mut canvas, 8, 8);
+    let want_add = [180u8, 190, 180, 255];
+    for c in 0..4 {
+        assert!((i32::from(got[c]) - i32::from(want_add[c])).abs() <= 2, "AddGlow ch {c}: {got:?}");
+    }
+
+    // Color Dodge (Glow) with as = 0.5, ab = 1.0: min(1, cb / (1 - 0.5 * cs))
+    doc.set_blend(top, BlendMode::ColorDodgeGlow);
+    canvas.invalidate();
+    let got = composite_at(&gpu, &mut doc, &mut canvas, 8, 8);
+    let cb = [100.0f32 / 255.0, 120.0 / 255.0, 80.0 / 255.0];
+    let cs_scaled = [0.5f32 * 160.0 / 255.0, 0.5 * 140.0 / 255.0, 0.5 * 200.0 / 255.0];
+    for c in 0..3 {
+        let want = ((cb[c] / (1.0 - cs_scaled[c])).min(1.0) * 255.0).round() as i32;
+        assert!((i32::from(got[c]) - want).abs() <= 2, "ColorDodgeGlow ch {c}: got {} want {want}", got[c]);
+    }
+    assert_eq!(got[3], 255);
+}
+
+#[test]
 fn opacity_visibility_and_clipping() {
     let Some((gpu, mut doc, mut canvas)) = setup() else { return };
     let base = doc.current();

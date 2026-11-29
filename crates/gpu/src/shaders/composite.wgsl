@@ -296,7 +296,7 @@ fn unsquared(c: vec4<f32>) -> vec4<f32> {
 fn stroke_into(b: vec4<f32>, s: vec4<f32>) -> vec4<f32> {
     let mode = lu.stroke_blend & 255u;
     var into = blend(b, s, mode);
-    if ((lu.stroke_blend & STROKE_LUMINANCE) != 0u && mode != 26u && mode != 29u && s.a > 0.0) {
+    if ((lu.stroke_blend & STROKE_LUMINANCE) != 0u && mode != 26u && mode != 29u && mode != 30u && mode != 31u && s.a > 0.0) {
         let cb = unpremultiply(b);
         let cs = unpremultiply(s);
         let mixed = clamp(blend_rgb(cb, cs, mode), vec3<f32>(0.0), vec3<f32>(1.0));

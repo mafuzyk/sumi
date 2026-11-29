@@ -29,8 +29,8 @@ fn blend_rgb(cb: vec3<f32>, cs: vec3<f32>, mode: u32) -> vec3<f32> {
         case 5u: { return select(cb, cs, lum(cs) < lum(cb)); }
         case 6u: { return max(cb, cs); }
         case 7u: { return cb + cs - cb * cs; }
-        case 8u: { return vec3<f32>(dodge(cb.x, cs.x), dodge(cb.y, cs.y), dodge(cb.z, cs.z)); }
-        case 9u: { return min(cb + cs, vec3<f32>(1.0)); }
+        case 8u, 30u: { return vec3<f32>(dodge(cb.x, cs.x), dodge(cb.y, cs.y), dodge(cb.z, cs.z)); }
+        case 9u, 31u: { return min(cb + cs, vec3<f32>(1.0)); }
         case 10u: { return select(cb, cs, lum(cs) > lum(cb)); }
         case 11u: { return vec3<f32>(hard(cs.x, cb.x), hard(cs.y, cb.y), hard(cs.z, cb.z)); }
         case 12u: { return vec3<f32>(soft(cb.x, cs.x), soft(cb.y, cs.y), soft(cb.z, cs.z)); }
@@ -228,6 +228,14 @@ fn blend(b: vec4<f32>, s: vec4<f32>, mode: u32) -> vec4<f32> {
     // behind (a brush's): the source laid under the backdrop
     if (mode == 29u) {
         return b + s * (1.0 - b.a);
+    }
+    // glow modes (30: Color Dodge (Glow), 31: Add (Glow)): blend against premultiplied source RGB
+    if (mode == 30u || mode == 31u) {
+        let cb = unpremultiply(b);
+        let cs_glow = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let mixed = clamp(blend_rgb(cb, cs_glow, mode), vec3<f32>(0.0), vec3<f32>(1.0));
+        let rgb = (1.0 - b.a) * s.rgb + b.a * mixed;
+        return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
     }
     let cb = unpremultiply(b);
     let cs = unpremultiply(s);

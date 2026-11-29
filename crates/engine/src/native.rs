@@ -760,7 +760,7 @@ fn claim_layer(with_pixels: &mut usize, cap: usize) -> Result<(), ReadError> {
 }
 
 /// Each blend mode's number in the package (`extendedBlend2`).
-const BLENDS: [(i64, BlendMode); 27] = [
+const BLENDS: [(i64, BlendMode); 29] = [
     (0, BlendMode::Normal),
     (1, BlendMode::Multiply),
     (2, BlendMode::Screen),
@@ -788,6 +788,8 @@ const BLENDS: [(i64, BlendMode); 27] = [
     (25, BlendMode::DarkerColor),
     (26, BlendMode::Divide),
     (34, BlendMode::Darken),
+    (35, BlendMode::ColorDodgeGlow),
+    (36, BlendMode::AddGlow),
 ];
 
 pub(crate) fn blend_from(n: i64) -> BlendMode {

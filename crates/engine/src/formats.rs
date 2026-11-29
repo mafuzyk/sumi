@@ -427,8 +427,9 @@ fn blend_key(mode: BlendMode) -> &'static [u8; 4] {
         BlendMode::DarkerColor => b"dkCl",
         BlendMode::Lighten => b"lite",
         BlendMode::Screen => b"scrn",
-        BlendMode::ColorDodge => b"div ",
-        BlendMode::Add => b"lddg",
+        // PSD has no distinct glow compositing variants: map to their base modes.
+        BlendMode::ColorDodge | BlendMode::ColorDodgeGlow => b"div ",
+        BlendMode::Add | BlendMode::AddGlow => b"lddg",
         BlendMode::LighterColor => b"lgCl",
         BlendMode::Overlay => b"over",
         BlendMode::SoftLight => b"sLit",
