@@ -649,7 +649,8 @@ pub fn read_frames(path: &Path, mut each: impl FnMut(Vec<u8>, u32, u32, f64) -> 
     // paused preview cannot overlap their native decoder/ffmpeg process.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _permit = decoder_permit(&stop, &stalled, DecoderPriority::Required).expect("uncancelled video reader");
+    let _permit = decoder_permit(&stop, &stalled, DecoderPriority::Required)
+        .ok_or_else(|| "video reader cancelled".to_owned())?;
     #[cfg(any(windows, target_os = "macos"))]
     {
         system::read(path, &mut each).map_err(|e| e.to_string())
@@ -1052,7 +1053,7 @@ mod ffmpeg {
         log::info!("making a {width} x {height} video with {codec}");
         let mut child = run("ffmpeg")
             .args(device)
-            .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba"])
+            .args(["-nostats", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{width}x{height}"), "-r", &format!("{}/{}", rate.frames, rate.seconds), "-i", "-"])
             .args(["-vf", filter, "-c:v", codec])
             .args(["-b:v", &bit_rate.to_string(), "-movflags", "+faststart"])
@@ -1063,6 +1064,14 @@ mod ffmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| missing(&e))?;
+        let stderr_reader = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = err.read_to_end(&mut buf);
+                buf
+            })
+        });
         let fed = (|| {
             let mut input = child.stdin.take().ok_or("ffmpeg took no input")?;
             for i in 0..count {
@@ -1072,11 +1081,12 @@ mod ffmpeg {
             Ok::<(), String>(())
         })();
         // its input closed (dropped above), it finishes the file
-        let done = child.wait_with_output().map_err(|e| e.to_string())?;
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr_bytes = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
         fed?;
-        if !done.status.success() {
+        if !status.success() {
             let _ = std::fs::remove_file(out);
-            return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&done.stderr).trim()));
+            return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&stderr_bytes).trim()));
         }
         Ok(())
     }

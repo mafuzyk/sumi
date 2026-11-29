@@ -851,13 +851,18 @@ pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
     save_at(session, ui, path);
 }
 
+fn format_packages_timelapse(format: Format) -> bool {
+    matches!(format, Format::Sumi | Format::Package)
+}
+
 /// The actual save after a destination was selected (native or in-window).
 pub fn save_at(session: &Arc<CanvasSession>, ui: &mut Interface, path: PathBuf) {
     let path = with_extension(path, "sumi");
     let edits = session.edits();
-    let time_lapse = ui.artwork_dir.as_deref().map(crate::timelapse::for_package);
+    let artwork_dir = ui.artwork_dir.clone();
     let (session, (done, saved)) = (Arc::clone(session), std::sync::mpsc::channel());
     write_meanwhile(true, move || {
+        let time_lapse = artwork_dir.as_deref().map(crate::timelapse::for_package);
         let written = session.export_package(path.to_string_lossy().into_owned(), seed(), time_lapse);
         let _ = done.send(written.map(|()| (path, edits)).map_err(|e| e.to_string()));
     });
@@ -926,7 +931,6 @@ pub fn export_to(
     }
     let path = with_extension(destination.to_path_buf(), format.extension());
     let artwork = (!dir.is_empty()).then(|| dir.to_owned());
-    let time_lapse = (!dir.is_empty()).then(|| crate::timelapse::for_package(dir));
     writing(session, card, "Can't export", move |session| {
         // a file of the export's own beside the target first, so a cancelled export leaves what
         // was there as it was and never takes a `.part` another one left
@@ -934,7 +938,13 @@ pub fn export_to(
         let at = staging.path.to_string_lossy().into_owned();
         let warnings = match format {
             Format::ModelArtwork => session.export_model_artwork(artwork.unwrap_or_default(), at).map(|()| Vec::new()),
-            Format::Sumi | Format::Package => session.export_package(at, seed(), time_lapse).map(|()| Vec::new()),
+            Format::Sumi | Format::Package => {
+                let time_lapse = artwork
+                    .as_deref()
+                    .filter(|_| format_packages_timelapse(format))
+                    .map(crate::timelapse::for_package);
+                session.export_package(at, seed(), time_lapse).map(|()| Vec::new())
+            }
             Format::Psd => session.export_psd(at).map(|()| Vec::new()),
             Format::Pdf => session.export_pdf(at, false, pdf_quality).map(|()| Vec::new()),
             Format::LayersPdf => session.export_pdf(at, true, pdf_quality).map(|()| Vec::new()),
@@ -1673,5 +1683,25 @@ mod tests {
         assert_eq!(take_next_note(), Some(("Exported with changes".into(), "Background not stored".into())));
         assert_eq!(take_next_note(), None);
         assert_eq!(TOLD.lock().unwrap_or_else(|e| e.into_inner()).len(), told_before);
+    }
+
+    #[test]
+    fn only_sumi_and_package_exports_package_timelapse() {
+        assert!(format_packages_timelapse(Format::Sumi));
+        assert!(format_packages_timelapse(Format::Package));
+        for format in [
+            Format::Png,
+            Format::Jpeg,
+            Format::Psd,
+            Format::Pdf,
+            Format::LayersPdf,
+            Format::Tiff,
+            Format::Svg,
+            Format::LayerPngs,
+            Format::ChosenLayerPngs,
+            Format::ModelArtwork,
+        ] {
+            assert!(!format_packages_timelapse(format), "{format:?} must not encode timelapse video");
+        }
     }
 }
