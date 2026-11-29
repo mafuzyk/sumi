@@ -273,6 +273,40 @@ enum SelectAction {
     More,
 }
 
+/// Sort order for gallery cards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GallerySort {
+    #[default]
+    Recent,
+    Name,
+    CanvasSize,
+}
+
+impl GallerySort {
+    fn label(self) -> &'static str {
+        match self {
+            GallerySort::Recent => "Recent",
+            GallerySort::Name => "Sort: A\u{2013}Z",
+            GallerySort::CanvasSize => "Sort: Size",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            GallerySort::Recent => GallerySort::Name,
+            GallerySort::Name => GallerySort::CanvasSize,
+            GallerySort::CanvasSize => GallerySort::Recent,
+        }
+    }
+}
+
+/// Target of a desktop right-click context menu on a gallery card.
+#[derive(Clone)]
+enum ContextTarget {
+    Artwork(GalleryArtwork),
+    Stack { dir: String, name: String, top: Option<GalleryArtwork> },
+}
+
 /// What a tap in the gallery asked for.
 pub enum Asked {
     /// The artwork in this folder, to open.
@@ -477,6 +511,11 @@ pub struct Gallery {
     drawn_cells: Vec<(GalleryEntry, Rect)>,
     /// Crash-recovery snapshots available to reopen (active open tab IDs excluded).
     pub recoveries: Vec<crate::autosave::RecoveryEntry>,
+    /// Desktop search filter, pending focus request (Ctrl+F), sort order, and right-click menu.
+    search_query: String,
+    search_focus_ask: bool,
+    sort_order: GallerySort,
+    context_menu: Option<(ContextTarget, Pos2)>,
 }
 
 /// A stack just left: its folder and name, its artworks and where each was, and since when.
@@ -613,6 +652,10 @@ impl Gallery {
             stack_cells: HashMap::new(),
             drawn_cells: Vec::new(),
             recoveries: Vec::new(),
+            search_query: String::new(),
+            search_focus_ask: false,
+            sort_order: GallerySort::default(),
+            context_menu: None,
         }
     }
 
@@ -1209,6 +1252,91 @@ impl Gallery {
         if open_resp.clicked() {
             asked = Some(Asked::Import(self.folder()));
         }
+
+        // Quick studio templates + supported import badges directly below "Open an existing artwork",
+        // rendered only when there is clean vertical headroom so compact windows stay uncluttered.
+        if deck.bottom() - open_btn.bottom() >= 112.0 {
+            let cap_y = open_btn.bottom() + 10.0;
+            text(
+                ui.painter(),
+                pos2(deck.left() + pad, cap_y),
+                Align2::LEFT_TOP,
+                "Supports .sumi \u{00b7} .clip \u{00b7} .kra \u{00b7} .psd \u{00b7} PNG / JPEG",
+                11.0,
+                Weight::Regular,
+                argb(START_NOTE_INK),
+            );
+            let tpl_head_y = open_btn.bottom() + 34.0;
+            text(
+                ui.painter(),
+                pos2(deck.left() + pad + 4.0, tpl_head_y),
+                Align2::LEFT_TOP,
+                "Studio templates",
+                13.5,
+                Weight::SemiBold,
+                argb(TITLE),
+            );
+            let tpl_y = tpl_head_y + 22.0;
+            let tpl_gap = 8.0;
+            let tpl_w = (inner_w - tpl_gap * 2.0) / 3.0;
+            let tpl_h = 48.0;
+            let templates: [(&str, &str, u32, u32, f32, bool); 3] = [
+                ("Manga B4", "600 dpi", 6071, 8598, 600.0, false),
+                ("Webtoon", "800 \u{00d7} 4000", 800, 4000, 300.0, false),
+                ("Sticker \u{03b1}", "1024 \u{00b7} Transp", 1024, 1024, 300.0, true),
+            ];
+            for (idx, &(title, sub, w, h, dpi, bg_hidden)) in templates.iter().enumerate() {
+                let rect = Rect::from_min_size(
+                    pos2(deck.left() + pad + idx as f32 * (tpl_w + tpl_gap), tpl_y),
+                    vec2(tpl_w, tpl_h),
+                );
+                let resp = ui
+                    .interact(rect, ui.scope_id().with(("start studio tpl", idx)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let active = resp.hovered() || resp.is_pointer_button_down_on();
+                ui.painter().rect_filled(rect, 6.0, argb(if active { START_ROW_HOVER } else { START_CARD_FILL }));
+                ui.painter().rect_stroke(
+                    rect,
+                    6.0,
+                    Stroke::new(1.0, argb(if active { START_ACCENT } else { START_CARD_EDGE })),
+                    egui::StrokeKind::Inside,
+                );
+                text(
+                    ui.painter(),
+                    pos2(rect.left() + 10.0, rect.top() + 10.0),
+                    Align2::LEFT_TOP,
+                    title,
+                    12.0,
+                    Weight::SemiBold,
+                    argb(TITLE),
+                );
+                text(
+                    ui.painter(),
+                    pos2(rect.left() + 10.0, rect.top() + 27.0),
+                    Align2::LEFT_TOP,
+                    sub,
+                    10.0,
+                    Weight::Regular,
+                    argb(START_NOTE_INK),
+                );
+                if resp.clicked() {
+                    let preset = CanvasPreset {
+                        name: title.to_owned(),
+                        unit: "px".to_owned(),
+                        size_width: start_clamped(w) as f32,
+                        size_height: start_clamped(h) as f32,
+                        dpi,
+                        background: self.start_paper,
+                        background_hidden: bg_hidden,
+                        time_lapse_resolution: 0,
+                        time_lapse_quality: 1,
+                        time_lapse_hevc: false,
+                        profile: sumi_core::SRGB.to_owned(),
+                    };
+                    asked = Some(Asked::New(preset, self.folder()));
+                }
+            }
+        }
         asked
     }
 
@@ -1342,6 +1470,9 @@ impl Gallery {
         self.rename_fade(ctx, screen);
         if self.sharing.is_some() {
             asked = self.formats(ctx, look, screen).or(asked);
+        }
+        if self.context_menu.is_some() {
+            asked = self.context_menu_view(ctx, screen).or(asked);
         }
         match self.alert.show(ctx, look) {
             Some(crate::alert::Answer::Action) => {
@@ -1945,9 +2076,205 @@ impl Gallery {
         }
     }
 
+    fn is_filtered(&self) -> bool {
+        !self.search_query.trim().is_empty() || self.sort_order != GallerySort::Recent
+    }
+
+    fn filtered_entries(&self) -> Vec<GalleryEntry> {
+        let q = self.search_query.trim().to_lowercase();
+        let mut out: Vec<GalleryEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                if q.is_empty() {
+                    return true;
+                }
+                match e {
+                    GalleryEntry::Artwork { artwork } => artwork.name.to_lowercase().contains(&q),
+                    GalleryEntry::Stack { name, artworks, .. } => {
+                        name.to_lowercase().contains(&q)
+                            || artworks.iter().any(|a| a.name.to_lowercase().contains(&q))
+                    }
+                }
+            })
+            .cloned()
+            .collect();
+        match self.sort_order {
+            GallerySort::Recent => {}
+            GallerySort::Name => {
+                out.sort_by_key(|e| match e {
+                    GalleryEntry::Artwork { artwork } => artwork.name.to_lowercase(),
+                    GalleryEntry::Stack { name, .. } => name.to_lowercase(),
+                });
+            }
+            GallerySort::CanvasSize => {
+                out.sort_by(|a, b| {
+                    let area = |e: &GalleryEntry| -> u64 {
+                        match e {
+                            GalleryEntry::Artwork { artwork } => u64::from(artwork.width) * u64::from(artwork.height),
+                            GalleryEntry::Stack { artworks, .. } => artworks
+                                .first()
+                                .map_or(0, |top| u64::from(top.width) * u64::from(top.height)),
+                        }
+                    };
+                    area(b).cmp(&area(a))
+                });
+            }
+        }
+        out
+    }
+
+    /// Right-click context menu for desktop artworks and stacks.
+    fn context_menu_view(&mut self, ctx: &egui::Context, screen: Rect) -> Option<Asked> {
+        let (target, origin) = self.context_menu.clone()?;
+        let menu_w = 196.0;
+        let row_h = 36.0;
+        enum CtxAction {
+            Open,
+            OpenStack,
+            Rename,
+            RenameStack,
+            Preview,
+            Replay,
+            Share,
+            Duplicate,
+            Delete,
+        }
+        let mut items: Vec<(CtxAction, &str, bool)> = match &target {
+            ContextTarget::Artwork(a) => {
+                let mut list = vec![
+                    (CtxAction::Open, "Open", false),
+                    (CtxAction::Rename, "Rename", false),
+                    (CtxAction::Preview, "Preview", false),
+                ];
+                if self.recorded(a) {
+                    list.push((CtxAction::Replay, "Replay Time-lapse", false));
+                }
+                list.extend([
+                    (CtxAction::Share, "Share / Export\u{2026}", false),
+                    (CtxAction::Duplicate, "Duplicate", false),
+                    (CtxAction::Delete, "Delete", true),
+                ]);
+                list
+            }
+            ContextTarget::Stack { top, .. } => {
+                let mut list = vec![(CtxAction::OpenStack, "Open Stack", false)];
+                if top.is_some() {
+                    list.push((CtxAction::RenameStack, "Rename Stack", false));
+                }
+                list
+            }
+        };
+        let menu_h = 12.0 + items.len() as f32 * row_h;
+        let clamped_x = origin.x.clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(screen.left() + 8.0));
+        let clamped_y = origin.y.clamp(screen.top() + 8.0, (screen.bottom() - menu_h - 8.0).max(screen.top() + 8.0));
+        let rect = Rect::from_min_size(pos2(clamped_x, clamped_y), vec2(menu_w, menu_h));
+        let mut chosen_idx: Option<usize> = None;
+        let mut dismiss = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Area::new(Id::unique("gallery context menu"))
+            .fixed_pos(screen.min)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                let bg_click = ui.allocate_rect(screen, Sense::click()).clicked();
+                dismiss |= bg_click;
+                ui.interact(rect, ui.scope_id().with("ctx card"), Sense::click());
+                let shadow = egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 20,
+                    spread: 0,
+                    color: argb(panel::POPOVER_SHADOW),
+                };
+                ui.painter().add(shadow.as_shape(rect, 12.0));
+                ui.painter().rect_filled(rect, 12.0, argb(POPOVER));
+                ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+                let mut y = rect.top() + 6.0;
+                for (i, &(_, label, danger)) in items.iter().enumerate() {
+                    let row = Rect::from_min_size(pos2(rect.left() + 6.0, y), vec2(rect.width() - 12.0, row_h));
+                    let resp = ui
+                        .interact(row, ui.scope_id().with(("ctx row", i)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(row, 8.0, argb(START_ROW_HOVER));
+                    }
+                    let ink = if danger { argb(PRESET_DELETE) } else { argb(PANEL_TITLE) };
+                    text(
+                        ui.painter(),
+                        pos2(row.left() + 12.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        14.0,
+                        Weight::Regular,
+                        ink,
+                    );
+                    if resp.clicked() {
+                        chosen_idx = Some(i);
+                    }
+                    y += row_h;
+                }
+            });
+
+        if dismiss && chosen_idx.is_none() {
+            self.context_menu = None;
+            return None;
+        }
+        let Some(idx) = chosen_idx else {
+            return None;
+        };
+        self.context_menu = None;
+        if idx >= items.len() {
+            return None;
+        }
+        let (action, _, _) = items.swap_remove(idx);
+        match (target, action) {
+            (ContextTarget::Artwork(a), CtxAction::Open) => Some(Asked::Open(a.dir)),
+            (ContextTarget::Artwork(a), CtxAction::Rename) => {
+                let name = a.name.clone();
+                self.renaming = Some((a, name, false));
+                self.renaming_stack = None;
+                None
+            }
+            (ContextTarget::Artwork(a), CtxAction::Preview) => {
+                self.preview = Some((vec![a], 0, false, 0.0));
+                None
+            }
+            (ContextTarget::Artwork(a), CtxAction::Replay) => {
+                self.player = Some(TimeLapsePlayer::for_gallery(&a.dir));
+                None
+            }
+            (ContextTarget::Artwork(a), CtxAction::Share) => {
+                let anchor = Rect::from_center_size(origin, vec2(4.0, 4.0));
+                self.sharing = Some((vec![a], Some(anchor)));
+                None
+            }
+            (ContextTarget::Artwork(a), CtxAction::Duplicate) => {
+                self.duplicate(vec![a.dir]);
+                None
+            }
+            (ContextTarget::Artwork(a), CtxAction::Delete) => {
+                self.deleting = Some(a.dir);
+                let title = format!("Delete \u{201c}{}\u{201d}?", a.name);
+                self.alert.open(&title, "This can't be undone.", "Delete", Some(&icons::TRASH));
+                None
+            }
+            (ContextTarget::Stack { dir, name, .. }, CtxAction::OpenStack) => {
+                self.stack = Some((dir, name));
+                self.refresh();
+                None
+            }
+            (ContextTarget::Stack { dir, name, top: Some(top) }, CtxAction::RenameStack) => {
+                let shown = GalleryArtwork { name: name.clone(), ..top };
+                self.renaming = Some((shown, name, false));
+                self.renaming_stack = Some(dir);
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// The app's name (in a stack, the way back and its name), then Select, Import and Photo in a
     /// capsule, and +.
-    fn header(&mut self, ui: &Ui, look: &mut Look, screen: Rect) -> Option<Asked> {
+    fn header(&mut self, ui: &mut Ui, look: &mut Look, screen: Rect) -> Option<Asked> {
         if self.selecting {
             self.select_header(ui, look, screen);
             return None;
@@ -2006,6 +2333,91 @@ impl Gallery {
         let capsule_width = 69.0 + 71.0 + 66.0;
         let capsule =
             Rect::from_min_size(pos2(plus.left() - 12.0 - capsule_width, top + 10.0), vec2(capsule_width, 45.0));
+
+        // Desktop Search (Ctrl+F) + Sort pill tucked cleanly between title and Select|Import|Photo capsule.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.search_focus_ask = true;
+        }
+        let search_left = screen.left() + if self.stack.is_some() { 260.0 } else { 136.0 };
+        let search_right = capsule.left() - 14.0;
+        if search_right - search_left >= 220.0 {
+            let search_w = (search_right - search_left - 96.0).clamp(124.0, 260.0);
+            let search_rect = Rect::from_min_size(pos2(search_left, top + 15.5), vec2(search_w, 34.0));
+            ui.painter().rect_filled(search_rect, 17.0, argb(CAPSULE));
+            ui.painter().rect_stroke(search_rect, 17.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+            let c = pos2(search_rect.left() + 16.0, search_rect.center().y - 1.0);
+            ui.painter().circle_stroke(c, 5.0, Stroke::new(1.5, argb(SIZE)));
+            let d = 5.0 * std::f32::consts::FRAC_1_SQRT_2;
+            ui.painter().line_segment([c + vec2(d, d), c + vec2(d + 3.5, d + 3.5)], Stroke::new(1.7, argb(SIZE)));
+            let has_q = !self.search_query.is_empty();
+            let field = Rect::from_min_max(
+                pos2(search_rect.left() + 28.0, search_rect.top() + 3.0),
+                pos2(search_rect.right() - if has_q { 24.0 } else { 10.0 }, search_rect.bottom() - 3.0),
+            );
+            if !has_q {
+                text(
+                    ui.painter(),
+                    pos2(field.left() + 2.0, search_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Search artworks\u{2026}",
+                    13.0,
+                    Weight::Regular,
+                    argb(SIZE),
+                );
+            }
+            let out = egui::TextEdit::singleline(&mut self.search_query)
+                .id(ui.scope_id().with("gallery search"))
+                .frame(egui::Frame::NONE)
+                .font(Weight::Regular.font(13.0))
+                .text_color(argb(TEXT))
+                .align(Align2::LEFT_CENTER)
+                .desired_width(field.width())
+                .show(&mut ui.new_child(UiBuilder::new().max_rect(field)));
+            if std::mem::take(&mut self.search_focus_ask) {
+                out.response.request_focus();
+            }
+            if has_q {
+                let clr = Rect::from_center_size(pos2(search_rect.right() - 13.0, search_rect.center().y), vec2(18.0, 18.0));
+                let clr_resp = ui
+                    .interact(clr, ui.scope_id().with("gallery search clear"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                text(
+                    ui.painter(),
+                    clr.center(),
+                    Align2::CENTER_CENTER,
+                    "\u{00d7}",
+                    14.0,
+                    Weight::SemiBold,
+                    argb(SIZE),
+                );
+                if clr_resp.clicked() {
+                    self.search_query.clear();
+                }
+            }
+
+            let sort_rect = Rect::from_min_size(pos2(search_rect.right() + 8.0, top + 15.5), vec2(88.0, 34.0));
+            let sort_resp = ui
+                .interact(sort_rect, ui.scope_id().with("gallery sort"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Change sort order");
+            let sort_fill = if sort_resp.hovered() { argb(START_ROW_HOVER) } else { argb(CAPSULE) };
+            ui.painter().rect_filled(sort_rect, 17.0, sort_fill);
+            ui.painter().rect_stroke(sort_rect, 17.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
+            text(
+                ui.painter(),
+                sort_rect.center(),
+                Align2::CENTER_CENTER,
+                self.sort_order.label(),
+                12.0,
+                Weight::Medium,
+                argb(TEXT),
+            );
+            if sort_resp.clicked() {
+                self.sort_order = self.sort_order.next();
+            }
+        }
+
+        let painter = ui.painter();
         painter.rect_filled(capsule, 22.5, argb(CAPSULE));
         painter.rect_stroke(capsule, 22.5, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
         let mut x = capsule.left();
@@ -2038,12 +2450,25 @@ impl Gallery {
 
     /// The artworks and stacks, three across (four on a wide window), scrolling.
     fn grid(&mut self, ui: &mut Ui, rect: Rect, look: &mut Look) -> Option<Asked> {
+        let filtered = self.is_filtered();
+        let entries = self.filtered_entries();
+        if entries.is_empty() {
+            text(
+                ui.painter(),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No artworks match your search.",
+                16.0,
+                Weight::Regular,
+                argb(START_NOTE_INK),
+            );
+            return None;
+        }
         let columns = if rect.width() > rect.height() + HEADER { 4 } else { 3 };
         let pitch = rect.width() / columns as f32;
-        let rows = self.entries.len().div_ceil(columns);
+        let rows = entries.len().div_ceil(columns);
         let mut asked = None;
         let mut into_stack = false;
-        let entries = self.entries.clone();
         // the cells laid out this frame, for where a drag would land
         let mut cells: Vec<(usize, Rect)> = Vec::new();
         let mut drawn = Vec::new();
@@ -2099,7 +2524,8 @@ impl Gallery {
                     }
                     let on_pill = self.pill_press.as_deref() == Some(entry_dir(entry));
                     // held still, it lifts; a lift let go where it was is no tap
-                    if self.lifted.is_none()
+                    if !filtered
+                        && self.lifted.is_none()
                         && self.spreading.is_none()
                         && !self.selecting
                         && !on_pill
@@ -2116,6 +2542,7 @@ impl Gallery {
                         }
                     }
                     let tapped = response.clicked() && self.lifted.is_none() && !on_pill;
+                    let right_clicked = response.secondary_clicked() && !self.selecting;
                     // its picture shrinks under a press and grows as it lifts
                     let dir = entry_dir(entry);
                     let pressed = ui.input(|inp| inp.pointer.press_start_time().map_or(0.0, |t| inp.time - t));
@@ -2181,7 +2608,11 @@ impl Gallery {
                             }
                             // selecting, a tap picks it (or lets it go); a tap puts away actions
                             // showing
-                            if tapped && self.swiped.is_some() {
+                            if right_clicked {
+                                let pos = response.interact_pointer_pos().unwrap_or_else(|| cell.center());
+                                self.context_menu = Some((ContextTarget::Artwork(artwork.clone()), pos));
+                                self.swiped = None;
+                            } else if tapped && self.swiped.is_some() {
                                 self.swiped = None;
                             } else if tapped && on_name && !self.selecting {
                                 self.renaming = Some((artwork.clone(), artwork.name.clone(), false));
@@ -2211,7 +2642,17 @@ impl Gallery {
                             // on its name, a tap renames it, as an artwork's does
                             let below = cell.top() + 39.0 + Self::thumb_box(cell).height() + 8.0;
                             let on_name = response.interact_pointer_pos().is_some_and(|p| p.y > below);
-                            if tapped
+                            if right_clicked {
+                                let pos = response.interact_pointer_pos().unwrap_or_else(|| cell.center());
+                                self.context_menu = Some((
+                                    ContextTarget::Stack {
+                                        dir: dir.clone(),
+                                        name: name.clone(),
+                                        top: artworks.first().cloned(),
+                                    },
+                                    pos,
+                                ));
+                            } else if tapped
                                 && on_name
                                 && !self.selecting
                                 && let Some(top) = artworks.first()
@@ -3923,6 +4364,144 @@ mod tests {
         }
         assert!(player.showing(), "the pictures are read after packaging");
         assert!(player.message().is_none(), "no unreadable message after packaging");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gallery_search_and_sort_filter_and_order_entries_cleanly() {
+        use super::GallerySort;
+        use sumi_core::{GalleryArtwork, GalleryEntry};
+
+        let root = scratch("search-sort");
+        let a = root.join("art-alpha");
+        let b = root.join("art-zeta");
+        let c = root.join("art-manga");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        let entry_with = |dir: &std::path::Path, name: &str, w: u32, h: u32| GalleryEntry::Artwork {
+            artwork: GalleryArtwork {
+                dir: dir.to_string_lossy().into_owned(),
+                name: name.to_owned(),
+                modified_ms: 1,
+                width: w,
+                height: h,
+            },
+        };
+        let mut gallery = Gallery::with_store(
+            sumi_core::ArtworkStore::open(root.to_string_lossy().into_owned()),
+            Vec::new(),
+        );
+        gallery.entries = vec![
+            entry_with(&b, "Zeta Sketch", 800, 600),
+            entry_with(&a, "Alpha Cover", 2000, 3000),
+            entry_with(&c, "Manga Page", 1200, 1800),
+        ];
+        assert!(!gallery.is_filtered());
+        gallery.sort_order = GallerySort::Name;
+        let by_name: Vec<String> = gallery
+            .filtered_entries()
+            .into_iter()
+            .filter_map(|e| match e {
+                GalleryEntry::Artwork { artwork } => Some(artwork.name),
+                GalleryEntry::Stack { name, .. } => Some(name),
+            })
+            .collect();
+        assert_eq!(by_name, vec!["Alpha Cover", "Manga Page", "Zeta Sketch"]);
+
+        gallery.sort_order = GallerySort::CanvasSize;
+        let by_size: Vec<String> = gallery
+            .filtered_entries()
+            .into_iter()
+            .filter_map(|e| match e {
+                GalleryEntry::Artwork { artwork } => Some(artwork.name),
+                GalleryEntry::Stack { name, .. } => Some(name),
+            })
+            .collect();
+        assert_eq!(by_size, vec!["Alpha Cover", "Manga Page", "Zeta Sketch"]);
+
+        gallery.search_query = "zeta".to_owned();
+        assert_eq!(gallery.filtered_entries().len(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gallery_right_click_opens_context_menu_and_dispatches_open() {
+        let root = scratch("ctx-menu");
+        let art = root.join("artwork-a");
+        std::fs::create_dir_all(&art).unwrap();
+        let dir = art.to_string_lossy().into_owned();
+        let mut gallery = gallery_of(&root, artwork_entry(&art, "Artwork A"));
+        let (ctx, mut look) = (egui::Context::default(), crate::look::Look::default());
+        crate::look::install_fonts(&ctx);
+        let colours = crate::colours::Colours::default();
+        let mut time = 0.0;
+        let mut run_show = |g: &mut Gallery, events: Vec<Event>, t: &mut f64| -> Option<super::Asked> {
+            *t += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(*t),
+                events,
+                ..RawInput::default()
+            };
+            let mut asked = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                asked = g.show(ui.ctx(), &mut look, &colours);
+            });
+            out.textures_delta.clear();
+            asked
+        };
+        // First frame draws cell coordinates into grid (800x600 -> 4 columns).
+        run_show(&mut gallery, Vec::new(), &mut time);
+        let cell_pt = gallery.pictures.get(&dir).map_or(pos2(100.0, 140.0), |r| r.center());
+        let secondary = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let primary = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run_show(&mut gallery, vec![Event::PointerMoved(cell_pt)], &mut time);
+        run_show(&mut gallery, vec![secondary(cell_pt, true)], &mut time);
+        run_show(&mut gallery, vec![secondary(cell_pt, false)], &mut time);
+        assert!(gallery.context_menu.is_some(), "secondary click opens context menu");
+        // Lay out context menu on one frame, then click its first row ("Open").
+        run_show(&mut gallery, Vec::new(), &mut time);
+        let open_row = cell_pt + vec2(40.0, 22.0);
+        let mut asked = None;
+        for ev in [
+            vec![Event::PointerMoved(open_row)],
+            vec![primary(open_row, true)],
+            vec![primary(open_row, false)],
+        ] {
+            asked = run_show(&mut gallery, ev, &mut time).or(asked);
+        }
+        assert!(matches!(asked, Some(Asked::Open(d)) if d == dir), "clicking Open dispatches Asked::Open");
+        assert!(gallery.context_menu.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn start_deck_studio_templates_keep_existing_layout_and_create_transparent_sticker() {
+        let root = scratch("deck-templates");
+        let mut gallery =
+            Gallery::with_store(sumi_core::ArtworkStore::open(root.to_string_lossy().into_owned()), Vec::new());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0));
+        let (ctx, mut look, mut time) = (egui::Context::default(), crate::look::Look::default(), 0.0);
+        crate::look::install_fonts(&ctx);
+        // Existing open-btn sits at y=558..590; templates sit at open_btn.bottom() + 56 = 646..694, third card centered ~x=339.
+        let asked = click_at(&mut gallery, &ctx, &mut look, screen, &mut time, pos2(339.0, 670.0));
+        let Some(Asked::New(preset, _)) = asked else {
+            panic!("Sticker template did not ask for a new canvas");
+        };
+        assert_eq!(preset.name, "Sticker \u{03b1}");
+        assert_eq!((preset.size_width, preset.size_height), (1024.0, 1024.0));
+        assert!(preset.background_hidden);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

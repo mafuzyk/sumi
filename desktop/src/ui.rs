@@ -205,6 +205,7 @@ impl BackgroundPick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StudioTab {
     Colour,
+    Brushes,
     Nav,
     Comic,
 }
@@ -1304,8 +1305,13 @@ impl Interface {
                         );
                         let toggle_rect =
                             Rect::from_min_size(egui::pos2(header.right() - 32.0, header.top() + 3.0), vec2(26.0, 24.0));
-                        let tabs = [(StudioTab::Colour, "Colour"), (StudioTab::Nav, "Nav"), (StudioTab::Comic, "Comic")];
-                        let tab_w = ((header.width() - 44.0) / 3.0).floor();
+                        let tabs = [
+                            (StudioTab::Colour, "Colour"),
+                            (StudioTab::Brushes, "Brushes"),
+                            (StudioTab::Nav, "Nav"),
+                            (StudioTab::Comic, "Comic"),
+                        ];
+                        let tab_w = ((header.width() - 44.0) / 4.0).floor();
                         for (i, (tab, label)) in tabs.into_iter().enumerate() {
                             let disabled = tab == StudioTab::Nav && model_scene;
                             let cell = Rect::from_min_size(
@@ -1328,7 +1334,7 @@ impl Interface {
                                 cell.center(),
                                 egui::Align2::CENTER_CENTER,
                                 label,
-                                12.0,
+                                11.5,
                                 crate::look::Weight::Medium,
                                 fg,
                             );
@@ -1398,6 +1404,11 @@ impl Interface {
                         self.prefs.plugins.picker_on().then(|| (Arc::clone(&self.prefs.plugins), Arc::clone(session)));
                     self.colours.set_picker(picker);
                     self.colours.draw_compact_slot(&ctx, &mut self.look, session, &mut self.drop, section);
+                }
+                (Some(section), StudioTab::Brushes) => {
+                    self.navigator.close();
+                    self.library.show_docked(&ctx, &mut self.look, session, section, !self.prefs.right_handed);
+                    self.keep_brushes |= std::mem::take(&mut self.library.changed);
                 }
                 (Some(section), StudioTab::Comic) => {
                     self.navigator.close();

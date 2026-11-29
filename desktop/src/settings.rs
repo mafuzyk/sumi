@@ -6,15 +6,15 @@
 
 use egui::{Align2, Color32, Id, Order, Rect, ScrollArea, Sense, Stroke, UiBuilder, Vec2, pos2, vec2};
 
-use crate::look::{Weight, argb, text};
+use crate::look::{Themed, Weight, argb, pc, text};
 use crate::prefs::{DRAG_FORMATS, DRAG_IMAGE_FORMATS, Prefs};
 
-const BACK: u32 = 0xFF000000;
-const GROUP: u32 = 0xFF1C1C1E;
-const INK: u32 = 0xFFFFFFFF;
-const DIM: u32 = 0xFF8E8E93;
-const LINE: u32 = 0xFF38383A;
-const BLUE: u32 = 0xFF0A84FF;
+const BACK: Themed = crate::gallery::BACKGROUND;
+const GROUP: Themed = Themed(0xFF2C292D, 0xFFF7F2EA);
+const INK: Themed = pc::TEXT;
+const DIM: Themed = Themed(0xFFBDB2B2, 0xFF645C54);
+const LINE: Themed = crate::panel::DOCK_EDGE;
+const ACCENT: Themed = pc::ACCENT;
 /// The page's column at most this wide, its contents this far in.
 const WIDTH: f32 = 640.0;
 const MARGIN: f32 = 24.0;
@@ -184,7 +184,7 @@ pub fn show(ctx: &egui::Context, prefs: &mut Prefs) -> Option<Said> {
                     "Done",
                     17.0,
                     Weight::Regular,
-                    argb(BLUE),
+                    argb(ACCENT),
                 );
                 if ui.interact(done.expand(8.0), ui.scope_id().with("done"), Sense::click()).clicked() {
                     said = Some(Said::Done);
@@ -298,7 +298,7 @@ fn choice_menu(ui: &egui::Ui, value: Rect, options: &[&str], chosen: usize, clos
                     pos2(menu.left(), menu.top() + 8.0 + 48.0 * i as f32),
                     vec2(menu.width(), 48.0),
                 );
-                let ink = if i == chosen { argb(BLUE) } else { argb(INK) };
+                let ink = if i == chosen { argb(ACCENT) } else { argb(INK) };
                 text(
                     ui.painter(),
                     pos2(item.left() + 12.0, item.center().y),
@@ -359,10 +359,11 @@ fn draw_row(ui: &egui::Ui, row: &Row, at: Rect, prefs: &mut Prefs, id: (usize, u
             let x = x0 + (x1 - x0) * part;
             let painter = ui.painter();
             painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(4.0, argb(LINE)));
-            painter.circle_filled(pos2(x0, y), 2.0, argb(BLUE));
+            painter.circle_filled(pos2(x0, y), 2.0, argb(ACCENT));
             painter.circle_filled(pos2(x1, y), 2.0, argb(LINE));
-            painter.line_segment([pos2(x0, y), pos2(x, y)], Stroke::new(4.0, argb(BLUE)));
-            painter.circle_filled(pos2(x, y), r, Color32::WHITE);
+            painter.line_segment([pos2(x0, y), pos2(x, y)], Stroke::new(4.0, argb(ACCENT)));
+            painter.circle_filled(pos2(x, y), r, argb(pc::ACCENT_INK));
+            painter.circle_stroke(pos2(x, y), r, Stroke::new(1.5, argb(ACCENT)));
             let galley = detail(ui, what, slider.width());
             painter.galley(pos2(slider.left(), slider.bottom()), galley, argb(DIM));
             changed

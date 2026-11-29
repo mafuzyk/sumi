@@ -145,6 +145,7 @@ pub use liquify::liquify_reach;
 pub use modes::{ModeButton, ModeSwitch, Modes, mode_switch};
 pub use palettes::{PaletteInfo, Palettes, colour_name};
 pub use pick::Pick;
+pub use pour::{PourOptions, PourSource};
 pub use pickers::{
     disc_picture, disc_to_square, disc_to_square_point, harmony_wheel, p3_hsv_of, p3_hsv_to_rgb, rgb_to_p3_hsv,
     square_to_disc, square_to_disc_point, triangle_picture, triangle_point, triangle_sv,
@@ -467,6 +468,7 @@ pub(crate) struct State {
     pub(crate) layer_data_unread: std::collections::HashSet<sumi_engine::document::LayerId>,
     /// A colour dropped on the canvas whose threshold can still change.
     pub(crate) pour: Option<pour::Pour>,
+    pub(crate) pour_options: pour::PourOptions,
     /// A dropped colour's fill spreading in, while it does.
     pub(crate) reveal: Option<reveal::Reveal>,
     /// The system asks for less motion: a dropped colour's fill shows at once.
@@ -1468,6 +1470,7 @@ impl CanvasSession {
             lay_to: None,
             layer_data_unread: std::collections::HashSet::new(),
             pour: None,
+            pour_options: pour::PourOptions::default(),
             reveal: None,
             reduce_motion: false,
             recolor: None,

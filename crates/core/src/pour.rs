@@ -18,6 +18,23 @@ use crate::plugin_run::MOST_FILL;
 use crate::reveal::{Reveal, Shake};
 use crate::{CanvasSession, Shared, State};
 
+/// Which layer pixels control flood-fill boundaries (`Bucket` / `ColorDrop`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PourSource {
+    #[default]
+    ActiveOrReference,
+    ActiveOnly,
+    AllLayers,
+}
+
+/// ibisPaint/CSP-style flood-fill area adjustments and sampling source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PourOptions {
+    pub expand_px: i8,
+    pub close_gap_px: u8,
+    pub source: PourSource,
+}
+
 /// What is said of a fill with more in it than can go through a plugin.
 const TOO_BIG: &str = "This fill is too big for a plugin: it stays as it is.";
 
@@ -75,6 +92,8 @@ pub(crate) struct Pour {
     shown_mask: Option<Mask>,
     /// The flood as a plugin left it, once one has.
     closed: Option<Mask>,
+    /// ibisPaint/CSP-style expand, close-gap, and sampling source options.
+    options: PourOptions,
     /// Being finished by a plugin: nothing more changes it.
     finishing: Option<Arc<Finishing>>,
 }
@@ -87,10 +106,16 @@ impl Pour {
     /// Remembered as shown.
     fn pour_region(&mut self, width: u32, threshold: f32, same_flood: bool) -> Option<([u32; 4], Vec<u8>)> {
         let mask = self.flood.as_ref().map(|flood| {
-            let mut mask = self.closed.clone().unwrap_or_else(|| flood.mask(threshold));
+            let mut mask = self
+                .closed
+                .clone()
+                .unwrap_or_else(|| flood.mask_closed(threshold, self.options.close_gap_px));
             // poured into what is see-through, it goes on under the line it stopped at
             if flood.colour[3] == 0 {
                 fill::under_edges(&mut mask, self.elsewhere.as_deref().unwrap_or(&self.before));
+            }
+            if self.options.expand_px != 0 {
+                fill::adjust_mask_area(&mut mask, self.options.expand_px);
             }
             if let Some(sel) = &self.selection {
                 for (m, &s) in mask.data.iter_mut().zip(&sel.data) {
@@ -322,6 +347,29 @@ fn seed_at(st: &crate::State, x: f32, y: f32) -> Option<(u32, u32)> {
 }
 
 impl CanvasSession {
+    /// Current flood-fill options (`expand_px`, `close_gap_px`, `source`).
+    pub fn pour_options(&self) -> PourOptions {
+        self.shared.lock().pour_options
+    }
+
+    /// Updates flood-fill options, re-rendering any uncommitted interactive pour immediately.
+    pub fn set_pour_options(&self, mut options: PourOptions) {
+        options.expand_px = options.expand_px.clamp(-4, 12);
+        options.close_gap_px = options.close_gap_px.min(8);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if st.pour_options == options {
+            return;
+        }
+        st.pour_options = options;
+        let w = st.doc.width();
+        if let Some(pour) = st.pour.as_mut().filter(|p| p.finishing.is_none()) {
+            pour.options = options;
+            pour.show(w, st.canvas.as_mut(), false);
+            self.shared.frame(st);
+        }
+    }
+
     /// Whether window point (`x`, `y`) is on the artwork, where a dragged colour can come to rest.
     pub fn pour_lands(&self, x: f32, y: f32) -> bool {
         seed_at(&self.shared.lock(), x, y).is_some()
@@ -455,12 +503,17 @@ impl CanvasSession {
         }
         let Some(before) = st.current_pixels() else { return false };
         let within = st.reach_selection();
-        // measured on every layer seen while a plugin says so, else on the reference layer when
-        // another layer is it
+        // measured on every layer seen while a plugin says so, else per user source preference.
         let elsewhere = if st.hooks.as_ref().is_some_and(|hooks| hooks.fill_all_layers()) {
             st.composite_pixels()
         } else {
-            st.doc.reference().filter(|&r| r != current).and_then(|r| st.layer_pixels(r))
+            match st.pour_options.source {
+                PourSource::AllLayers => st.composite_pixels(),
+                PourSource::ActiveOnly => None,
+                PourSource::ActiveOrReference => {
+                    st.doc.reference().filter(|&r| r != current).and_then(|r| st.layer_pixels(r))
+                }
+            }
         };
         let mut pour = Pour {
             layer: current,
@@ -474,6 +527,7 @@ impl CanvasSession {
             shown_region: None,
             shown_mask: None,
             closed: None,
+            options: st.pour_options,
             finishing: None,
         };
         pour.measure(w, h, seed);
@@ -508,7 +562,7 @@ impl CanvasSession {
         let Some(pour) = st.pour.as_mut() else { return false };
         let threshold = pour.shown as f32 / 1000.0;
         let Some(flood) = pour.flood.as_ref() else { return false };
-        let (mask, seed) = (flood.mask(threshold), flood.seed());
+        let (mask, seed) = (flood.mask_closed(threshold, pour.options.close_gap_px), flood.seed());
         let finishing = Arc::new(Finishing::default());
         let (shared, ended, name) = (Arc::clone(&self.shared), Arc::clone(&finishing), name.clone());
         let work = move || {
@@ -563,6 +617,7 @@ pub(crate) mod tests {
                 shown_region: None,
                 shown_mask: None,
                 closed: None,
+                options: PourOptions::default(),
                 finishing: Some(Arc::clone(&finishing)),
             });
         }
@@ -572,6 +627,34 @@ pub(crate) mod tests {
         s.pour_end(false, None);
         assert!(!finishing.keep(), "a dropped pour must tell its worker not to commit the fill");
         assert!(s.shared.lock().pour.is_none());
+    }
+
+    #[test]
+    fn set_pour_options_all_layers_close_gap_and_expand_fill_cleanly() {
+        let Some(s) = crate::tests::session(32, 32) else { return };
+        let fill_layer = s.shared.lock().doc.current();
+        let line_id = s.add_layer();
+        let mut px = vec![0u8; 32 * 32 * 4];
+        for x in 0..32u32 {
+            if !(15..=16).contains(&x) {
+                let i = ((16 * 32 + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        if let Some(canvas) = s.shared.lock().canvas.as_mut() {
+            canvas.put_layer_region(LayerId(line_id), 0, 0, 32, 32, px);
+        }
+        assert!(s.select_layer(fill_layer.0));
+        s.set_pour_options(PourOptions { expand_px: 1, close_gap_px: 2, source: PourSource::AllLayers });
+        assert_eq!(s.pour_options().close_gap_px, 2);
+        assert!(s.pour_begin(4.0, 4.0, 1.0, 0.2, 0.2, 0.4));
+        s.pour_end(true, Some("Bucket".to_owned()));
+        let out_px = s.shared.lock().layer_pixels(fill_layer).unwrap();
+        // Top half filled, bottom half below gapped wall kept transparent.
+        assert_eq!(out_px[(4 * 32 + 4) * 4 + 3], 255);
+        assert_eq!(out_px[(4 * 32 + 4) * 4], 255);
+        assert!(out_px[(4 * 32 + 4) * 4 + 1] < 100);
+        assert_eq!(&out_px[(24 * 32 + 4) * 4..(24 * 32 + 4) * 4 + 4], &[0, 0, 0, 0]);
     }
 
     #[test]

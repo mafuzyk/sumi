@@ -741,6 +741,219 @@ impl Library {
         rect
     }
 
+    /// Compact Brushes tab inside the right Studio Dock: set switcher, quick Creator/+ actions,
+    /// and a scrollable brush list with live stroke previews without covering the canvas.
+    pub fn show_docked(
+        &mut self,
+        ctx: &egui::Context,
+        _look: &mut Look,
+        session: &Arc<CanvasSession>,
+        area: Rect,
+        left_border: bool,
+    ) {
+        if std::mem::take(&mut self.stale) {
+            self.previews.clear();
+            self.drawing = None;
+        }
+        self.wanted.clear();
+        let library = session.brush_library();
+        let current = session.current_brush();
+        let shown = self
+            .shown_set
+            .filter(|_| !self.recent)
+            .unwrap_or(current.set as usize)
+            .min(library.len().saturating_sub(1));
+        let recent = self.recent;
+        let recents = if recent { session.recent_brushes() } else { Vec::new() };
+        let dim = panel::chrome_dim(ctx);
+        let target_set = if recent { current.set } else { shown as u32 };
+        let mut brush_tapped: Option<((u32, u32), bool)> = None;
+
+        egui::Area::new(egui::Id::unique("studio dock brushes"))
+            .fixed_pos(area.min)
+            .default_size(area.size())
+            .constrain(false)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                ui.set_max_size(area.size());
+                ui.allocate_exact_size(area.size(), Sense::click());
+                let painter = ui.painter().clone();
+                painter.rect_filled(area, 0.0, crate::look::receded(argb(panel::DOCK_FILL), dim));
+                let edge_x = if left_border { area.left() } else { area.right() };
+                painter.line_segment(
+                    [pos2(edge_x, area.top()), pos2(edge_x, area.bottom())],
+                    egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
+                );
+                painter.line_segment(
+                    [pos2(area.left(), area.bottom() - 0.5), pos2(area.right(), area.bottom() - 0.5)],
+                    egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
+                );
+
+                // Top strip: < Set > + Creator + New Brush (+)
+                let head = Rect::from_min_size(area.min, vec2(area.width(), 34.0));
+                painter.line_segment(
+                    [pos2(head.left(), head.bottom() - 0.5), pos2(head.right(), head.bottom() - 0.5)],
+                    egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
+                );
+                let plus_rect = Rect::from_min_size(pos2(head.right() - 30.0, head.top() + 5.0), vec2(22.0, 24.0));
+                let edit_rect = Rect::from_min_size(pos2(plus_rect.left() - 58.0, head.top() + 5.0), vec2(52.0, 24.0));
+                let prev_rect = Rect::from_min_size(pos2(head.left() + 8.0, head.top() + 5.0), vec2(22.0, 24.0));
+                let next_rect = Rect::from_min_size(pos2(edit_rect.left() - 28.0, head.top() + 5.0), vec2(22.0, 24.0));
+                let set_label_rect = Rect::from_min_max(
+                    pos2(prev_rect.right() + 2.0, head.top() + 5.0),
+                    pos2(next_rect.left() - 2.0, head.top() + 29.0),
+                );
+                let total_slots = 1 + library.len();
+                let current_slot = if recent { 0 } else { shown + 1 };
+                let set_title = if recent {
+                    "Recent"
+                } else {
+                    library.get(shown).map_or("Brushes", |s| s.name.as_str())
+                };
+                for (r, arrow, step, tag) in [
+                    (prev_rect, "\u{2039}", total_slots.saturating_sub(1), "dock prev set"),
+                    (next_rect, "\u{203A}", 1, "dock next set"),
+                ] {
+                    let resp = ui
+                        .interact(r, ui.scope_id().with(tag), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    painter.rect_filled(r, 6.0, if resp.hovered() { argb(SET_CELL) } else { Color32::TRANSPARENT });
+                    text(&painter, r.center(), Align2::CENTER_CENTER, arrow, 16.0, Weight::SemiBold, argb(PANEL_TITLE));
+                    if resp.clicked() && total_slots > 1 {
+                        let next_slot = (current_slot + step) % total_slots;
+                        if next_slot == 0 {
+                            self.recent = true;
+                        } else {
+                            self.recent = false;
+                            self.shown_set = Some(next_slot - 1);
+                        }
+                    }
+                }
+                let set_name_galley =
+                    one_line(ui, set_title, 12.5, Weight::SemiBold, argb(PANEL_TITLE), set_label_rect.width().max(12.0));
+                painter.galley(
+                    Align2::CENTER_CENTER.anchor_size(set_label_rect.center(), set_name_galley.size()).min,
+                    set_name_galley,
+                    argb(PANEL_TITLE),
+                );
+                let edit_resp = ui
+                    .interact(edit_rect, ui.scope_id().with("dock brush creator"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open current brush in Brush Studio (Creator)");
+                painter.rect_filled(
+                    edit_rect,
+                    6.0,
+                    if edit_resp.hovered() { argb(pc::ACCENT) } else { argb(SEARCH_FILL) },
+                );
+                text(
+                    &painter,
+                    edit_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Creator",
+                    11.5,
+                    Weight::Medium,
+                    if edit_resp.hovered() { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) },
+                );
+                if edit_resp.clicked() {
+                    self.studio = Some(None);
+                }
+
+                let plus_resp = ui
+                    .interact(plus_rect, ui.scope_id().with("dock brush new"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Create new brush");
+                painter.rect_filled(
+                    plus_rect,
+                    6.0,
+                    if plus_resp.hovered() { argb(pc::ACCENT) } else { argb(SEARCH_FILL) },
+                );
+                text(
+                    &painter,
+                    plus_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    15.0,
+                    Weight::SemiBold,
+                    if plus_resp.hovered() { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) },
+                );
+                if plus_resp.clicked()
+                    && let Some(index) = session.new_brush(target_set)
+                {
+                    session.select_brush(target_set, index);
+                    self.library_changed();
+                    self.studio = Some(Some((target_set, index)));
+                }
+
+                // Scrollable brush cards list
+                let list_area = Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), area.bottom() - 2.0));
+                ui.scope_builder(UiBuilder::new().max_rect(list_area), |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("dock brushes", if recent { usize::MAX } else { shown }))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.add_space(6.0);
+                            let listed: Vec<&BrushInfo> = if recent {
+                                recents
+                                    .iter()
+                                    .filter_map(|r| library.get(r.set as usize)?.brushes.get(r.index as usize))
+                                    .collect()
+                            } else {
+                                library
+                                    .get(shown)
+                                    .map(|set| set.brushes.iter().collect())
+                                    .unwrap_or_default()
+                            };
+                            for b in listed {
+                                let row_w = ui.available_width();
+                                let (outer, _) = ui.allocate_exact_size(vec2(row_w, 52.0), Sense::hover());
+                                let cell = outer.shrink2(vec2(8.0, 0.0));
+                                if ui.is_rect_visible(outer) {
+                                    let key = (b.set, b.index);
+                                    let selected = key == (current.set, current.index);
+                                    let resp = ui
+                                        .interact(cell, ui.scope_id().with(("dock brush", key)), Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    self.want_preview(ui, b, cell);
+                                    let cell_painter = ui.painter_at(cell);
+                                    if selected {
+                                        cell_painter.rect_filled(cell, 9.0, argb(pc::ACCENT));
+                                    } else if let Some(plate) = panel::hover_plate(resp.hovered()) {
+                                        cell_painter.rect_filled(cell, 9.0, plate);
+                                    } else {
+                                        cell_painter.rect_filled(cell, 9.0, argb(RESULT_FILL));
+                                    }
+                                    let shaded = self.preview_in(&cell_painter, key, cell, selected);
+                                    let ink = if selected { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) };
+                                    let galley =
+                                        one_line(ui, &b.name, 12.5, Weight::SemiBold, ink, cell.width() - 18.0);
+                                    let name_at = pos2(cell.left() + 9.0, cell.top() + 7.0);
+                                    if shaded {
+                                        let pill =
+                                            Rect::from_min_size(name_at, galley.size()).expand2(vec2(5.0, 1.5));
+                                        cell_painter.rect_filled(pill, pill.height() / 2.0, argb(NAME_PILL));
+                                    }
+                                    cell_painter.galley(name_at, galley, ink);
+                                    if resp.clicked() {
+                                        brush_tapped = Some((key, selected));
+                                    }
+                                }
+                                ui.add_space(5.0);
+                            }
+                            ui.add_space(4.0);
+                        });
+                });
+            });
+        self.draw_previews(ctx, session);
+        if let Some((key, selected)) = brush_tapped {
+            if selected {
+                self.studio = Some(None);
+            } else {
+                session.select_brush(key.0, key.1);
+                self.changed = true;
+            }
+        }
+    }
+
     /// In the place of the `plus`: Delete for the picked brushes, and Combine beside it
     /// for one in the current brush's set, it taking the picked brush as its second.
     fn picked_actions(&mut self, ui: &Ui, session: &CanvasSession, plus: Rect) {

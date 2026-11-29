@@ -116,6 +116,160 @@ impl Flood {
         }
     }
 
+    /// Like [`Flood::mask`], but bridges anti-aliased lineart gaps up to `close_gap_px` pixels wide
+    /// using a morphological barrier dilation + flood + distance-bounded edge recovery.
+    pub fn mask_closed(&self, threshold: f32, close_gap_px: u8) -> Mask {
+        if close_gap_px == 0 {
+            return self.mask(threshold);
+        }
+        let r = usize::from(close_gap_px.min(8)).div_ceil(2);
+        let (w, h) = (self.width as usize, self.height as usize);
+        let cut = farthest(threshold);
+        let weights = weights(threshold);
+        let closed_dist = separable_max_min(&self.distance, w, h, r, true);
+        let sx = self.seed.0 as usize;
+        let sy = self.seed.1 as usize;
+        let seed_idx = sy * w + sx;
+        if self.distance.get(seed_idx).is_none_or(|&d| d > cut) {
+            return Mask::empty(self.width, self.height);
+        }
+
+        // If the seed clicked right next to a wall within `r` pixels, walk locally along
+        // passable original pixels to reach open interior pixels before launching the closed flood.
+        let mut reached = vec![0u8; w * h];
+        let mut open_seeds: Vec<(usize, usize)> = Vec::new();
+        if closed_dist.get(seed_idx).is_some_and(|&d| d <= cut) {
+            open_seeds.push((sx, sy));
+        } else {
+            let mut local_q = std::collections::VecDeque::new();
+            let reach_lim = r * 2 + 1;
+            local_q.push_back((sx, sy, 0usize));
+            if let Some(m) = reached.get_mut(seed_idx) {
+                *m = 1;
+            }
+            while let Some((cx, cy, depth)) = local_q.pop_front() {
+                if depth >= reach_lim {
+                    continue;
+                }
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx >= w || ny >= h {
+                        continue;
+                    }
+                    let ni = ny * w + nx;
+                    if reached.get(ni) != Some(&0) || self.distance.get(ni).is_none_or(|&d| d > cut) {
+                        continue;
+                    }
+                    if let Some(m) = reached.get_mut(ni) {
+                        *m = 1;
+                    }
+                    if closed_dist.get(ni).is_some_and(|&d| d <= cut) {
+                        open_seeds.push((nx, ny));
+                    } else {
+                        local_q.push_back((nx, ny, depth + 1));
+                    }
+                }
+            }
+        }
+
+        // Scanline flood over `closed_dist`.
+        let mut stack = open_seeds;
+        while let Some((x, y)) = stack.pop() {
+            let row_start = y * w;
+            if reached.get(row_start + x) == Some(&1)
+                || closed_dist.get(row_start + x).is_none_or(|&d| d > cut)
+            {
+                continue;
+            }
+            let mut l = x;
+            while l > 0
+                && reached.get(row_start + l - 1) == Some(&0)
+                && closed_dist.get(row_start + l - 1).is_some_and(|&d| d <= cut)
+            {
+                l -= 1;
+            }
+            let mut right = x;
+            while right + 1 < w
+                && reached.get(row_start + right + 1) == Some(&0)
+                && closed_dist.get(row_start + right + 1).is_some_and(|&d| d <= cut)
+            {
+                right += 1;
+            }
+            if let Some(span) = reached.get_mut(row_start + l..=row_start + right) {
+                span.fill(1);
+            }
+            for ny in [y.wrapping_sub(1), y + 1] {
+                if ny >= h {
+                    continue;
+                }
+                let nr = ny * w;
+                let mut nx = l;
+                let mut in_run = false;
+                while nx <= right {
+                    let ok = reached.get(nr + nx) == Some(&0)
+                        && closed_dist.get(nr + nx).is_some_and(|&d| d <= cut);
+                    if ok && !in_run {
+                        stack.push((nx, ny));
+                        in_run = true;
+                    } else if !ok {
+                        in_run = false;
+                    }
+                    nx += 1;
+                }
+            }
+        }
+
+        // Recover the `r`-pixel rim next to real lineart without crossing bridged gaps.
+        let mut frontier: Vec<usize> = reached
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &v)| (v > 0).then_some(idx))
+            .collect();
+        for _ in 0..r {
+            let mut next_frontier = Vec::new();
+            for idx in frontier {
+                let cx = idx % w;
+                let cy = idx / w;
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx >= w || ny >= h {
+                        continue;
+                    }
+                    let ni = ny * w + nx;
+                    if reached.get(ni) == Some(&0)
+                        && self.distance.get(ni).is_some_and(|&d| d <= cut)
+                    {
+                        if let Some(m) = reached.get_mut(ni) {
+                            *m = 1;
+                        }
+                        next_frontier.push(ni);
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = next_frontier;
+        }
+
+        let data: Vec<u8> = reached
+            .into_iter()
+            .zip(self.distance.iter())
+            .map(|(inside, &d)| {
+                if inside > 0 { weights.get(usize::from(d)).copied().unwrap_or(0) } else { 0 }
+            })
+            .collect();
+        Mask { width: self.width, height: self.height, data }
+    }
+
     /// [`Flood::mask`] by each pixel's reach: one pass.
     fn by_reach(&self, reach: &[u8], threshold: f32) -> Mask {
         let weights = weights(threshold);
@@ -473,6 +627,110 @@ fn weights(threshold: f32) -> [u8; 256] {
 /// The largest difference of two premultiplied pixels' channels.
 fn distance(a: &[u8; 4], b: &[u8; 4]) -> u8 {
     a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+}
+
+/// Expands (`expand_px > 0`) or shrinks (`expand_px < 0`) `mask` by up to `expand_px.abs()` pixels
+/// using separable horizontal + vertical morphology. Useful to remove white halos or trim bleed.
+pub fn adjust_mask_area(mask: &mut Mask, expand_px: i8) {
+    let radius = expand_px.unsigned_abs().min(12);
+    if radius == 0 {
+        return;
+    }
+    if expand_px > 0 {
+        dilate_mask(mask, radius);
+    } else {
+        erode_mask(mask, radius);
+    }
+}
+
+/// Expands `mask` coverage by `radius` pixels (separable Chebyshev window max).
+pub fn dilate_mask(mask: &mut Mask, radius: u8) {
+    let r = usize::from(radius);
+    if r == 0 || mask.width == 0 || mask.height == 0 {
+        return;
+    }
+    mask.data = separable_max_min(&mask.data, mask.width as usize, mask.height as usize, r, true);
+}
+
+/// Shrinks `mask` coverage by `radius` pixels (separable Chebyshev window min).
+pub fn erode_mask(mask: &mut Mask, radius: u8) {
+    let r = usize::from(radius);
+    if r == 0 || mask.width == 0 || mask.height == 0 {
+        return;
+    }
+    mask.data = separable_max_min(&mask.data, mask.width as usize, mask.height as usize, r, false);
+}
+
+/// Separable horizontal + vertical sliding-window max (`is_max = true`) or min (`is_max = false`)
+/// with O(N) monotone queue per line and zero out-of-bounds indexing.
+fn separable_max_min(data: &[u8], w: usize, h: usize, radius: usize, is_max: bool) -> Vec<u8> {
+    if w == 0 || h == 0 || data.len() < w * h {
+        return data.to_vec();
+    }
+    let mut horiz = vec![0u8; w * h];
+    let mut dq: std::collections::VecDeque<(usize, u8)> = std::collections::VecDeque::with_capacity(radius * 2 + 2);
+    let beats = |cand: u8, back: u8| if is_max { cand >= back } else { cand <= back };
+
+    for y in 0..h {
+        let base = y * w;
+        dq.clear();
+        for x in 0..radius.min(w) {
+            let v = data.get(base + x).copied().unwrap_or(0);
+            while dq.back().is_some_and(|&(_, b)| beats(v, b)) {
+                dq.pop_back();
+            }
+            dq.push_back((x, v));
+        }
+        for x in 0..w {
+            let enter = x + radius;
+            if enter < w {
+                let v = data.get(base + enter).copied().unwrap_or(0);
+                while dq.back().is_some_and(|&(_, b)| beats(v, b)) {
+                    dq.pop_back();
+                }
+                dq.push_back((enter, v));
+            }
+            if let Some(min_keep) = x.checked_sub(radius) {
+                while dq.front().is_some_and(|&(idx, _)| idx < min_keep) {
+                    dq.pop_front();
+                }
+            }
+            if let (Some(&(_, best)), Some(slot)) = (dq.front(), horiz.get_mut(base + x)) {
+                *slot = best;
+            }
+        }
+    }
+
+    let mut out = vec![0u8; w * h];
+    for x in 0..w {
+        dq.clear();
+        for y in 0..radius.min(h) {
+            let v = horiz.get(y * w + x).copied().unwrap_or(0);
+            while dq.back().is_some_and(|&(_, b)| beats(v, b)) {
+                dq.pop_back();
+            }
+            dq.push_back((y, v));
+        }
+        for y in 0..h {
+            let enter = y + radius;
+            if enter < h {
+                let v = horiz.get(enter * w + x).copied().unwrap_or(0);
+                while dq.back().is_some_and(|&(_, b)| beats(v, b)) {
+                    dq.pop_back();
+                }
+                dq.push_back((enter, v));
+            }
+            if let Some(min_keep) = y.checked_sub(radius) {
+                while dq.front().is_some_and(|&(idx, _)| idx < min_keep) {
+                    dq.pop_front();
+                }
+            }
+            if let (Some(&(_, best)), Some(slot)) = (dq.front(), out.get_mut(y * w + x)) {
+                *slot = best;
+            }
+        }
+    }
+    out
 }
 
 /// How far past a flood's bounds a soft edge is followed, pixels.
@@ -870,5 +1128,41 @@ mod tests {
         let mut over = row(&[[0, 0, 0, 0], [0, 0, 0, 255]]);
         pour_over(&mut over, &Mask { width: 2, height: 1, data: vec![255, 255] }, ORANGE, false);
         assert_eq!(over, row(&[[255, 136, 72, 255], [255, 136, 72, 255]]));
+    }
+
+    #[test]
+    fn close_gap_blocks_leak_through_open_lineart_gap() {
+        // 16x16 canvas: solid dark horizontal barrier at y = 8 with a 2-pixel gap at x = 7..=8.
+        let (w, h) = (16u32, 16u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if y == 8 && !(7..=8).contains(&x) {
+                    let i = ((y * w + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let flood = Flood::new(w, h, &px, (3, 3)).unwrap();
+        let leaked = flood.mask_closed(0.3, 0);
+        // Without close-gap, the lower half (y = 12) fills too.
+        assert_eq!(leaked.data[12 * 16 + 3], 255);
+
+        let closed = flood.mask_closed(0.3, 2);
+        // Top region fills cleanly, bottom region stays dry.
+        assert_eq!(closed.data[3 * 16 + 3], 255);
+        assert_eq!(closed.data[7 * 16 + 3], 255);
+        assert_eq!(closed.data[12 * 16 + 3], 0);
+    }
+
+    #[test]
+    fn adjust_mask_area_expands_and_shrinks_cleanly() {
+        let mut m = Mask::empty(7, 7);
+        m.data[3 * 7 + 3] = 255;
+        adjust_mask_area(&mut m, 1);
+        assert_eq!(m.data.iter().filter(|&&v| v == 255).count(), 9);
+        adjust_mask_area(&mut m, -1);
+        assert_eq!(m.data.iter().filter(|&&v| v == 255).count(), 1);
+        assert_eq!(m.data[3 * 7 + 3], 255);
     }
 }

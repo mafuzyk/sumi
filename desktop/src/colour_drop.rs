@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use sumi_core::{BlobShape, CanvasSession, ColourBlob, ColourDrag, DragStep, Fill};
+use sumi_core::{BlobShape, CanvasSession, ColourBlob, ColourDrag, DragStep, Fill, PourOptions, PourSource};
 
 use crate::colours::{of_hex, srgb};
 use crate::look::{Themed, Weight, argb, pc, text};
@@ -25,12 +25,14 @@ const HOLD: Duration = Duration::from_millis(400);
 /// How long the band offers to continue filling after a drop.
 const OFFERED: Duration = Duration::from_millis(2500);
 const SLIDE: f32 = 0.3;
-const BAND_HEIGHT: f32 = 32.0;
+const BAND_HEIGHT: f32 = 36.0;
 const ROW_HEIGHT: f32 = 24.0;
 const LINE_HEIGHT: f32 = 4.0;
 /// The band, translucent over the canvas, and the threshold's row under it.
 const BAND_FILL: Themed = Themed(0xD63B3B3B, 0xD6EEEEEE);
 const ROW_FILL: Themed = Themed(0xCC4A4A4A, 0xCCDCDCDC);
+const PILL_FILL: Themed = Themed(0xFF4C4549, 0xFFE3DACE);
+const PILL_EDGE: Themed = crate::panel::DOCK_EDGE;
 const INK: Themed = Themed(0xFFC5C5C5, 0xFF222222);
 
 /// What the band under the top bar shows.
@@ -90,6 +92,8 @@ pub struct ColourDrop {
     /// The colour button's centre, as last drawn: over the bars a dragged colour shrinks the
     /// further it is from it.
     button: Option<Pos2>,
+    /// ibisPaint/CSP Bucket Fill options (`expand_px`, `close_gap_px`, `source`).
+    options: PourOptions,
 }
 
 impl Default for ColourDrop {
@@ -105,6 +109,7 @@ impl Default for ColourDrop {
             poured: false,
             refused: false,
             button: None,
+            options: PourOptions::default(),
         }
     }
 }
@@ -342,6 +347,7 @@ impl ColourDrop {
                 _ => self.band = Band::None,
             }
         }
+        session.set_pour_options(self.options);
         let fill = (self.band == Band::Filling).then(|| {
             let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
             Fill { r, g, b, threshold: self.threshold }
@@ -361,6 +367,7 @@ impl ColourDrop {
         }
         let out = ease(ctx.animate_bool_with_time(Id::unique("colour drop band"), self.band != Band::None, SLIDE));
         if out <= 0.0 {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("colour drop band rect"), None::<Rect>));
             return;
         }
         let window = ctx.content_rect();
@@ -368,6 +375,8 @@ impl ColourDrop {
         let lined = matches!(what, Band::Dragging | Band::Filling);
         let height = BAND_HEIGHT + if self.sliding { ROW_HEIGHT } else { 0.0 } + if lined { LINE_HEIGHT } else { 0.0 };
         let y = top - (1.0 - out) * height;
+        let band_rect = Rect::from_min_size(pos2(window.left(), y), vec2(window.width(), height));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("colour drop band rect"), Some(band_rect)));
         egui::Area::new(Id::unique("colour drop band"))
             .fixed_pos(pos2(window.left(), y))
             .order(egui::Order::Middle)
@@ -375,29 +384,223 @@ impl ColourDrop {
                 ui.set_clip_rect(Rect::from_min_max(pos2(window.left(), top), window.max));
                 let band = Rect::from_min_size(pos2(window.left(), y), vec2(window.width(), BAND_HEIGHT));
                 ui.allocate_rect(band, Sense::click());
-                let painter = ui.painter();
+                let painter = ui.painter().clone();
                 painter.rect_filled(band, 0, argb(BAND_FILL));
                 let ink = argb(INK);
                 let blue = argb(pc::ACCENT);
-                // "ColorDrop", then the tick that ends filling or the offer to continue
-                let name = painter.layout_no_wrap("ColorDrop".into(), Weight::Bold.font(16.5), ink).size().x;
-                let button = vec2(if what == Band::Filling { 20.0 } else { 101.0 }, 20.0);
-                let left = band.center().x - (name + 13.0 + button.x) / 2.0;
-                text(painter, pos2(left, band.center().y), Align2::LEFT_CENTER, "ColorDrop", 16.5, Weight::Bold, ink);
-                let button = Rect::from_min_size(pos2(left + name + 13.0, band.center().y - button.y / 2.0), button);
                 if what == Band::Filling {
-                    painter.circle_filled(button.center(), 10.0, blue);
-                    let c = button.center();
-                    // the tick's ends rounded
+                    let cy = band.center().y;
+                    let total_w = 54.0 + 10.0 + 124.0 + 6.0 + 122.0 + 6.0 + 78.0 + 6.0 + 96.0 + 10.0 + 22.0;
+                    let mut x = (band.center().x - total_w / 2.0).max(band.left() + 8.0);
+                    text(&painter, pos2(x, cy), Align2::LEFT_CENTER, "Bucket", 15.5, Weight::Bold, ink);
+                    x += 64.0;
+
+                    // 1) Threshold pill (minus / drag label / plus)
+                    let thresh_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(124.0, 24.0));
+                    painter.rect_filled(thresh_pill, 12.0, argb(PILL_FILL));
+                    painter.rect_stroke(
+                        thresh_pill,
+                        12.0,
+                        Stroke::new(1.0, argb(PILL_EDGE)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let t_minus = Rect::from_min_size(thresh_pill.min, vec2(22.0, 24.0));
+                    let t_mid = Rect::from_min_size(pos2(t_minus.right(), thresh_pill.top()), vec2(80.0, 24.0));
+                    let t_plus = Rect::from_min_size(pos2(t_mid.right(), thresh_pill.top()), vec2(22.0, 24.0));
+                    text(&painter, t_minus.center(), Align2::CENTER_CENTER, "\u{2212}", 13.0, Weight::SemiBold, ink);
+                    text(
+                        &painter,
+                        t_mid.center(),
+                        Align2::CENTER_CENTER,
+                        &format!("Thresh {}%", (self.threshold * 100.0).round() as i32),
+                        11.5,
+                        Weight::Medium,
+                        ink,
+                    );
+                    text(&painter, t_plus.center(), Align2::CENTER_CENTER, "+", 13.0, Weight::SemiBold, ink);
+                    if ui
+                        .interact(t_minus, ui.scope_id().with("bucket thresh minus"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.threshold = (self.threshold - 0.05).clamp(0.0, 1.0);
+                    }
+                    let t_drag = ui
+                        .interact(t_mid, ui.scope_id().with("bucket thresh drag"), Sense::drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text("Drag left/right to adjust flood tolerance");
+                    if t_drag.dragged() {
+                        self.threshold = (self.threshold + t_drag.drag_delta().x / 180.0).clamp(0.0, 1.0);
+                    }
+                    if ui
+                        .interact(t_plus, ui.scope_id().with("bucket thresh plus"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.threshold = (self.threshold + 0.05).clamp(0.0, 1.0);
+                    }
+                    x += 124.0 + 6.0;
+
+                    // 2) Expand / Shrink area pill (-2..+8 px)
+                    let exp_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(122.0, 24.0));
+                    painter.rect_filled(exp_pill, 12.0, argb(PILL_FILL));
+                    painter.rect_stroke(
+                        exp_pill,
+                        12.0,
+                        Stroke::new(1.0, argb(PILL_EDGE)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let e_minus = Rect::from_min_size(exp_pill.min, vec2(22.0, 24.0));
+                    let e_mid = Rect::from_min_size(pos2(e_minus.right(), exp_pill.top()), vec2(78.0, 24.0));
+                    let e_plus = Rect::from_min_size(pos2(e_mid.right(), exp_pill.top()), vec2(22.0, 24.0));
+                    let exp_label = match self.options.expand_px.cmp(&0) {
+                        std::cmp::Ordering::Greater => format!("Expand +{}", self.options.expand_px),
+                        std::cmp::Ordering::Less => format!("Expand {}", self.options.expand_px),
+                        std::cmp::Ordering::Equal => "Expand 0".to_owned(),
+                    };
+                    text(&painter, e_minus.center(), Align2::CENTER_CENTER, "\u{2212}", 13.0, Weight::SemiBold, ink);
+                    text(&painter, e_mid.center(), Align2::CENTER_CENTER, &exp_label, 11.5, Weight::Medium, ink);
+                    text(&painter, e_plus.center(), Align2::CENTER_CENTER, "+", 13.0, Weight::SemiBold, ink);
+                    if ui
+                        .interact(e_minus, ui.scope_id().with("bucket expand minus"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.options.expand_px = (self.options.expand_px - 1).clamp(-2, 8);
+                        session.set_pour_options(self.options);
+                    }
+                    if ui
+                        .interact(e_plus, ui.scope_id().with("bucket expand plus"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.options.expand_px = (self.options.expand_px + 1).clamp(-2, 8);
+                        session.set_pour_options(self.options);
+                    }
+                    x += 122.0 + 6.0;
+
+                    // 3) Close Gap cycler (Off -> 1px -> 2px -> 4px -> 6px)
+                    let gap_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(78.0, 24.0));
+                    let gap_on = self.options.close_gap_px > 0;
+                    painter.rect_filled(gap_pill, 12.0, if gap_on { blue } else { argb(PILL_FILL) });
+                    if !gap_on {
+                        painter.rect_stroke(
+                            gap_pill,
+                            12.0,
+                            Stroke::new(1.0, argb(PILL_EDGE)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let gap_label = if gap_on {
+                        format!("Gap: {}px", self.options.close_gap_px)
+                    } else {
+                        "Gap: Off".to_owned()
+                    };
+                    text(
+                        &painter,
+                        gap_pill.center(),
+                        Align2::CENTER_CENTER,
+                        &gap_label,
+                        11.5,
+                        Weight::Medium,
+                        if gap_on { argb(pc::ACCENT_INK) } else { ink },
+                    );
+                    if ui
+                        .interact(gap_pill, ui.scope_id().with("bucket gap cycle"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Close small gaps in lineart")
+                        .clicked()
+                    {
+                        self.options.close_gap_px = match self.options.close_gap_px {
+                            0 => 1,
+                            1 => 2,
+                            2 | 3 => 4,
+                            4 | 5 => 6,
+                            _ => 0,
+                        };
+                        session.set_pour_options(self.options);
+                    }
+                    x += 78.0 + 6.0;
+
+                    // 4) Boundary Source cycler
+                    let src_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(96.0, 24.0));
+                    let src_label = match self.options.source {
+                        PourSource::ActiveOrReference => "Src: Ref",
+                        PourSource::AllLayers => "Src: All",
+                        PourSource::ActiveOnly => "Src: Layer",
+                    };
+                    let src_highlight = self.options.source != PourSource::ActiveOrReference;
+                    painter.rect_filled(src_pill, 12.0, if src_highlight { blue } else { argb(PILL_FILL) });
+                    if !src_highlight {
+                        painter.rect_stroke(
+                            src_pill,
+                            12.0,
+                            Stroke::new(1.0, argb(PILL_EDGE)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    text(
+                        &painter,
+                        src_pill.center(),
+                        Align2::CENTER_CENTER,
+                        src_label,
+                        11.5,
+                        Weight::Medium,
+                        if src_highlight { argb(pc::ACCENT_INK) } else { ink },
+                    );
+                    if ui
+                        .interact(src_pill, ui.scope_id().with("bucket src cycle"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Boundary layer source (Reference, All Layers, or Active Layer)")
+                        .clicked()
+                    {
+                        self.options.source = match self.options.source {
+                            PourSource::ActiveOrReference => PourSource::AllLayers,
+                            PourSource::AllLayers => PourSource::ActiveOnly,
+                            PourSource::ActiveOnly => PourSource::ActiveOrReference,
+                        };
+                        session.set_pour_options(self.options);
+                    }
+                    x += 96.0 + 10.0;
+
+                    // 5) Exit bucket mode tick button
+                    let done = Rect::from_min_size(pos2(x, cy - 11.0), vec2(22.0, 22.0));
+                    painter.circle_filled(done.center(), 11.0, blue);
+                    let c = done.center();
                     let (start, end) = (c + vec2(-4.2, 0.1), c + vec2(4.0, -2.8));
-                    painter.circle_filled(start, 1.0, Color32::WHITE);
-                    painter.circle_filled(end, 1.0, Color32::WHITE);
-                    let tick = vec![start, c + vec2(-1.4, 2.6), end];
-                    painter.add(egui::Shape::line(tick, Stroke::new(2.0, Color32::WHITE)));
+                    painter.circle_filled(start, 1.0, argb(pc::ACCENT_INK));
+                    painter.circle_filled(end, 1.0, argb(pc::ACCENT_INK));
+                    painter.add(egui::Shape::line(
+                        vec![start, c + vec2(-1.4, 2.6), end],
+                        Stroke::new(2.0, argb(pc::ACCENT_INK)),
+                    ));
+                    if ui
+                        .interact(done, ui.scope_id().with("colour drop button"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Exit Bucket Fill")
+                        .clicked()
+                    {
+                        self.end_filling();
+                    }
                 } else {
+                    // "ColorDrop", then the offer to continue filling
+                    let name = painter.layout_no_wrap("ColorDrop".into(), Weight::Bold.font(16.5), ink).size().x;
+                    let button = vec2(101.0, 20.0);
+                    let left = band.center().x - (name + 13.0 + button.x) / 2.0;
+                    text(
+                        &painter,
+                        pos2(left, band.center().y),
+                        Align2::LEFT_CENTER,
+                        "ColorDrop",
+                        16.5,
+                        Weight::Bold,
+                        ink,
+                    );
+                    let button =
+                        Rect::from_min_size(pos2(left + name + 13.0, band.center().y - button.y / 2.0), button);
                     painter.rect_filled(button, 10, blue);
                     text(
-                        painter,
+                        &painter,
                         button.center(),
                         Align2::CENTER_CENTER,
                         "Continue filling",
@@ -405,11 +608,9 @@ impl ColourDrop {
                         Weight::Regular,
                         Color32::WHITE,
                     );
-                }
-                if ui.interact(button, ui.scope_id().with("colour drop button"), Sense::click()).clicked() {
-                    if what == Band::Filling {
-                        self.end_filling();
-                    } else if matches!(self.band, Band::Dropped(_)) {
+                    if ui.interact(button, ui.scope_id().with("colour drop button"), Sense::click()).clicked()
+                        && matches!(self.band, Band::Dropped(_))
+                    {
                         self.band = Band::Filling;
                     }
                 }
@@ -439,6 +640,8 @@ impl ColourDrop {
 /// side bar, or the dock's opaque body.
 fn over_bar(ctx: &egui::Context, p: Pos2) -> bool {
     p.y <= pc::BAR_HEIGHT
+        || ctx.data(|d| d.get_temp::<Option<Rect>>(Id::unique("colour drop band rect")).flatten())
+            .is_some_and(|band| band.contains(p))
         || crate::panel::side_bar_shown_at(ctx).is_some_and(|bar| bar.contains(p))
         || crate::tool_rail::shown_at(ctx).is_some_and(|rail| rail.contains(p))
         || crate::panel::layers_dock_shown_at(ctx).is_some_and(|dock| dock.contains(p))
