@@ -101,6 +101,9 @@ enum Control {
     Picker(&'static str, &'static str),
     /// A card that a tap on its title opens to show its controls.
     Disclosure(&'static str, &'static [Control]),
+    CreatorTemplates,
+    TipBuilder,
+    RecipeShare,
     PreviewCard,
     About,
 }
@@ -158,6 +161,49 @@ const COMBINE_ROW: f32 = 51.0;
 const PART_CARD_GAP: f32 = 3.0;
 
 const PAGES: &[Page] = &[
+    Page {
+        name: "Creator",
+        icon: &icons::MENU_NEW_BRUSH,
+        icon_size: 32.0,
+        sections: &[
+            Section { title: Some("Base templates"), controls: &[Control::CreatorTemplates] },
+            Section { title: Some("Tip builder"), controls: &[Control::TipBuilder] },
+            Section {
+                title: Some("Fade & stroke"),
+                controls: &[
+                    Control::TaperBar("pen_taper_start", "pen_taper_end", "pen_taper_link"),
+                    slider("pen_taper_size", "Taper Size"),
+                    slider("pen_taper_opacity", "Taper Opacity"),
+                    slider("spacing", "Spacing"),
+                    slider("streamline", "StreamLine"),
+                ],
+            },
+            Section {
+                title: Some("Dynamics & wet"),
+                controls: &[
+                    shown("pressure_size", "Pressure Size", Shown::Both),
+                    shown("pressure_opacity", "Pressure Flow", Shown::Both),
+                    slider("flow", "Flow"),
+                    slider("wet_dilution", "Wet Dilution"),
+                    slider("wet_pull", "Wet Pull"),
+                    slider("wet_edges", "Wet Edges"),
+                ],
+            },
+            Section {
+                title: Some("Jitter & color"),
+                controls: &[
+                    shown("scatter", "Scatter", Shown::Twice),
+                    shown("count", "Count", Shown::Count),
+                    slider("jitter_size", "Size Jitter"),
+                    slider("jitter_opacity", "Opacity Jitter"),
+                    slider("stamp_hue", "Hue Jitter"),
+                    slider("stamp_saturation", "Saturation Jitter"),
+                    slider("stamp_lightness", "Lightness Jitter"),
+                ],
+            },
+            Section { title: Some("Community recipe"), controls: &[Control::RecipeShare] },
+        ],
+    },
     Page {
         name: "Stroke path",
         icon: &icons::STUDIO_STROKE,
@@ -758,6 +804,10 @@ pub struct Studio {
     reset_asked: Option<bool>,
     /// A dual brush's Uncombine, asking first.
     uncombine_alert: crate::alert::Alert,
+    /// Creator page procedural tip spec, cached 64x64 preview texture, and clipboard status pill.
+    tip_spec: sumi_core::ProceduralTipSpec,
+    tip_preview: Option<(u64, TextureHandle)>,
+    recipe_notice: Option<(String, bool, Instant)>,
 }
 
 impl Studio {
@@ -778,6 +828,9 @@ impl Studio {
         self.pad_menu = false;
         self.source_editor = None;
         self.open_cards.clear();
+        self.tip_spec = sumi_core::ProceduralTipSpec::default();
+        self.tip_preview = None;
+        self.recipe_notice = None;
         self.started = Some(Instant::now());
         self.read(ctx, session);
     }
@@ -982,6 +1035,8 @@ impl Studio {
         self.pad_menu = false;
         self.source_editor = None;
         self.preview = None;
+        self.tip_preview = None;
+        self.recipe_notice = None;
     }
 
     /// Shows the studio over everything while open.
@@ -1124,25 +1179,37 @@ impl Studio {
             self.parts(ui, session, card, y);
             y += PARTS_HEIGHT;
         }
-        for (i, page) in PAGES.iter().enumerate() {
-            if self.second && !SECOND_PAGES.contains(&page.name) {
-                continue;
-            }
-            let row = Rect::from_min_size(pos2(card.left() + 8.0, y), vec2(card.width() - 16.0, 44.0));
-            let on = self.tab == i;
-            if on {
-                ui.painter().rect_filled(row, 22, argb(pc::ACCENT));
-            }
-            let ink = if on { argb(pc::ACCENT_INK) } else { argb(TAB_ICON) };
-            look.icon(ui, page.icon, pos2(row.left() + 26.0, row.center().y), page.icon_size, ink);
-            let ink = if on { argb(pc::ACCENT_INK) } else { argb(PAGE_INK) };
-            let at = pos2(row.left() + 52.0, row.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, page.name, 15.5, Weight::Regular, ink);
-            if ui.interact(row, ui.scope_id().with(("page", i)), Sense::click()).clicked() {
-                self.tab = i;
-            }
-            y += 44.0 + 4.0;
-        }
+        let list_rect = Rect::from_min_max(
+            pos2(card.left() + 8.0, y),
+            pos2(card.right() - 8.0, (card.bottom() - 8.0).max(y + 1.0)),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(list_rect), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("studio pages")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
+                    for (i, page) in PAGES.iter().enumerate() {
+                        if self.second && !SECOND_PAGES.contains(&page.name) {
+                            continue;
+                        }
+                        let (row, response) =
+                            ui.allocate_exact_size(vec2(list_rect.width(), 44.0), Sense::click());
+                        let on = self.tab == i;
+                        if on {
+                            ui.painter().rect_filled(row, 22, argb(pc::ACCENT));
+                        }
+                        let ink = if on { argb(pc::ACCENT_INK) } else { argb(TAB_ICON) };
+                        look.icon(ui, page.icon, pos2(row.left() + 26.0, row.center().y), page.icon_size, ink);
+                        let ink = if on { argb(pc::ACCENT_INK) } else { argb(PAGE_INK) };
+                        let at = pos2(row.left() + 52.0, row.center().y);
+                        text(ui.painter(), at, Align2::LEFT_CENTER, page.name, 15.5, Weight::Regular, ink);
+                        if response.clicked() {
+                            self.tab = i;
+                        }
+                    }
+                });
+        });
     }
 
     /// Upright: the pages as icons down the left.
@@ -1580,6 +1647,9 @@ impl Studio {
                     None => {}
                 }
             }
+            Control::CreatorTemplates => self.creator_templates(ui, session, width),
+            Control::TipBuilder => self.creator_tip_builder(ui, session, width),
+            Control::RecipeShare => self.creator_recipe_share(ui, session, width),
             Control::About => self.about_view(ui, look, session, width),
         }
     }
@@ -1957,12 +2027,318 @@ impl Studio {
         if let (Control::Source(..), true) = (c, self.wide) {
             return 8.5 + 45.0 + 12.5 + width;
         }
+        if let Control::TipBuilder = c {
+            return tip_builder_height(self.tip_spec);
+        }
+        if let Control::RecipeShare = c {
+            let notice = self.recipe_notice.as_ref().is_some_and(|(_, _, at)| at.elapsed() < Duration::from_secs(5));
+            return if notice { 68.0 } else { 38.0 };
+        }
         if let Control::About = c {
             let made = self.about.as_ref().is_some_and(|a| a.reset_made.is_some());
             return 295.0 + 25.0 + 44.0 + 11.0 + if made { 69.0 } else { 44.0 };
         }
         control_height(c, width)
     }
+
+    fn creator_templates(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, width: f32) {
+        let archetypes = sumi_core::brush_archetypes();
+        let gap_x = 8.0;
+        let gap_y = 8.0;
+        let cell_w = (width - gap_x) / 2.0;
+        let cell_h = 34.0;
+        let rows = archetypes.len().div_ceil(2);
+        let (area, _) = ui.allocate_exact_size(
+            vec2(width, rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap_y),
+            Sense::hover(),
+        );
+        for (idx, &arch) in archetypes.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let rect = Rect::from_min_size(
+                area.min + vec2(col * (cell_w + gap_x), row * (cell_h + gap_y)),
+                vec2(cell_w, cell_h),
+            );
+            let active = self.tip_spec == sumi_core::archetype_tip_spec(arch);
+            let fill = if active { argb(pc::ACCENT) } else { argb(BUTTON) };
+            let ink = if active { argb(pc::ACCENT_INK) } else { argb(BUTTON_INK) };
+            ui.painter().rect_filled(rect, 10, fill);
+            if !active {
+                ui.painter().rect_stroke(rect, 10, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
+            }
+            text(
+                ui.painter(),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                sumi_core::archetype_label(arch),
+                12.5,
+                if active { Weight::SemiBold } else { Weight::Regular },
+                ink,
+            );
+            if ui.interact(rect, ui.scope_id().with(("creator tpl", idx)), Sense::click()).clicked()
+                && session.apply_brush_archetype(arch)
+            {
+                self.tip_spec = sumi_core::archetype_tip_spec(arch);
+                self.tip_preview = None;
+                self.read(ui.ctx(), session);
+                self.parts_stale = self.dual;
+                self.sync_pad(session);
+            }
+        }
+    }
+
+    fn ensure_tip_preview(&mut self, ctx: &egui::Context) -> TextureId {
+        let key = tip_spec_hash(self.tip_spec);
+        if let Some((cached, tex)) = &self.tip_preview
+            && *cached == key
+        {
+            return tex.id();
+        }
+        let pixels = sumi_core::generate_procedural_tip(self.tip_spec, 64);
+        let rgba: Vec<u8> = pixels.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
+        let tex = ctx.load_texture("creator tip preview", image, egui::TextureOptions::LINEAR);
+        let id = tex.id();
+        self.tip_preview = Some((key, tex));
+        id
+    }
+
+    fn creator_tip_builder(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, width: f32) {
+        let (top, _) = ui.allocate_exact_size(vec2(width, 76.0), Sense::hover());
+        let preview = Rect::from_min_size(pos2(top.left(), top.center().y - 32.0), vec2(64.0, 64.0));
+        let tex_id = self.ensure_tip_preview(ui.ctx());
+        ui.painter().rect_filled(preview, 10, Color32::BLACK);
+        ui.painter().image(
+            tex_id,
+            preview.shrink(3.0),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        ui.painter().rect_stroke(preview, 10, Stroke::new(1.0, argb(CARD_EDGE)), egui::StrokeKind::Inside);
+
+        // Wrapping tip kind selector pills to the right of the 64x64 preview.
+        let left_x = top.left() + 72.0;
+        let mut cursor = pos2(left_x, top.top() + 1.0);
+        let pill_h = 22.0;
+        let gap_xy = 4.0;
+        for (idx, &kind) in sumi_core::ALL_PROCEDURAL_TIPS.iter().enumerate() {
+            let label = sumi_core::procedural_tip_label(kind);
+            let on = self.tip_spec.kind == kind;
+            let ink = if on { argb(pc::ACCENT_INK) } else { argb(BUTTON_INK) };
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), Weight::Regular.font(11.5), ink);
+            let pill_w = (galley.size().x + 14.0).min((top.right() - left_x).max(36.0));
+            if cursor.x + pill_w > top.right() + 0.5 && cursor.x > left_x {
+                cursor.x = left_x;
+                cursor.y += pill_h + gap_xy;
+            }
+            let pill = Rect::from_min_size(cursor, vec2(pill_w, pill_h));
+            let fill = if on { argb(pc::ACCENT) } else { argb(BUTTON) };
+            ui.painter().rect_filled(pill, 11, fill);
+            if !on {
+                ui.painter().rect_stroke(pill, 11, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
+            }
+            ui.painter().galley(pill.center() - galley.size() / 2.0, galley, ink);
+            if ui.interact(pill, ui.scope_id().with(("tip kind", idx)), Sense::click()).clicked() {
+                self.tip_spec.kind = kind;
+                if kind == sumi_core::ProceduralTipKind::Bristle && self.tip_spec.count < 10 {
+                    self.tip_spec.count = 16;
+                } else if kind == sumi_core::ProceduralTipKind::StarSparkle && self.tip_spec.count > 12 {
+                    self.tip_spec.count = 4;
+                }
+            }
+            cursor.x += pill_w + gap_xy;
+        }
+
+        let mut changed = false;
+        let (r, _) = ui.allocate_exact_size(vec2(width, 55.0), Sense::hover());
+        changed |= creator_param_slider(ui, r, "Hardness", &mut self.tip_spec.hardness, 0.0, 1.0, false, "tip_hard");
+
+        if matches!(
+            self.tip_spec.kind,
+            sumi_core::ProceduralTipKind::FlatCalligraphy
+                | sumi_core::ProceduralTipKind::SquarePixel
+                | sumi_core::ProceduralTipKind::HardRound
+                | sumi_core::ProceduralTipKind::SoftAirbrush
+        ) {
+            let (r, _) = ui.allocate_exact_size(vec2(width, 55.0), Sense::hover());
+            changed |= creator_param_slider(ui, r, "Aspect", &mut self.tip_spec.aspect, 0.15, 1.0, false, "tip_aspect");
+        }
+        if matches!(
+            self.tip_spec.kind,
+            sumi_core::ProceduralTipKind::HollowRing | sumi_core::ProceduralTipKind::StarSparkle
+        ) {
+            let (r, _) = ui.allocate_exact_size(vec2(width, 55.0), Sense::hover());
+            changed |=
+                creator_param_slider(ui, r, "Inner Hole", &mut self.tip_spec.inner_hole, 0.15, 0.92, false, "tip_hole");
+        }
+        if matches!(
+            self.tip_spec.kind,
+            sumi_core::ProceduralTipKind::Bristle | sumi_core::ProceduralTipKind::StarSparkle
+        ) {
+            let max_c = if self.tip_spec.kind == sumi_core::ProceduralTipKind::Bristle { 48.0 } else { 12.0 };
+            let mut count_f = self.tip_spec.count as f32;
+            let (r, _) = ui.allocate_exact_size(vec2(width, 55.0), Sense::hover());
+            if creator_param_slider(ui, r, "Count / Points", &mut count_f, 3.0, max_c, true, "tip_count") {
+                self.tip_spec.count = count_f.round().clamp(3.0, max_c) as u32;
+                changed = true;
+            }
+        }
+        if changed {
+            self.tip_preview = None;
+        }
+
+        ui.add_space(8.0);
+        let (btn, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+        ui.painter().rect_filled(btn, 18, argb(pc::ACCENT));
+        text(
+            ui.painter(),
+            btn.center(),
+            Align2::CENTER_CENTER,
+            "Apply Procedural Tip",
+            14.5,
+            Weight::SemiBold,
+            argb(pc::ACCENT_INK),
+        );
+        if response.clicked() && session.apply_procedural_tip(self.tip_spec) {
+            self.read_sources(ui.ctx(), session);
+            self.preview_due = Some(Instant::now());
+            self.parts_stale = self.dual;
+            self.sync_pad(session);
+        }
+    }
+
+    fn creator_recipe_share(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, width: f32) {
+        let gap_x = 8.0;
+        let btn_w = (width - gap_x) / 2.0;
+        let (row, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
+        let copy_rect = Rect::from_min_size(row.min, vec2(btn_w, 38.0));
+        let paste_rect = Rect::from_min_size(pos2(copy_rect.right() + gap_x, row.top()), vec2(btn_w, 38.0));
+        for (rect, label, id_tag) in [(copy_rect, "Copy Recipe", "copy"), (paste_rect, "Paste Recipe", "paste")] {
+            ui.painter().rect_filled(rect, 19, argb(BUTTON));
+            ui.painter().rect_stroke(rect, 19, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
+            text(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, 14.0, Weight::SemiBold, argb(BUTTON_INK));
+            if ui.interact(rect, ui.scope_id().with(("recipe btn", id_tag)), Sense::click()).clicked() {
+                if id_tag == "copy" {
+                    let msg = match session.export_studio_recipe_code() {
+                        Some(code) => match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code)) {
+                            Ok(()) => ("Recipe copied to clipboard".to_owned(), true),
+                            Err(err) => (format!("Clipboard error: {err}"), false),
+                        },
+                        None => ("Could not export recipe".to_owned(), false),
+                    };
+                    self.recipe_notice = Some((msg.0, msg.1, Instant::now()));
+                    ui.ctx().request_repaint_after(Duration::from_secs(5));
+                } else {
+                    let msg = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                        Ok(txt) => match session.apply_studio_recipe(&txt) {
+                            Ok(name) => {
+                                self.name = name;
+                                self.read(ui.ctx(), session);
+                                self.parts_stale = self.dual;
+                                self.sync_pad(session);
+                                (format!("Loaded recipe: {}", self.name), true)
+                            }
+                            Err(err) => (err, false),
+                        },
+                        Err(err) => (format!("Clipboard empty: {err}"), false),
+                    };
+                    self.recipe_notice = Some((msg.0, msg.1, Instant::now()));
+                    ui.ctx().request_repaint_after(Duration::from_secs(5));
+                }
+            }
+        }
+        if let Some((msg, ok, at)) = self.recipe_notice.as_ref()
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            ui.add_space(6.0);
+            let (band, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+            let fill = if *ok { argb(MATERIAL) } else { Color32::from_rgb(92, 36, 36) };
+            let ink = if *ok { argb(pc::ACCENT) } else { Color32::from_rgb(255, 204, 204) };
+            ui.painter().rect_filled(band, 12, fill);
+            let mut size = 12.0;
+            while size > 9.0
+                && ui.painter().layout_no_wrap(msg.clone(), Weight::Regular.font(size), ink).size().x > width - 16.0
+            {
+                size -= 0.5;
+            }
+            text(ui.painter(), band.center(), Align2::CENTER_CENTER, msg, size, Weight::Regular, ink);
+        }
+    }
+}
+
+fn tip_builder_height(spec: sumi_core::ProceduralTipSpec) -> f32 {
+    let mut rows = 1; // Hardness
+    if matches!(
+        spec.kind,
+        sumi_core::ProceduralTipKind::FlatCalligraphy
+            | sumi_core::ProceduralTipKind::SquarePixel
+            | sumi_core::ProceduralTipKind::HardRound
+            | sumi_core::ProceduralTipKind::SoftAirbrush
+    ) {
+        rows += 1;
+    }
+    if matches!(spec.kind, sumi_core::ProceduralTipKind::HollowRing | sumi_core::ProceduralTipKind::StarSparkle) {
+        rows += 1;
+    }
+    if matches!(spec.kind, sumi_core::ProceduralTipKind::Bristle | sumi_core::ProceduralTipKind::StarSparkle) {
+        rows += 1;
+    }
+    76.0 + rows as f32 * 55.0 + 8.0 + 36.0
+}
+
+fn tip_spec_hash(spec: sumi_core::ProceduralTipSpec) -> u64 {
+    let mut h = (spec.kind as u64).wrapping_add(1);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(spec.hardness.to_bits());
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(spec.aspect.to_bits());
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(spec.inner_hole.to_bits());
+    h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(spec.count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn creator_param_slider(
+    ui: &Ui,
+    row: Rect,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    integer: bool,
+    id: &str,
+) -> bool {
+    let line = Rect::from_min_size(pos2(row.left() + 10.0, row.top() + 2.0), vec2(row.width() - 13.5, 28.0));
+    let shown = if integer {
+        format!("{}", value.round() as i32)
+    } else {
+        format!("{}%", (*value * 100.0).round() as i32)
+    };
+    let ink = argb(LABEL);
+    let galley = ui.painter().layout_no_wrap(shown, Weight::Regular.font(15.0), ink);
+    let pill_w = (galley.size().x + 22.0).max(64.0);
+    let pill = Rect::from_min_size(pos2(line.right() - pill_w, line.top()), vec2(pill_w, 28.0));
+    ui.painter().rect_filled(pill, 14, argb(PILL));
+    ui.painter().galley(pill.center() - galley.size() / 2.0, galley, ink);
+    text(ui.painter(), pos2(line.left(), line.center().y), Align2::LEFT_CENTER, label, 16.0, Weight::Regular, ink);
+    let bar = Rect::from_min_max(
+        pos2(row.left() + 10.0, row.top() + 33.5),
+        pos2(row.right() - 10.5, row.top() + 53.5),
+    );
+    let y = bar.center().y;
+    let span = (max - min).max(1e-4);
+    let t = ((*value - min) / span).clamp(0.0, 1.0);
+    let x = bar.left() + KNOB_INSET + (bar.width() - 2.0 * KNOB_INSET) * t;
+    ui.painter().line_segment([pos2(bar.left(), y), pos2(bar.right(), y)], Stroke::new(3.0, argb(TRACK)));
+    ui.painter().line_segment([pos2(bar.left(), y), pos2(x, y)], Stroke::new(3.0, argb(pc::ACCENT)));
+    let knob = Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0));
+    ui.painter().rect_filled(knob, 5, argb(pc::ACCENT_INK));
+    ui.painter().rect_stroke(knob, 5, Stroke::new(1.0, argb(pc::ACCENT)), egui::StrokeKind::Inside);
+    let response = ui.interact(bar.expand2(vec2(0.0, 6.0)), ui.scope_id().with(("creator slider", id)), Sense::drag());
+    let dx = response.drag_delta().x;
+    if !response.dragged() || dx == 0.0 {
+        return false;
+    }
+    let travel = (bar.width() - 2.0 * KNOB_INSET).max(1.0);
+    *value = (*value + dx / travel * span).clamp(min, max);
+    true
 }
 
 /// How tall a control is, `width` wide (for a card's height before it is drawn).
@@ -1978,6 +2354,9 @@ fn control_height(c: &Control, width: f32) -> f32 {
         Control::TiltAngle => (width - 10.0) * 221.0 / 271.5,
         Control::Roundness => width * 231.5 / 283.0,
         Control::Disclosure(..) => 60.0,
+        Control::CreatorTemplates => 160.0,
+        Control::TipBuilder => tip_builder_height(sumi_core::ProceduralTipSpec::default()),
+        Control::RecipeShare => 38.0,
         Control::PreviewCard => width * 91.5 / 278.5,
         Control::About => 300.0,
     }
@@ -2899,5 +3278,38 @@ mod tests {
                 assert!(red >= blue, "{what} {which} ink leans cool: {value:#08X}");
             }
         }
+    }
+
+    #[test]
+    fn creator_page_renders_templates_tip_builder_and_recipe_share_without_overflow() {
+        assert_eq!(PAGES[0].name, "Creator");
+        let session = CanvasSession::new(64, 64);
+        let mut open = Open {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            prefs: crate::prefs::Prefs::default(),
+            studio: Studio::default(),
+            session,
+            time: 0.0,
+        };
+        open.studio.begin(&open.ctx.clone(), &open.session, None);
+        assert_eq!(open.studio.tab, 0);
+        open.frame(Vec::new());
+        open.frame(Vec::new());
+        // Apply an archetype and a custom procedural tip inside the open Studio session, then
+        // round-trip through SumiBrushRecipe without touching any system clipboard daemon.
+        assert!(open.session.apply_brush_archetype(sumi_core::BrushArchetype::OutlineHollow));
+        let mut spec = sumi_core::archetype_tip_spec(sumi_core::BrushArchetype::OutlineHollow);
+        spec.kind = sumi_core::ProceduralTipKind::StarSparkle;
+        spec.count = 6;
+        assert!(open.session.apply_procedural_tip(spec));
+        open.studio.tip_spec = spec;
+        open.studio.read(&open.ctx.clone(), &open.session);
+        open.frame(Vec::new());
+        let code = open.session.export_studio_recipe_code().expect("recipe export");
+        assert!(code.starts_with(sumi_core::RECIPE_PREFIX));
+        let imported_name = open.session.apply_studio_recipe(&code).expect("recipe import");
+        assert_eq!(imported_name, open.studio.name);
+        open.studio.close(&open.session, true);
     }
 }

@@ -244,7 +244,7 @@ impl State {
     }
 
     /// The brush being edited: a dual brush's first or second, as shown.
-    fn studio_brush(&mut self) -> Option<&mut Brush> {
+    pub(crate) fn studio_brush(&mut self) -> Option<&mut Brush> {
         let second = self.studio_second;
         let brush = self.studio_whole()?;
         if second { brush.secondary.as_deref_mut() } else { Some(brush) }

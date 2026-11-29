@@ -125,8 +125,9 @@ impl CanvasSession {
 }
 
 /// Other apps' brush files, by the endings of their names: Photoshop's, GIMP's brushes, pipes and
-/// generated brushes, Krita's presets and bundles, Clip Studio's sub tools.
-pub const OTHER_BRUSH_EXTENSIONS: [&str; 8] = ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg"];
+/// generated brushes, Krita's presets and bundles, Clip Studio's sub tools, and Sumi recipes.
+pub const OTHER_BRUSH_EXTENSIONS: [&str; 9] =
+    ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg", "sumibrush"];
 
 /// Whether `bytes` are a zip holding brushes (a brush's archive, or a set's list), whatever the
 /// file is called: a brush or set file sent on as a plain zip.
@@ -197,6 +198,12 @@ fn read_other(bytes: &[u8], name: String) -> Option<ReadBrushes> {
 pub fn read_any_brushes(bytes: &[u8], file_name: Option<String>) -> Option<ReadBrushes> {
     let name = file_name.unwrap_or_default();
     let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem).trim().to_owned();
+    let is_recipe_ext = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sumibrush"));
+    if (is_recipe_ext || bytes.starts_with(crate::brush_recipe::RECIPE_PREFIX.as_bytes()))
+        && let Some(brush) = crate::brush_recipe::brush_from_recipe_bytes(bytes)
+    {
+        return Some(ReadBrushes::One(Box::new(brush)));
+    }
     let other = name
         .rsplit_once('.')
         .is_some_and(|(_, ext)| OTHER_BRUSH_EXTENSIONS.iter().any(|o| o.eq_ignore_ascii_case(ext)));
@@ -1495,7 +1502,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
 }
 
 /// A PNG's pixels, as [`decode_picture`] gives them.
-fn decode_png(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;

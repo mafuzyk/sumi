@@ -6,10 +6,12 @@ mod adjust;
 mod adjust_menu;
 mod adjusting;
 mod animation;
+mod brush_creator;
 mod brush_files;
 mod brush_libraries;
 mod brush_library;
 mod brush_pictures;
+mod brush_recipe;
 mod brushes;
 mod bundled;
 mod clipboard;
@@ -98,9 +100,14 @@ pub use animation::{
     AnimationPlayback, AnimationSettings, FrameRate, PlayStep, animation_next_step, export_fps_at, export_fps_fraction,
     export_fps_label, frame_rate,
 };
+pub use brush_creator::{
+    ALL_PROCEDURAL_TIPS, BrushArchetype, ProceduralTipKind, ProceduralTipSpec, archetype_label, archetype_tip_spec,
+    brush_archetypes, generate_procedural_tip, procedural_tip_label,
+};
 pub use brush_files::{BrushesRead, OTHER_BRUSH_EXTENSIONS, ReadBrushes, is_brush_zip, read_any_brushes, read_brushes};
 pub use brush_libraries::BrushLibraryInfo;
 pub use brush_library::prepare_brushes;
+pub use brush_recipe::{RECIPE_PREFIX, SumiBrushRecipe};
 pub use brushes::{BrushInfo, BrushSetInfo, RecentBrush};
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
