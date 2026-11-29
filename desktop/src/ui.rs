@@ -248,8 +248,9 @@ pub struct Interface {
     /// Inserts being read, each on a thread of its own.
     /// Inserts being read, each what it came to and whether it is to be transformed.
     inserting: Vec<std::sync::mpsc::Receiver<(Inserted, bool)>>,
-    /// A Save As being written: where and at which edits, or why it couldn't be.
-    pub saving: Option<std::sync::mpsc::Receiver<Result<(std::path::PathBuf, u64), String>>>,
+    /// Save As jobs currently being written, each paired with its originating session so switching
+    /// tabs mid-save never assigns the path to the wrong artwork.
+    pub saving: Vec<(Arc<CanvasSession>, std::sync::mpsc::Receiver<Result<(PathBuf, u64), String>>)>,
     open: Option<Popover>,
     /// The background's colour being picked, in the colour panel shown in the Layers panel's
     /// place.
@@ -394,7 +395,7 @@ impl Default for Interface {
             tabs: Vec::new(),
             path: None,
             saved_edits: 0,
-            saving: None,
+            saving: Vec::new(),
             inserting: Vec::new(),
             open: None,
             background_pick: None,
@@ -473,21 +474,27 @@ impl Default for Interface {
 }
 
 impl Interface {
-    /// A Save As written meanwhile: its file kept as where the artwork saves, or why it couldn't
-    /// be told. True while one is still being written.
-    pub fn saved_as(&mut self) -> bool {
-        let Some(saving) = &self.saving else { return false };
-        match saving.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-            Ok(Ok((path, edits))) => {
-                self.path = Some(path);
-                self.saved_edits = edits;
+    /// Whether `session` already has a background Save As write in flight.
+    pub fn saving_for(&self, session: &Arc<CanvasSession>) -> bool {
+        self.saving.iter().any(|(s, _)| Arc::ptr_eq(s, session))
+    }
+
+    /// Polls all in-flight Save As jobs, returning whether any remain pending and every completed
+    /// `(session, path, edits)` triple.
+    pub fn poll_saved_as(&mut self) -> (bool, Vec<(Arc<CanvasSession>, PathBuf, u64)>) {
+        let mut completed = Vec::new();
+        let mut pending = Vec::with_capacity(self.saving.len());
+        for (sess, rx) in std::mem::take(&mut self.saving) {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => pending.push((sess, rx)),
+                Ok(Ok((path, edits))) => completed.push((sess, path, edits)),
+                Ok(Err(e)) => crate::files::tell("Can't save", &e),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
-            Ok(Err(e)) => crate::files::tell("Can't save", &e),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
         }
-        self.saving = None;
-        false
+        let busy = !pending.is_empty();
+        self.saving = pending;
+        (busy, completed)
     }
 
     /// `session` is shown now (at `scale` window pixels a point, in a window `window` points
@@ -4967,5 +4974,29 @@ mod brush_pill_tests {
         }
         assert_eq!(back_dim, 0.0, "the dim settles back to nothing");
         assert!(back_fills.contains(&bar), "the bar at rest again: {back_fills:?}");
+    }
+
+    #[test]
+    fn poll_saved_as_keeps_originating_session_across_concurrent_jobs() {
+        let mut iface = Interface::default();
+        let sess_a = CanvasSession::new(32, 32);
+        let sess_b = CanvasSession::new(32, 32);
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (_tx_b, rx_b) = std::sync::mpsc::channel();
+        iface.saving.push((Arc::clone(&sess_a), rx_a));
+        iface.saving.push((Arc::clone(&sess_b), rx_b));
+
+        assert!(iface.saving_for(&sess_a));
+        assert!(iface.saving_for(&sess_b));
+
+        tx_a.send(Ok((PathBuf::from("/tmp/first.sumi"), 7))).unwrap();
+        let (busy, completed) = iface.poll_saved_as();
+        assert!(busy, "sess_b should remain pending");
+        assert_eq!(completed.len(), 1);
+        assert!(Arc::ptr_eq(&completed[0].0, &sess_a));
+        assert_eq!(completed[0].1, PathBuf::from("/tmp/first.sumi"));
+        assert_eq!(completed[0].2, 7);
+        assert!(!iface.saving_for(&sess_a));
+        assert!(iface.saving_for(&sess_b));
     }
 }

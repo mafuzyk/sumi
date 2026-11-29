@@ -479,12 +479,13 @@ pub fn keep_text(name: &str, text: &str) {
     }
 }
 
-/// Writes `bytes` to the app's file `path` whole or not at all: into a file beside it, then
-/// renamed over it, so a write cut short leaves the last one.
+/// Writes `bytes` to the app's file `path` whole or not at all: into an exclusive staging file
+/// beside it, then renamed over it, so siblings (`a.foo` / `a.bar`) and `.next` targets cannot
+/// collide.
 pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let next = path.with_extension("next");
-    std::fs::write(&next, bytes)?;
-    std::fs::rename(&next, path)
+    let staging = Staging::claim(path)?;
+    std::fs::write(&staging.path, bytes)?;
+    staging.publish()
 }
 
 /// A new artwork as `preset` says: its size, DPI, background and colour profile.
@@ -851,8 +852,12 @@ pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
     save_at(session, ui, path);
 }
 
-fn format_packages_timelapse(format: Format) -> bool {
+const fn format_packages_timelapse(format: Format) -> bool {
     matches!(format, Format::Sumi | Format::Package)
+}
+
+const fn format_pdf_layers(format: Format) -> bool {
+    matches!(format, Format::LayersPdf)
 }
 
 /// The actual save after a destination was selected (native or in-window).
@@ -860,13 +865,13 @@ pub fn save_at(session: &Arc<CanvasSession>, ui: &mut Interface, path: PathBuf) 
     let path = with_extension(path, "sumi");
     let edits = session.edits();
     let artwork_dir = ui.artwork_dir.clone();
-    let (session, (done, saved)) = (Arc::clone(session), std::sync::mpsc::channel());
+    let (saved_session, (done, saved)) = (Arc::clone(session), std::sync::mpsc::channel());
     write_meanwhile(true, move || {
         let time_lapse = artwork_dir.as_deref().map(crate::timelapse::for_package);
-        let written = session.export_package(path.to_string_lossy().into_owned(), seed(), time_lapse);
+        let written = saved_session.export_package(path.to_string_lossy().into_owned(), seed(), time_lapse);
         let _ = done.send(written.map(|()| (path, edits)).map_err(|e| e.to_string()));
     });
-    ui.saving = Some(saved);
+    ui.saving.push((Arc::clone(session), saved));
 }
 
 /// Writes the artwork as `format` where the user picks, its card showing how far it has come;
@@ -946,8 +951,9 @@ pub fn export_to(
                 session.export_package(at, seed(), time_lapse).map(|()| Vec::new())
             }
             Format::Psd => session.export_psd(at).map(|()| Vec::new()),
-            Format::Pdf => session.export_pdf(at, false, pdf_quality).map(|()| Vec::new()),
-            Format::LayersPdf => session.export_pdf(at, true, pdf_quality).map(|()| Vec::new()),
+            Format::Pdf | Format::LayersPdf => {
+                session.export_pdf(at, format_pdf_layers(format), pdf_quality).map(|()| Vec::new())
+            }
             Format::Png => session.export_png(at).map(|()| Vec::new()),
             Format::Tiff => session.export_tiff(at).map(|()| Vec::new()),
             Format::Jpeg => session.export_jpeg(at).map(|()| Vec::new()),
@@ -1365,7 +1371,9 @@ pub fn write_artwork(
             s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir))).map(|()| Vec::new())
         }
         Format::Psd => s.export_psd(path).map(|()| Vec::new()),
-        Format::Pdf | Format::LayersPdf => s.export_pdf(path, false, pdf_quality).map(|()| Vec::new()),
+        Format::Pdf | Format::LayersPdf => {
+            s.export_pdf(path, format_pdf_layers(format), pdf_quality).map(|()| Vec::new())
+        }
         Format::Tiff => s.export_tiff(path).map(|()| Vec::new()),
         Format::Jpeg => s.export_jpeg(path).map(|()| Vec::new()),
         _ => s.export_png(path).map(|()| Vec::new()),
@@ -1703,5 +1711,37 @@ mod tests {
         ] {
             assert!(!format_packages_timelapse(format), "{format:?} must not encode timelapse video");
         }
+    }
+
+    #[test]
+    fn layers_pdf_keeps_layers_flag_for_gallery_shares() {
+        assert!(!format_pdf_layers(Format::Pdf));
+        assert!(format_pdf_layers(Format::LayersPdf));
+    }
+
+    #[test]
+    fn write_whole_preserves_siblings_and_dot_next_targets() {
+        let dir = std::env::temp_dir().join(format!("sumi-write-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let foo = dir.join("config.foo");
+        let bar = dir.join("config.bar");
+        let next = dir.join("config.next");
+        write_whole(&foo, b"foo-1").unwrap();
+        write_whole(&bar, b"bar-1").unwrap();
+        write_whole(&next, b"next-1").unwrap();
+        write_whole(&next, b"next-2").unwrap();
+
+        assert_eq!(std::fs::read(&foo).unwrap(), b"foo-1");
+        assert_eq!(std::fs::read(&bar).unwrap(), b"bar-1");
+        assert_eq!(std::fs::read(&next).unwrap(), b"next-2");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

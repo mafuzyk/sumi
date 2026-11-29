@@ -113,12 +113,14 @@ type ReadingArtwork =
     (Instant, String, Option<animated_export::Animated>, std::thread::JoinHandle<Result<Arc<CanvasSession>, String>>);
 
 /// Artworks being brought in into a gallery folder: one read on a thread of its own (an artwork of
-/// many layers takes seconds), since when, and those still to come.
+/// many layers takes seconds), since when, optional crash-recovery ID to clean up once saved, and
+/// those still to come.
 struct Importing {
     since: Instant,
     stage: ImportStage,
     folder: Option<String>,
-    rest: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+    recovery_id: Option<u64>,
+    rest: std::collections::VecDeque<(Vec<std::path::PathBuf>, Option<u64>)>,
 }
 
 /// An artwork coming in: read, then (a package's) its time-lapse taken into its new folder, both
@@ -138,21 +140,28 @@ impl ImportStage {
 }
 
 impl Importing {
-    /// The first of `artworks` (each its files) read on its own thread, into `folder`; none left,
-    /// none.
+    /// The first of `artworks` (each its files and optional recovery ID) read on its own thread,
+    /// into `folder`; none left, none.
     fn next(
-        mut artworks: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+        mut artworks: std::collections::VecDeque<(Vec<std::path::PathBuf>, Option<u64>)>,
         folder: Option<String>,
     ) -> Option<Importing> {
-        let paths = artworks.pop_front()?;
+        let (paths, recovery_id) = artworks.pop_front()?;
         let reading = std::thread::spawn(move || files::open_artwork_files(paths));
-        Some(Importing { since: Instant::now(), stage: ImportStage::Reading(reading), folder, rest: artworks })
+        Some(Importing {
+            since: Instant::now(),
+            stage: ImportStage::Reading(reading),
+            folder,
+            recovery_id,
+            rest: artworks,
+        })
     }
 
     /// Putting a batch back after the artwork in hand could not be opened (leaving the one on
     /// screen failed): the next waits to be read so the queue is not lost.
+    #[cfg(test)]
     fn after_failed_open(
-        rest: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+        rest: std::collections::VecDeque<(Vec<std::path::PathBuf>, Option<u64>)>,
         folder: Option<String>,
     ) -> Option<Importing> {
         Importing::next(rest, folder)
@@ -947,7 +956,8 @@ impl App {
         }
         // looked at again soon while the canvas is being made, an artwork read or saved as, or a
         // fill finished
-        if self.ui.saved_as() || self.opening.is_some() || self.importing.is_some() || finishing {
+        let saving = self.poll_saves();
+        if saving || self.opening.is_some() || self.importing.is_some() || finishing {
             let soon = Instant::now() + Duration::from_millis(50);
             self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
         }
@@ -1059,19 +1069,35 @@ impl App {
             }
         });
         self.again = screen.draw(None, self.started, output).map(|after| Instant::now() + after);
+        if self.title != "Sumi" {
+            screen.window.set_title("Sumi");
+            self.title = "Sumi".into();
+        }
         // looked at again soon while an artwork is read, and once the pipelines have taken long
         // enough to say so (once made, the window is asked to draw again)
-        let soon = match waited {
+        let mut soon = match waited {
             _ if reading.is_some() => Some(Instant::now() + Duration::from_millis(50)),
             Some(waited) if !getting_ready => Some(Instant::now() + CANVASES_SLOW.saturating_sub(waited)),
             _ => None,
         };
+        if self.poll_saves() {
+            let save_soon = Instant::now() + Duration::from_millis(50);
+            soon = Some(soon.map_or(save_soon, |due| due.min(save_soon)));
+            self.sync_ui_tabs();
+        }
         if let Some(soon) = soon {
             self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
         }
-        if self.title != "Sumi" {
-            screen.window.set_title("Sumi");
-            self.title = "Sumi".into();
+        let dirty_tabs = std::mem::take(&mut self.gallery.dirty_tabs);
+        let renamed = std::mem::take(&mut self.gallery.renamed_artworks);
+        if dirty_tabs || !renamed.is_empty() {
+            let all_entries = dirty_tabs.then(|| self.gallery.store.list(None));
+            let removed = reconcile_open_tabs(&mut self.tabs, all_entries.as_deref(), renamed);
+            for rid in removed {
+                autosave::remove_recovery(rid);
+            }
+            self.sync_ui_tabs();
+            self.refresh_gallery_recoveries();
         }
         self.zoom_on();
         // Project canvas is black while the gallery shows
@@ -1114,9 +1140,9 @@ impl App {
                     }
                 }
             }
-            Some(gallery::Asked::OpenRecovery(path)) => {
+            Some(gallery::Asked::OpenRecovery(rec_id, path)) => {
                 if !busy {
-                    self.queue_open_artworks(vec![path], self.gallery.folder());
+                    self.queue_open_recovery(rec_id, path, self.gallery.folder());
                 }
             }
             Some(gallery::Asked::New(preset, folder)) => {
@@ -1342,11 +1368,32 @@ impl App {
         let saved_edits = tab.saved_edits;
         self.active_tab = Some(index);
         self.ui.artwork_dir = Some(dir.clone());
-        self.artwork = Some(dir);
+        self.artwork = Some(dir.clone());
         self.ui.path = path;
         self.ui.saved_edits = saved_edits;
+        Arc::clone(&session).start_autosave(dir);
         self.sync_ui_tabs();
         self.show(session);
+    }
+
+    /// Drains completed background Save As jobs and updates whichever tab owns each session.
+    fn poll_saves(&mut self) -> bool {
+        let (busy, completed) = self.ui.poll_saved_as();
+        for (sess, path, edits) in completed {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| Arc::ptr_eq(&t.session, &sess)) {
+                tab.path = Some(path.clone());
+                tab.saved_edits = edits;
+                if tab.has_recovery && sess.edits() == edits {
+                    autosave::remove_recovery(tab.id);
+                    tab.has_recovery = false;
+                }
+            }
+            if self.session.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &sess)) {
+                self.ui.path = Some(path);
+                self.ui.saved_edits = edits;
+            }
+        }
+        busy
     }
 
     fn refresh_gallery_recoveries(&mut self) {
@@ -1461,8 +1508,15 @@ impl App {
     /// An editor Open joins the same background artwork-reading queue as before.
     fn queue_open_artworks(&mut self, paths: Vec<std::path::PathBuf>, folder: Option<String>) {
         match &mut self.importing {
-            Some(importing) => importing.rest.push_back(paths),
-            None => self.importing = Importing::next([paths].into(), folder),
+            Some(importing) => importing.rest.push_back((paths, None)),
+            None => self.importing = Importing::next([(paths, None)].into(), folder),
+        }
+    }
+
+    fn queue_open_recovery(&mut self, session_id: u64, path: std::path::PathBuf, folder: Option<String>) {
+        match &mut self.importing {
+            Some(importing) => importing.rest.push_back((vec![path], Some(session_id))),
+            None => self.importing = Importing::next([(vec![path], Some(session_id))].into(), folder),
         }
     }
 
@@ -1485,11 +1539,11 @@ impl App {
         }
         // a model takes the files picked with it; else each is an artwork of its own, the one
         // before kept (closed) as the next comes in
-        let artworks: std::collections::VecDeque<Vec<std::path::PathBuf>> =
+        let artworks: std::collections::VecDeque<(Vec<std::path::PathBuf>, Option<u64>)> =
             if paths.iter().any(|p| files::is_model_file(p)) {
-                [paths].into()
+                [(paths, None)].into()
             } else {
-                paths.into_iter().map(|p| vec![p]).collect()
+                paths.into_iter().map(|p| (vec![p], None)).collect()
             };
         // after any already coming in
         match &mut self.importing {
@@ -1559,7 +1613,7 @@ impl App {
     /// An artwork read meanwhile, opened (the one open before kept), and the next one read.
     fn imported(&mut self) {
         let Some(importing) = self.importing.take_if(|i| i.stage.is_finished()) else { return };
-        let Importing { since, stage, folder, rest } = importing;
+        let Importing { since, stage, folder, recovery_id, rest } = importing;
         let (session, dir) = match stage {
             ImportStage::Reading(reading) => {
                 let Ok(Some((session, package))) = reading.join() else {
@@ -1575,7 +1629,7 @@ impl App {
                     let into = dir.clone();
                     let taking = std::thread::spawn(move || timelapse::take_package(&package, &into));
                     let stage = ImportStage::TakingTimeLapse(taking, session, dir);
-                    self.importing = Some(Importing { since, stage, folder, rest });
+                    self.importing = Some(Importing { since, stage, folder, recovery_id, rest });
                     return;
                 }
                 (session, dir)
@@ -1587,7 +1641,13 @@ impl App {
         };
         // a model is a new artwork painting on it
         let model = session.model_info().is_some();
-        self.open_artwork(session, dir);
+        self.open_artwork(session, dir.clone());
+        if let Some(rec_id) = recovery_id
+            && self.session.as_ref().is_some_and(|s| s.save(dir).is_ok())
+        {
+            autosave::remove_recovery(rec_id);
+            self.refresh_gallery_recoveries();
+        }
         if model {
             self.ui.started_new();
         }
@@ -1763,12 +1823,18 @@ impl App {
             self.ui.closing(&session);
         }
         files::keep_colours(self.ui.colours.brush_and_mask().0, self.ui.colours.brush_and_mask().1);
-        for tab in &self.tabs {
+        for (idx, tab) in self.tabs.iter().enumerate() {
             tab.session.stop_autosave();
             files::keep_brushes(&tab.session);
             if let Err(e) = tab.session.save(tab.artwork_dir.clone()) {
                 files::tell("Can't keep the artwork", &e.to_string());
-                Arc::clone(&tab.session).start_autosave(tab.artwork_dir.clone());
+                for prev in self.tabs.iter().take(idx + 1) {
+                    Arc::clone(&prev.session).start_autosave(prev.artwork_dir.clone());
+                }
+                if let Some(active) = &self.session {
+                    let minimised = self.screen.as_ref().is_some_and(Screen::minimised);
+                    active.set_tracking(!minimised);
+                }
                 return false;
             }
             autosave::remove_recovery(tab.id);
@@ -1818,6 +1884,16 @@ impl App {
                 session.set_tracking(false);
                 self.ui.closing(session);
                 if self.keep_artwork() {
+                    // Pause background autosave across all tabs while the Gallery is shown so
+                    // Gallery deletes/stacks/moves on disk never race with autosave threads.
+                    for tab in &self.tabs {
+                        tab.session.stop_autosave();
+                        let edits = tab.session.edits();
+                        let saved = edits == tab.saved_edits || tab.session.edits_saved() == Some(edits);
+                        if !saved {
+                            let _ = tab.session.save(tab.artwork_dir.clone());
+                        }
+                    }
                     // the gallery zooms out of the artwork's picture
                     if let (Some(dir), Some(screen)) = (&self.artwork, &self.screen)
                         && let Some(cell) = self.gallery.picture_of(dir)
@@ -1888,7 +1964,12 @@ impl App {
                 None
             }
             Action::Save => {
-                self.keep_artwork();
+                if self.keep_artwork()
+                    && let Some(path) = self.ui.path.clone()
+                    && !self.ui.saving_for(session)
+                {
+                    files::save_at(session, &mut self.ui, path);
+                }
                 None
             }
             Action::SaveAs => {
@@ -1971,6 +2052,58 @@ impl App {
     }
 }
 
+/// Reconciles in-memory `OpenTab` entries against Gallery renames, stack/unstack moves, and
+/// deletions performed while the Gallery is active, returning removed tab IDs whose recovery
+/// snapshots should also be cleared.
+fn reconcile_open_tabs(
+    tabs: &mut Vec<OpenTab>,
+    all_entries: Option<&[sumi_core::GalleryEntry]>,
+    renamed: Vec<(String, String)>,
+) -> Vec<u64> {
+    for (dir, new_name) in renamed {
+        if let Some(tab) = tabs.iter_mut().find(|t| t.artwork_dir == dir) {
+            let _ = tab.session.set_name(new_name);
+        }
+    }
+    let Some(entries) = all_entries else {
+        return Vec::new();
+    };
+    let mut exact_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut by_leaf: std::collections::HashMap<std::ffi::OsString, String> = std::collections::HashMap::new();
+    let mut record = |dir: &str| {
+        exact_dirs.insert(dir.to_owned());
+        if let Some(leaf) = std::path::Path::new(dir).file_name() {
+            by_leaf.insert(leaf.to_os_string(), dir.to_owned());
+        }
+    };
+    for entry in entries {
+        match entry {
+            sumi_core::GalleryEntry::Artwork { artwork } => record(&artwork.dir),
+            sumi_core::GalleryEntry::Stack { artworks, .. } => {
+                for artwork in artworks {
+                    record(&artwork.dir);
+                }
+            }
+        }
+    }
+    let mut removed = Vec::new();
+    tabs.retain_mut(|tab| {
+        if exact_dirs.contains(tab.artwork_dir.as_str()) {
+            return true;
+        }
+        if let Some(leaf) = std::path::Path::new(&tab.artwork_dir).file_name()
+            && let Some(moved) = by_leaf.get(leaf)
+        {
+            tab.artwork_dir = moved.clone();
+            return true;
+        }
+        tab.session.stop_autosave();
+        removed.push(tab.id);
+        false
+    });
+    removed
+}
+
 /// The time between the screen's refreshes (a 60 Hz screen's when it can't be told).
 fn frame_gap(window: &Window) -> Duration {
     let millihertz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).filter(|&m| m > 0);
@@ -1983,13 +2116,68 @@ mod tests {
     fn an_import_queue_survives_a_failed_open() {
         use std::collections::VecDeque;
         use std::path::PathBuf;
-        let rest: VecDeque<Vec<PathBuf>> = vec![vec![PathBuf::from("b.sumi")], vec![PathBuf::from("c.sumi")]].into();
+        let rest: VecDeque<(Vec<PathBuf>, Option<u64>)> =
+            vec![(vec![PathBuf::from("b.sumi")], Some(42)), (vec![PathBuf::from("c.sumi")], None)].into();
         // this is what `imported()` calls when leaving the open artwork fails
         let next = super::Importing::after_failed_open(rest, Some("folder".into()))
             .expect("the queue still has artworks to read");
         assert_eq!(next.folder.as_deref(), Some("folder"));
+        assert_eq!(next.recovery_id, Some(42));
         assert_eq!(next.rest.len(), 1);
-        assert_eq!(next.rest[0], vec![PathBuf::from("c.sumi")]);
+        assert_eq!(next.rest[0].0, vec![PathBuf::from("c.sumi")]);
+    }
+
+    #[test]
+    fn reconcile_open_tabs_updates_stacked_paths_renames_and_evicts_deleted() {
+        use std::time::Instant;
+        let make_tab = |id: u64, dir: &str| super::OpenTab {
+            id,
+            session: sumi_core::CanvasSession::new(32, 32),
+            artwork_dir: dir.to_owned(),
+            path: None,
+            saved_edits: 0,
+            last_recovery_edits: 0,
+            last_recovery_at: Instant::now(),
+            has_recovery: false,
+        };
+        let mut tabs = vec![
+            make_tab(1, "/root/art-a"),
+            make_tab(2, "/root/art-b"),
+            make_tab(3, "/root/art-deleted"),
+        ];
+        let entries = vec![
+            sumi_core::GalleryEntry::Artwork {
+                artwork: sumi_core::GalleryArtwork {
+                    dir: "/root/art-a".to_owned(),
+                    name: "Renamed A".to_owned(),
+                    modified_ms: 0,
+                    width: 32,
+                    height: 32,
+                },
+            },
+            sumi_core::GalleryEntry::Stack {
+                dir: "/root/stack-1".to_owned(),
+                name: "Stack".to_owned(),
+                artworks: vec![sumi_core::GalleryArtwork {
+                    dir: "/root/stack-1/art-b".to_owned(),
+                    name: "Art B".to_owned(),
+                    modified_ms: 0,
+                    width: 32,
+                    height: 32,
+                }],
+            },
+        ];
+        let removed = super::reconcile_open_tabs(
+            &mut tabs,
+            Some(&entries),
+            vec![("/root/art-a".to_owned(), "Renamed A".to_owned())],
+        );
+        assert_eq!(removed, vec![3]);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].id, 1);
+        assert_eq!(tabs[0].session.name(), "Renamed A");
+        assert_eq!(tabs[1].id, 2);
+        assert_eq!(tabs[1].artwork_dir, "/root/stack-1/art-b");
     }
 
     #[test]

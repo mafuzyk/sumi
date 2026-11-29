@@ -2208,6 +2208,7 @@ impl Studio {
     }
 
     fn creator_recipe_share(&mut self, ui: &mut Ui, session: &Arc<CanvasSession>, width: f32) {
+        static LAST_COPIED_RECIPE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let gap_x = 8.0;
         let btn_w = (width - gap_x) / 2.0;
         let (row, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
@@ -2220,17 +2221,27 @@ impl Studio {
             if ui.interact(rect, ui.scope_id().with(("recipe btn", id_tag)), Sense::click()).clicked() {
                 if id_tag == "copy" {
                     let msg = match session.export_studio_recipe_code() {
-                        Some(code) => match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code)) {
-                            Ok(()) => ("Recipe copied to clipboard".to_owned(), true),
-                            Err(err) => (format!("Clipboard error: {err}"), false),
-                        },
+                        Some(code) => {
+                            if let Ok(mut last) = LAST_COPIED_RECIPE.lock() {
+                                *last = Some(code.clone());
+                            }
+                            // Route through egui's persistent window clipboard owner so Linux
+                            // Wayland/X11 selections survive after this handler returns.
+                            ui.ctx().copy_text(code);
+                            ("Recipe copied to clipboard".to_owned(), true)
+                        }
                         None => ("Could not export recipe".to_owned(), false),
                     };
                     self.recipe_notice = Some((msg.0, msg.1, Instant::now()));
                     ui.ctx().request_repaint_after(Duration::from_secs(5));
                 } else {
-                    let msg = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                        Ok(txt) => match session.apply_studio_recipe(&txt) {
+                    let sys = arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.get_text())
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    let fallback = LAST_COPIED_RECIPE.lock().ok().and_then(|s| s.clone());
+                    let msg = match sys.or(fallback) {
+                        Some(txt) => match session.apply_studio_recipe(&txt) {
                             Ok(name) => {
                                 self.name = name;
                                 self.read(ui.ctx(), session);
@@ -2240,7 +2251,7 @@ impl Studio {
                             }
                             Err(err) => (err, false),
                         },
-                        Err(err) => (format!("Clipboard empty: {err}"), false),
+                        None => ("Clipboard empty".to_owned(), false),
                     };
                     self.recipe_notice = Some((msg.0, msg.1, Instant::now()));
                     ui.ctx().request_repaint_after(Duration::from_secs(5));

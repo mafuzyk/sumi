@@ -77,6 +77,8 @@ pub(crate) struct Pour {
     layer: LayerId,
     /// The layer's pixels as the pour began.
     before: Vec<u8>,
+    /// Canvas seed pixel last measured from.
+    seed: (u32, u32),
     /// The area measured from the point; none while the point is off the canvas.
     flood: Option<Flood>,
     /// The reference layer's pixels when measured on it, so poured over this one.
@@ -169,8 +171,25 @@ impl Pour {
     /// The area measured again from canvas point `seed`, on the reference layer or the layer as
     /// it was.
     fn measure(&mut self, width: u32, height: u32, seed: (u32, u32)) {
+        self.seed = seed;
         let sample = self.elsewhere.as_deref().unwrap_or(&self.before);
         self.flood = Flood::new(width, height, sample, seed);
+    }
+
+    /// Restores the last preview region back to its pre-pour pixels so composite boundary reads
+    /// never include an uncommitted fill preview.
+    fn restore_shown(&mut self, width: u32, canvas: Option<&mut sumi_gpu::Canvas>) {
+        if let (Some([x, y, w, h]), Some(canvas)) = (self.shown_region.take(), canvas) {
+            let (ux, uy, uw, uh, stride) = (x as usize, y as usize, w as usize, h as usize, width as usize);
+            let mut out = Vec::with_capacity(uw * uh * 4);
+            for r in uy..uy + uh {
+                out.extend_from_slice(
+                    self.before.get((r * stride + ux) * 4..(r * stride + ux + uw) * 4).unwrap_or(&[]),
+                );
+            }
+            canvas.put_layer_region(self.layer, x, y, w, h, out);
+        }
+        self.shown_mask = None;
     }
 
     /// The point moved to `seed`: true if the pour stays as it is, the new point being of the
@@ -186,6 +205,7 @@ impl Pour {
             && colour == Some(flood.colour)
             && flood.reseed(seed)
         {
+            self.seed = seed;
             return true;
         }
         self.measure(width, height, seed);
@@ -346,6 +366,20 @@ fn seed_at(st: &crate::State, x: f32, y: f32) -> Option<(u32, u32)> {
     st.window_texel(x, y)
 }
 
+fn sample_elsewhere(st: &mut State, current: LayerId, source: PourSource) -> Option<Vec<u8>> {
+    if st.hooks.as_ref().is_some_and(|hooks| hooks.fill_all_layers()) {
+        st.composite_pixels()
+    } else {
+        match source {
+            PourSource::AllLayers => st.composite_pixels(),
+            PourSource::ActiveOnly => None,
+            PourSource::ActiveOrReference => {
+                st.doc.reference().filter(|&r| r != current).and_then(|r| st.layer_pixels(r))
+            }
+        }
+    }
+}
+
 impl CanvasSession {
     /// Current flood-fill options (`expand_px`, `close_gap_px`, `source`).
     pub fn pour_options(&self) -> PourOptions {
@@ -362,10 +396,29 @@ impl CanvasSession {
             return;
         }
         st.pour_options = options;
-        let w = st.doc.width();
-        if let Some(pour) = st.pour.as_mut().filter(|p| p.finishing.is_none()) {
-            pour.options = options;
-            pour.show(w, st.canvas.as_mut(), false);
+        let (w, h) = (st.doc.width(), st.doc.height());
+        let active_open = st
+            .pour
+            .as_ref()
+            .filter(|p| p.finishing.is_none())
+            .map(|p| (p.options.source != options.source, p.layer, p.seed));
+        if let Some((source_changed, layer, seed)) = active_open {
+            let elsewhere = if source_changed {
+                if let Some(pour) = st.pour.as_mut() {
+                    pour.restore_shown(w, st.canvas.as_mut());
+                }
+                Some(sample_elsewhere(st, layer, options.source))
+            } else {
+                None
+            };
+            if let Some(pour) = st.pour.as_mut().filter(|p| p.finishing.is_none()) {
+                pour.options = options;
+                if let Some(elsewhere) = elsewhere {
+                    pour.elsewhere = elsewhere;
+                    pour.measure(w, h, seed);
+                }
+                pour.show(w, st.canvas.as_mut(), false);
+            }
             self.shared.frame(st);
         }
     }
@@ -504,20 +557,11 @@ impl CanvasSession {
         let Some(before) = st.current_pixels() else { return false };
         let within = st.reach_selection();
         // measured on every layer seen while a plugin says so, else per user source preference.
-        let elsewhere = if st.hooks.as_ref().is_some_and(|hooks| hooks.fill_all_layers()) {
-            st.composite_pixels()
-        } else {
-            match st.pour_options.source {
-                PourSource::AllLayers => st.composite_pixels(),
-                PourSource::ActiveOnly => None,
-                PourSource::ActiveOrReference => {
-                    st.doc.reference().filter(|&r| r != current).and_then(|r| st.layer_pixels(r))
-                }
-            }
-        };
+        let elsewhere = sample_elsewhere(st, current, st.pour_options.source);
         let mut pour = Pour {
             layer: current,
             before,
+            seed,
             flood: None,
             elsewhere,
             colour: [r, g, b].map(unit),
@@ -608,6 +652,7 @@ pub(crate) mod tests {
             st.pour = Some(Pour {
                 layer: LayerId(1),
                 before: Vec::new(),
+                seed: (0, 0),
                 flood: None,
                 elsewhere: None,
                 colour: [0.0; 3],
@@ -654,6 +699,31 @@ pub(crate) mod tests {
         assert_eq!(out_px[(4 * 32 + 4) * 4 + 3], 255);
         assert_eq!(out_px[(4 * 32 + 4) * 4], 255);
         assert!(out_px[(4 * 32 + 4) * 4 + 1] < 100);
+        assert_eq!(&out_px[(24 * 32 + 4) * 4..(24 * 32 + 4) * 4 + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn switching_source_on_open_pour_remeasures_clean_boundaries() {
+        let Some(s) = crate::tests::session(32, 32) else { return };
+        let fill_layer = s.shared.lock().doc.current();
+        let line_id = s.add_layer();
+        let mut px = vec![0u8; 32 * 32 * 4];
+        for x in 0..32u32 {
+            let i = ((16 * 32 + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        if let Some(canvas) = s.shared.lock().canvas.as_mut() {
+            canvas.put_layer_region(LayerId(line_id), 0, 0, 32, 32, px);
+        }
+        assert!(s.select_layer(fill_layer.0));
+        s.set_pour_options(PourOptions { expand_px: 0, close_gap_px: 0, source: PourSource::ActiveOnly });
+        assert!(s.pour_begin(4.0, 4.0, 1.0, 0.1, 0.1, 0.4));
+        // Switch boundary source while the pour is still open: should re-measure across all layers
+        // and retract the fill from below the wall.
+        s.set_pour_options(PourOptions { expand_px: 0, close_gap_px: 0, source: PourSource::AllLayers });
+        s.pour_end(true, Some("Bucket".to_owned()));
+        let out_px = s.shared.lock().layer_pixels(fill_layer).unwrap();
+        assert_eq!(out_px[(4 * 32 + 4) * 4 + 3], 255);
         assert_eq!(&out_px[(24 * 32 + 4) * 4..(24 * 32 + 4) * 4 + 4], &[0, 0, 0, 0]);
     }
 

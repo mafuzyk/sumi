@@ -327,8 +327,8 @@ pub enum Asked {
     ShareAnimated(GalleryArtwork, Animated),
     /// The artwork lifted and dragged out of the window: handed to the system as a file.
     DragOut(GalleryArtwork),
-    /// A crash-recovery snapshot chosen from the Gallery banner.
-    OpenRecovery(std::path::PathBuf),
+    /// A crash-recovery snapshot chosen from the Gallery banner: `(session_id, path)`.
+    OpenRecovery(u64, std::path::PathBuf),
 }
 
 /// Share's formats (`size`, arrow left out) beside a swiped artwork's Share `pill`, pointing at it:
@@ -516,6 +516,10 @@ pub struct Gallery {
     search_focus_ask: bool,
     sort_order: GallerySort,
     context_menu: Option<(ContextTarget, Pos2)>,
+    /// Disk mutations (delete, stack, move, gallery recovery) that require reconciling open tabs.
+    pub dirty_tabs: bool,
+    /// Artwork renames performed in the Gallery: `(dir, new_name)` to sync open tab sessions.
+    pub renamed_artworks: Vec<(String, String)>,
 }
 
 /// A stack just left: its folder and name, its artworks and where each was, and since when.
@@ -656,6 +660,8 @@ impl Gallery {
             search_focus_ask: false,
             sort_order: GallerySort::default(),
             context_menu: None,
+            dirty_tabs: false,
+            renamed_artworks: Vec::new(),
         }
     }
 
@@ -1478,10 +1484,12 @@ impl Gallery {
             Some(crate::alert::Answer::Action) => {
                 if let Some(dir) = self.deleting.take() {
                     self.store.delete(dir);
+                    self.dirty_tabs = true;
                     self.refresh();
                 } else {
                     for dir in std::mem::take(&mut self.picked) {
                         self.store.delete(dir);
+                        self.dirty_tabs = true;
                     }
                     self.end_selecting();
                 }
@@ -1536,7 +1544,7 @@ impl Gallery {
         let discard = Rect::from_min_size(pos2(rect.right() - 10.0 - 68.0, rect.center().y - 13.0), vec2(68.0, 26.0));
         let open = Rect::from_min_size(pos2(discard.left() - 8.0 - 60.0, rect.center().y - 13.0), vec2(60.0, 26.0));
         let open_resp = ui
-            .interact(open, ui.scope_id().with("recovery open"), Sense::click())
+            .interact(open, ui.scope_id().with(("recovery open", entry.identity.session_id)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         painter.rect_filled(open, 5.0, argb(START_ACCENT));
         text(
@@ -1549,7 +1557,7 @@ impl Gallery {
             argb(crate::look::pc::ACCENT_INK),
         );
         let disc_resp = ui
-            .interact(discard, ui.scope_id().with("recovery discard"), Sense::click())
+            .interact(discard, ui.scope_id().with(("recovery discard", entry.identity.session_id)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         painter.rect_filled(
             discard,
@@ -1563,7 +1571,7 @@ impl Gallery {
             return None;
         }
         if open_resp.clicked() {
-            return Some(Asked::OpenRecovery(entry.path));
+            return Some(Asked::OpenRecovery(entry.identity.session_id, entry.path));
         }
         None
     }
@@ -1603,6 +1611,7 @@ impl Gallery {
             SelectAction::Stack => {
                 let dirs = self.picked_artworks().into_iter().map(|a| a.dir).collect();
                 self.store.stack(dirs);
+                self.dirty_tabs = true;
                 self.end_selecting();
             }
             SelectAction::Preview => {
@@ -1852,7 +1861,10 @@ impl Gallery {
             self.rename_fading = Some((a.clone(), kept.clone(), Instant::now()));
             match self.renaming_stack.take() {
                 Some(stack) => self.store.rename_stack(stack, kept),
-                None => self.store.rename(a.dir, kept),
+                None => {
+                    self.renamed_artworks.push((a.dir.clone(), kept.clone()));
+                    self.store.rename(a.dir, kept);
+                }
             }
             self.refresh();
         } else {
@@ -1916,6 +1928,7 @@ impl Gallery {
             let tapped = ui.interact(recovery, ui.scope_id().with("about recovery"), Sense::click()).clicked();
             if tapped && !crate::files::still_writing() {
                 self.store.recover_lost_artworks();
+                self.dirty_tabs = true;
                 self.refresh();
                 close = true;
             }
@@ -2817,9 +2830,13 @@ impl Gallery {
         self.lifted = None;
         if self.stack.is_some() && pointer.is_some_and(|p| self.back.contains(p)) {
             self.store.move_entry(dir, 0, Some(self.store.root()));
+            self.dirty_tabs = true;
         } else {
             match target {
-                Some((Some(onto), _)) => self.store.put_onto(dir, onto),
+                Some((Some(onto), _)) => {
+                    self.store.put_onto(dir, onto);
+                    self.dirty_tabs = true;
+                }
                 Some((None, slot)) => {
                     let at = entries.iter().position(|e| entry_dir(e) == dir).unwrap_or(slot);
                     let to = if slot > at { slot - 1 } else { slot };

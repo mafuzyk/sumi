@@ -424,6 +424,9 @@ impl ColourDrop {
                         .clicked()
                     {
                         self.threshold = (self.threshold - 0.05).clamp(0.0, 1.0);
+                        session.pour_threshold(self.threshold);
+                        let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
+                        session.set_touch_filling(Some(Fill { r, g, b, threshold: self.threshold }));
                     }
                     let t_drag = ui
                         .interact(t_mid, ui.scope_id().with("bucket thresh drag"), Sense::drag())
@@ -431,6 +434,9 @@ impl ColourDrop {
                         .on_hover_text("Drag left/right to adjust flood tolerance");
                     if t_drag.dragged() {
                         self.threshold = (self.threshold + t_drag.drag_delta().x / 180.0).clamp(0.0, 1.0);
+                        session.pour_threshold(self.threshold);
+                        let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
+                        session.set_touch_filling(Some(Fill { r, g, b, threshold: self.threshold }));
                     }
                     if ui
                         .interact(t_plus, ui.scope_id().with("bucket thresh plus"), Sense::click())
@@ -438,6 +444,9 @@ impl ColourDrop {
                         .clicked()
                     {
                         self.threshold = (self.threshold + 0.05).clamp(0.0, 1.0);
+                        session.pour_threshold(self.threshold);
+                        let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
+                        session.set_touch_filling(Some(Fill { r, g, b, threshold: self.threshold }));
                     }
                     x += 124.0 + 6.0;
 
