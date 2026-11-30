@@ -114,11 +114,18 @@ cargo test --workspace
 </div>
 
 <details>
-<summary>More workspace views: Adjustments &amp; Warp/Distort transform</summary>
+<summary>More workspace views: Gallery Start Deck, Adjustments &amp; Warp/Distort transform</summary>
 
 <div align="center">
 
 <table>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/gallery.jpg" width="900" alt="Sumi desktop Gallery and Start Deck featuring Vent artwork by mafuzyk" />
+      <br />
+      <sub><b>Gallery, search, Start Deck &amp; Studio templates</b> — <em>Vent</em> artwork &copy; <a href="https://github.com/mafuzyk">mafuzyk</a> (all rights reserved)</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/adjust.jpg" width="440" alt="Non-destructive Hue, Saturation, and Brightness adjustment bar over dusk landscape" />
