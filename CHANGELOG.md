@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.3] - 2026-11-29
+
+### Added
+
+- Added native `ColorDodgeGlow` and `AddGlow` blend modes across the engine and GPU shaders.
+- Added Inkstone / Washi mineral theme palette, docked HSV colour triangle, multi-document tabs, automatic crash-recovery snapshots with Gallery banner, and Comic & Manga tools (speech balloons, divided panel frames, screentones).
+- Added desktop Tool Rail, stacked Studio Dock (`Colour`, `Brushes`, `Navigator`, `Comic`), ibisPaint-style Lasso Fill, and configurable MP4 time-lapse export speeds.
+- Added ibisPaint-style Brush Creator with procedural tips and portable `sumi-brush:v1:` / `.sumibrush` community recipes.
+- Added desktop Gallery right-click context menus, instant header search (`Ctrl+F`), sort modes (`Recent`, `A–Z`, `Size`), and Start Deck Studio templates (`Manga B4`, `Webtoon`, `Sticker α`).
+- Added CSP/ibisPaint-style Bucket Fill controls (`Thresh`, `Expand`/`Shrink`, `Close Gap`, and `Src`: Reference / All Layers / Active Layer) plus docked Brushes tab and mineral-themed Settings.
+- Added CLIP STUDIO PAINT palette import (`.cls` / `.pcs`).
+
+### Changed
+
+- Made `.clip` and `.kra` import-only (saving/exporting uses native `.sumi` and standard interchange formats) with improved migration diagnostics.
+
+### Fixed
+
+- Fixed Wayland UI freezes and crashes (`SIGABRT`) when exporting PNG/JPEG/PSD/PDF/TIFF or saving `.sumi` packages by moving time-lapse packaging off the main thread, gating it to `.sumi` packages, and draining `ffmpeg` stderr concurrently to avoid pipe deadlocks.
+- Fixed multi-tab `Save As` attribution across tab switches and Gallery views, reconciled open tabs when artworks are deleted/stacked/renamed in the Gallery, and restored `autosave`/`tracking` on partial `close_all_tabs` failures.
+- Fixed Brush Creator `Copy Recipe` clipboard persistence on Linux Wayland/X11, Gallery `LayersPdf` multi-page export, Crash Recovery snapshot cleanup after reopening, live `Pour` source/threshold re-measurement, `Ctrl+S` sync to external `.sumi` paths after `Save As`, and collision-free atomic `write_whole` staging.
+
+### Platforms
+
+- Linux x86_64: AppImage, Debian package, portable tarball, and AUR (`sumi-bin`).
+- Windows x64 and ARM64: MSI installer and portable ZIP (availability depends on CI results).
+- Nix: `github:mafuzyk/sumi/v0.1.3`.
+- No macOS package in this release.
+
 ## [0.1.2] - 2026-11-21
 
 ### Fixed
@@ -43,6 +72,7 @@
 
 - Initial public desktop release for Linux and Windows, with drawing, layers, gallery, import/export, animation, time-lapse, plugins and 3D painting.
 
+[0.1.3]: https://github.com/mafuzyk/sumi/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/mafuzyk/sumi/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/mafuzyk/sumi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mafuzyk/sumi/releases/tag/v0.1.0

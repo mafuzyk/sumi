@@ -22,12 +22,12 @@
 
 <img src="docs/images/canvas.jpg" width="900" alt="Dusk painted in Sumi: sunset sky from indigo to gold, soft sun glow, birds, dark hills and pines" />
 
-<p><em><em>Dusk</em>, painted from a blank canvas in an earlier tablet build of Sumi (historical interface capture; v0.1.2 targets desktop). Recorded in <a href="docs/images/demo.webp">demo.webp</a>.</em></p>
+<p><em><em>Dusk</em>, painted from a blank canvas in an earlier tablet build of Sumi (historical interface capture; v0.1.3 targets desktop). Recorded in <a href="docs/images/demo.webp">demo.webp</a>.</em></p>
 
 </div>
 
 > [!NOTE]
-> **`0.1.2` is the current desktop alpha** for Linux and Windows ([`CHANGELOG.md`](CHANGELOG.md)). macOS has source support without published packages yet. Artwork files saved before the Sumi rename (`.procraft`) continue to open via [`crates/core/src/legacy.rs`](crates/core/src/legacy.rs).
+> **`0.1.3` is the current desktop alpha** for Linux and Windows ([`CHANGELOG.md`](CHANGELOG.md)). macOS has source support without published packages yet. Artwork files saved before the Sumi rename (`.procraft`) continue to open via [`crates/core/src/legacy.rs`](crates/core/src/legacy.rs).
 
 ---
 
@@ -47,7 +47,7 @@ Prebuilt installers and portable archives are published on [Releases](https://gi
 - **Windows (`x64` & `arm64`):** `.msi` installer and portable `.zip`
 
 <details>
-<summary>Runtime dependencies, building from source, packaging scripts &amp; 0.1.2 highlights</summary>
+<summary>Runtime dependencies, building from source, packaging scripts &amp; 0.1.3 highlights</summary>
 
 ### System media & audio tools
 
@@ -71,10 +71,10 @@ cargo test --workspace
 - **Linux:** `packaging/linux/package.sh` (`nfpm` for `.deb`, `appimagetool` for `.AppImage`)
 - **AUR:** [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)
 
-### What improved in `v0.1.2`
+### What improved in `v0.1.3`
 
-- Portal-free in-window file and folder choosers on Linux across imports, exports, brush sources, fonts, plugins, and gallery sharing, with safe filename/extension overwrite confirmation.
-- Wall-clock `1×` (30 fps) and multi-speed time-lapse replay without redraw drift.
+- Inkstone/Washi mineral themes, Tool Rail, docked HSV triangle + Brushes + Comic/Manga tools, multi-document tabs, and automatic crash recovery.
+- ibisPaint-style Lasso Fill, Brush Creator with procedural tips and `sumi-brush:v1:` recipes, and CSP/ibis Bucket Fill (`Gap`, `Expand`, `Src`), plus non-blocking export & multi-tab fixes.
 
 </details>
 
@@ -170,7 +170,7 @@ The workspace enforces `#![deny(unsafe_code)]` (`unsafe_code = "deny"`) alongsid
 
 ## Documentation
 
-- [`CHANGELOG.md`](CHANGELOG.md) — desktop release notes (`0.1.0` – `0.1.2`)
+- [`CHANGELOG.md`](CHANGELOG.md) — desktop release notes (`0.1.0` – `0.1.3`)
 - [`docs/plugins.md`](docs/plugins.md) — `.sumi-plugin` specification, filter hooks, and examples in [`plugins/`](plugins/)
 - [`docs/icons/STYLE_GUIDE.md`](docs/icons/STYLE_GUIDE.md) — icon grid and stroke rules
 - [`ATTRIBUTION.md`](ATTRIBUTION.md) — asset authors, test fixtures, and upstream credits
