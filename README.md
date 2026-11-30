@@ -20,9 +20,9 @@
   <a href="LICENSE-GPL-3.0"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-7ea4b3?style=flat-square&labelColor=09202d" alt="License" /></a>
 </p>
 
-<img src="docs/images/canvas.jpg" width="900" alt="Dusk painted in Sumi: sunset sky from indigo to gold, soft sun glow, birds, dark hills and pines" />
+<img src="docs/images/desktop-showcase.jpg" width="900" alt="Vent — original character sketches painted in Sumi desktop (v0.1.3) by mafuzyk" />
 
-<p><em><em>Dusk</em>, painted from a blank canvas in an earlier tablet build of Sumi (historical interface capture; v0.1.3 targets desktop). Recorded in <a href="docs/images/demo.webp">demo.webp</a>.</em></p>
+<p><em><em>Vent</em>, original artwork painted in Sumi desktop (v0.1.3) by <a href="https://github.com/mafuzyk">mafuzyk</a>. Artwork &copy; mafuzyk — all rights reserved; this artwork belongs exclusively to mafuzyk and is not covered by the repository's code license.</em></p>
 
 </div>
 
