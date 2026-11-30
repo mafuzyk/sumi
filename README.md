@@ -87,45 +87,40 @@ cargo test --workspace
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/brushes.jpg" width="440" alt="Sumi Brush Library with live stroke previews across sketching, inking, painting, and texture categories" />
+      <img src="docs/images/studio-creator.jpg" width="440" alt="Brush Studio Creator with base templates, procedural tip builder, and live drawing pad" />
       <br />
-      <sub><b>Brush library &amp; categories</b></sub>
+      <sub><b>Brush Studio Creator &amp; live Drawing Pad</b></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/studio.jpg" width="440" alt="Brush Studio with stroke path, stabilization, taper, shape, grain, wet mix, dynamics, and drawing pad" />
+      <img src="docs/images/timelapse-replay.jpg" width="440" alt="Sumi Time-lapse Replay showing 1x to 16x speed toggles and seek scrubber over Vent" />
       <br />
-      <sub><b>Brush Studio &amp; live test pad</b></sub>
+      <sub><b>Time-lapse Replay (<code>1×</code>–<code>16×</code> speeds &amp; seeking)</b></sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/layers.jpg" width="440" alt="Layers panel showing blend modes, thumbnails, alpha visibility toggles, and background color" />
+      <img src="docs/images/gallery.jpg" width="440" alt="Sumi desktop Gallery with Start Deck presets, Studio templates, and artwork search" />
       <br />
-      <sub><b>Layers, thumbnails &amp; 27 blend modes</b></sub>
+      <sub><b>Gallery, Search &amp; Start Deck templates</b></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/colour.jpg" width="440" alt="Colour panel featuring colour wheel disc, classic, harmony, value pickers, and palettes" />
+      <img src="docs/images/new-canvas.jpg" width="440" alt="Sumi New Canvas presets showing sRGB, Display P3, and CMYK options" />
       <br />
-      <sub><b>Disc, classic, harmony, value &amp; palettes</b></sub>
+      <sub><b>Canvas presets (<code>sRGB</code>, <code>Display P3</code>, <code>CMYK</code>)</b></sub>
     </td>
   </tr>
 </table>
 
+<sub>All <em>Vent</em> artwork shown in desktop screenshots belongs exclusively to <a href="https://github.com/mafuzyk">mafuzyk</a> (&copy; mafuzyk — all rights reserved; excluded from the repository's code license).</sub>
+
 </div>
 
 <details>
-<summary>More workspace views: Gallery Start Deck, Adjustments &amp; Warp/Distort transform</summary>
+<summary>More workspace views: Adjustments &amp; Warp/Distort transform</summary>
 
 <div align="center">
 
 <table>
-  <tr>
-    <td align="center" colspan="2">
-      <img src="docs/images/gallery.jpg" width="900" alt="Sumi desktop Gallery and Start Deck featuring Vent artwork by mafuzyk" />
-      <br />
-      <sub><b>Gallery, search, Start Deck &amp; Studio templates</b> — <em>Vent</em> artwork &copy; <a href="https://github.com/mafuzyk">mafuzyk</a> (all rights reserved)</sub>
-    </td>
-  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/adjust.jpg" width="440" alt="Non-destructive Hue, Saturation, and Brightness adjustment bar over dusk landscape" />
