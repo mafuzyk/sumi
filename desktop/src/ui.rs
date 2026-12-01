@@ -300,6 +300,8 @@ pub struct Interface {
     crop: crate::crop::Crop,
     /// The drawing guide's editor.
     guide_editor: crate::guide_editor::GuideEditor,
+    /// Interactive Geometric Shape tool.
+    shape_tool: crate::shape_tool::ShapeTool,
     /// The artwork's folder in the gallery.
     pub artwork_dir: Option<String>,
     quick_menu: crate::quick_menu::QuickMenu,
@@ -427,6 +429,7 @@ impl Default for Interface {
             insert_picker: None,
             crop: crate::crop::Crop::default(),
             guide_editor: crate::guide_editor::GuideEditor::default(),
+            shape_tool: crate::shape_tool::ShapeTool::default(),
             artwork_dir: None,
             quick_menu: crate::quick_menu::QuickMenu::default(),
             pen_picking: false,
@@ -725,7 +728,7 @@ impl Interface {
     /// paint or fire a tap/hold action wait; the real settings return afterwards (no disk write).
     fn effective_touch_settings(&self) -> sumi_core::TouchSettings {
         let mut settings = self.gestures.touch_settings(self.prefs.rapid_undo_ms());
-        if self.selection.polyline_armed() {
+        if self.selection.polyline_armed() || self.shape_tool.blocks_canvas_strokes() {
             settings.finger_paint = false;
             settings.touch = None;
             settings.hold = None;
@@ -1153,8 +1156,13 @@ impl Interface {
             self.tap_modify(&ctx, session);
         }
         if let Some(rail) = self.tool_rail_rect {
+            let adj_shown = session.adjustment_shown();
+            let blur_brush_active =
+                adj_shown.adjustment == Some(sumi_core::Adjustment::GaussianBlur) && adj_shown.pencil;
             let rail_state = crate::tool_rail::RailState {
                 tool: info.tool,
+                blur_brush: blur_brush_active,
+                shape_tool: self.shape_tool.on,
                 bucket: self.drop.filling(),
                 lasso: self.selection.active_lasso(),
                 select_kind: self.selection.active_kind(),
@@ -1184,6 +1192,25 @@ impl Interface {
                             self.open = None;
                         }
                     }
+                    RailTool::BlurBrush => {
+                        if blur_brush_active {
+                            self.end_adjustment(session, true);
+                        } else {
+                            self.start_adjustment(session, sumi_core::Adjustment::GaussianBlur);
+                            if session.adjustment_shown().adjustment == Some(sumi_core::Adjustment::GaussianBlur) {
+                                session.adjustment_pencil(true);
+                            }
+                        }
+                    }
+                    RailTool::Shape => {
+                        if self.shape_tool.on {
+                            self.shape_tool.close(session, true);
+                        } else {
+                            self.switch_modes(session, ModeButton::Tool);
+                            self.open = None;
+                            self.shape_tool.open();
+                        }
+                    }
                     RailTool::Bucket => {
                         if self.drop.filling() {
                             self.drop.end_filling();
@@ -1202,6 +1229,15 @@ impl Interface {
                             self.selection.open_lasso_action(session, sumi_core::LassoAction::Fill);
                         }
                     }
+                    RailTool::SurroundingFill => {
+                        if self.selection.active_lasso() == Some(sumi_core::LassoAction::SurroundingFill) {
+                            self.selection.close(session);
+                        } else {
+                            self.switch_modes(session, ModeButton::Selection);
+                            self.open = None;
+                            self.selection.open_lasso_action(session, sumi_core::LassoAction::SurroundingFill);
+                        }
+                    }
                     RailTool::LassoErase => {
                         if self.selection.active_lasso() == Some(sumi_core::LassoAction::Erase) {
                             self.selection.close(session);
@@ -1209,6 +1245,15 @@ impl Interface {
                             self.switch_modes(session, ModeButton::Selection);
                             self.open = None;
                             self.selection.open_lasso_action(session, sumi_core::LassoAction::Erase);
+                        }
+                    }
+                    RailTool::SurroundingErase => {
+                        if self.selection.active_lasso() == Some(sumi_core::LassoAction::SurroundingErase) {
+                            self.selection.close(session);
+                        } else {
+                            self.switch_modes(session, ModeButton::Selection);
+                            self.open = None;
+                            self.selection.open_lasso_action(session, sumi_core::LassoAction::SurroundingErase);
                         }
                     }
                     RailTool::MagicWand => {
@@ -1539,10 +1584,12 @@ impl Interface {
             self.prefs.selection_x_ray = on;
             self.prefs.keep();
         }
+        self.shape_tool.pointer_suppressed = input.polyline_gesture;
+        let _ = self.shape_tool.show(&ctx, &mut self.look, session, pc::BAR_HEIGHT, self.colours.rgb());
         if input.polyline_gesture && input.idle() {
             input.polyline_gesture = false;
         }
-        input.polyline = self.selection.polyline_armed();
+        input.polyline = self.selection.polyline_armed() || self.shape_tool.blocks_canvas_strokes();
         if let Some(asked) = self.adjustments.show(
             &ctx,
             &mut self.look,
@@ -3097,6 +3144,9 @@ impl Interface {
     /// core says; true if it goes on to do what it does.
     fn switch_modes(&mut self, session: &CanvasSession, button: ModeButton) -> bool {
         let ModeSwitch { end, goes_on } = mode_switch(button, self.open_modes(session));
+        if self.shape_tool.on {
+            self.shape_tool.close(session, true);
+        }
         if end.quickshape {
             session.quickshape_done();
             self.overlays.shape = None;

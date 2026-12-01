@@ -352,7 +352,8 @@ impl ColourFlood {
     /// The pixels joined to the seed whose colour is within `threshold` (0..1) of the seed's.
     pub fn mask(&self, threshold: f32) -> Mask {
         // the differences added up, at most this
-        let cut = (threshold.clamp(0.0, 1.0) * 2.0 * 255.0).floor() as u16;
+        let threshold = if threshold.is_finite() { threshold.clamp(0.0, 1.0) } else { 0.0 };
+        let cut = (threshold * 2.0 * 255.0).floor() as u16;
         match self.reach.get() {
             Some(reach) => {
                 let mut m = Mask::empty(self.width, self.height);
@@ -368,6 +369,21 @@ impl ColourFlood {
                 .by_scanlines(cut, crate::fill::flood_here_most(self.apart.len()))
                 .unwrap_or_else(|| self.by_runs(cut)),
         }
+    }
+
+    /// Global (non-contiguous) colour-range selection: every pixel on the canvas whose colour is
+    /// within `threshold` (0..1) of the seed pixel's colour, regardless of connectivity.
+    pub fn mask_global(&self, threshold: f32) -> Mask {
+        let threshold = if threshold.is_finite() { threshold.clamp(0.0, 1.0) } else { 0.0 };
+        let cut = (threshold * 2.0 * 255.0).floor() as u16;
+        let mut m = Mask::empty(self.width, self.height);
+        let w = self.width as usize;
+        by_bands(&mut m.data, w, |first, rows| {
+            for (v, &d) in rows.iter_mut().zip(self.apart.iter().skip(first * w)) {
+                *v = if d <= cut { 255 } else { 0 };
+            }
+        });
+        m
     }
 
     /// [`ColourFlood::mask`] by a flood on this thread: scanlines from the seed, each span selected
@@ -1561,5 +1577,28 @@ mod tests {
         assert_eq!(trimmed.rect, IRect::new(x as i32, y as i32, (x + lw) as i32, (y + lh) as i32));
         assert_eq!(trimmed.coverage, legacy_part);
         assert!(trimmed.coverage.len() < patch.coverage.len(), "the tiny ROI is kept");
+    }
+
+    #[test]
+    fn colour_flood_global_selects_disconnected_matching_islands() {
+        let (w, h) = (16u32, 8u32);
+        let mut px = [0u8, 0, 0, 255].repeat((w * h) as usize);
+        // Two disconnected red islands separated by black.
+        for x in 1..4usize {
+            let i = (4 * w as usize + x) * 4;
+            px[i..i + 4].copy_from_slice(&[220, 20, 20, 255]);
+        }
+        for x in 11..14usize {
+            let i = (4 * w as usize + x) * 4;
+            px[i..i + 4].copy_from_slice(&[220, 20, 20, 255]);
+        }
+        let flood = ColourFlood::new(w, h, &px, (2, 4)).unwrap();
+        let contiguous = flood.mask(0.05);
+        let global = flood.mask_global(0.05);
+        assert_eq!(contiguous.data[4 * 16 + 2], 255);
+        assert_eq!(contiguous.data[4 * 16 + 12], 0, "contiguous flood stops at barrier");
+        assert_eq!(global.data[4 * 16 + 2], 255);
+        assert_eq!(global.data[4 * 16 + 12], 255, "global colour range selects both islands");
+        assert_eq!(global.data[0], 0, "unrelated black pixel stays unselected");
     }
 }

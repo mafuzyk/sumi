@@ -848,6 +848,312 @@ fn recolour(p: f32, s: f32, f: f32) -> f32 {
     }
 }
 
+/// Surrounding Fill / Surrounding Erase: restricts lineart analysis strictly to the bounding box
+/// of `enclosure` (a user-drawn polygon in canvas pixels) and returns a [`MaskPatch`] covering only
+/// closed interior regions completely bounded by lineart inside the enclosure.
+///
+/// Open lineart that leaks out to the enclosure perimeter is excluded. Supports anti-aliased lines,
+/// transparent or opaque backgrounds, `close_gap_px`, and `expand_px` without scanning pixels
+/// outside the enclosure's bounding box.
+pub fn surrounding_mask(
+    width: u32,
+    height: u32,
+    sample_rgba: &[u8],
+    enclosure: &[crate::geom::Vec2],
+    threshold: f32,
+    close_gap_px: u8,
+    expand_px: i8,
+) -> Option<crate::selection::MaskPatch> {
+    surrounding_mask_with_islands(width, height, sample_rgba, enclosure, threshold, close_gap_px, expand_px, false)
+}
+
+/// Like [`surrounding_mask`], optionally also capturing painted islands strictly contained inside
+/// `enclosure` (not touching the enclosure perimeter) when `include_solid_islands` is `true`
+/// (used by single-layer Surrounding Erase).
+#[allow(clippy::too_many_arguments)]
+pub fn surrounding_mask_with_islands(
+    width: u32,
+    height: u32,
+    sample_rgba: &[u8],
+    enclosure: &[crate::geom::Vec2],
+    threshold: f32,
+    close_gap_px: u8,
+    expand_px: i8,
+    include_solid_islands: bool,
+) -> Option<crate::selection::MaskPatch> {
+    let count = (width as usize).checked_mul(height as usize)?;
+    if sample_rgba.len() < count.checked_mul(4)? {
+        return None;
+    }
+    let patch = Mask::polygon_patch(width, height, enclosure)?;
+    // Pad ROI by 1 pixel on each side so the exterior flood cleanly wraps around the polygon edge.
+    let pad = i32::from(close_gap_px).max(1) + i32::from(expand_px.unsigned_abs());
+    let roi = crate::geom::IRect::new(
+        (patch.rect.x0 - pad).max(0),
+        (patch.rect.y0 - pad).max(0),
+        (patch.rect.x1 + pad).min(width as i32),
+        (patch.rect.y1 + pad).min(height as i32),
+    );
+    let rw = roi.width() as usize;
+    let rh = roi.height() as usize;
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    let roi_len = rw.checked_mul(rh)?;
+
+    // Place the rasterized enclosure mask inside `roi`.
+    let mut inside = vec![false; roi_len];
+    let pw = patch.rect.width() as usize;
+    let ph = patch.rect.height() as usize;
+    let ox = (patch.rect.x0 - roi.x0) as usize;
+    let oy = (patch.rect.y0 - roi.y0) as usize;
+    for py in 0..ph {
+        for px in 0..pw {
+            if patch.coverage.get(py * pw + px).copied().unwrap_or(0) >= 128
+                && let Some(slot) = inside.get_mut((oy + py) * rw + (ox + px))
+            {
+                *slot = true;
+            }
+        }
+    }
+
+    // Extract RGBA pixels strictly within `roi`.
+    let stride = width as usize;
+    let mut roi_rgba = vec![0u8; roi_len * 4];
+    for ry in 0..rh {
+        let src_row = (roi.y0 as usize + ry) * stride + roi.x0 as usize;
+        let src = sample_rgba.get(src_row * 4..(src_row + rw) * 4)?;
+        let dst = roi_rgba.get_mut(ry * rw * 4..(ry + 1) * rw * 4)?;
+        dst.copy_from_slice(src);
+    }
+
+    // Identify exterior background colour by voting over pixels on the enclosure boundary (quantized
+    // to 5-bit buckets so anti-aliased noise or a line crossing the lasso never skews the mode).
+    let mut buckets: std::collections::HashMap<[u8; 4], (usize, [u8; 4])> = std::collections::HashMap::new();
+    let mut perimeter: Vec<usize> = Vec::new();
+    for ry in 0..rh {
+        for rx in 0..rw {
+            let idx = ry * rw + rx;
+            let is_in = inside.get(idx).copied().unwrap_or(false);
+            let touches_out = !is_in
+                || rx == 0
+                || ry == 0
+                || rx + 1 == rw
+                || ry + 1 == rh
+                || !inside.get(idx - 1).copied().unwrap_or(false)
+                || !inside.get(idx + 1).copied().unwrap_or(false)
+                || !inside.get(idx - rw).copied().unwrap_or(false)
+                || !inside.get(idx + rw).copied().unwrap_or(false);
+            if touches_out {
+                perimeter.push(idx);
+                if let Some(px) = roi_rgba.get(idx * 4..idx * 4 + 4)
+                    && let Ok(c) = <[u8; 4]>::try_from(px)
+                {
+                    let key = [c[0] >> 3, c[1] >> 3, c[2] >> 3, c[3] >> 3];
+                    let entry = buckets.entry(key).or_insert((0, c));
+                    entry.0 += 1;
+                }
+            }
+        }
+    }
+    let bg = buckets.values().max_by_key(|(count, _)| *count).map_or([0, 0, 0, 0], |(_, c)| *c);
+    let cut = farthest(threshold);
+
+    // Raw barrier map: pixels whose colour differs from the exterior background by more than `cut`.
+    let mut raw_barrier = vec![false; roi_len];
+    for (idx, chunk) in roi_rgba.as_chunks::<4>().0.iter().enumerate() {
+        if distance(chunk, &bg) > cut
+            && let Some(b) = raw_barrier.get_mut(idx)
+        {
+            *b = true;
+        }
+    }
+
+    // Optional morphological dilation for closing lineart gaps up to `close_gap_px`.
+    let gap_r = usize::from(close_gap_px).div_ceil(2);
+    let barrier = if gap_r > 0 {
+        let mut h_dil = vec![false; roi_len];
+        for ry in 0..rh {
+            let row_off = ry * rw;
+            for rx in 0..rw {
+                let lo = rx.saturating_sub(gap_r);
+                let hi = (rx + gap_r).min(rw - 1);
+                let hit = raw_barrier.get(row_off + lo..=row_off + hi).is_some_and(|s| s.iter().any(|&v| v));
+                if let Some(d) = h_dil.get_mut(row_off + rx) {
+                    *d = hit;
+                }
+            }
+        }
+        let mut v_dil = vec![false; roi_len];
+        for rx in 0..rw {
+            for ry in 0..rh {
+                let lo = ry.saturating_sub(gap_r);
+                let hi = (ry + gap_r).min(rh - 1);
+                let hit = (lo..=hi).any(|yy| h_dil.get(yy * rw + rx).copied().unwrap_or(false));
+                if let Some(d) = v_dil.get_mut(ry * rw + rx) {
+                    *d = hit;
+                }
+            }
+        }
+        v_dil
+    } else {
+        raw_barrier.clone()
+    };
+
+    // BFS flood from all non-barrier exterior/perimeter pixels.
+    let mut exterior = vec![false; roi_len];
+    let mut queue = std::collections::VecDeque::new();
+    for &idx in &perimeter {
+        if !barrier.get(idx).copied().unwrap_or(true) && !exterior.get(idx).copied().unwrap_or(true) {
+            if let Some(e) = exterior.get_mut(idx) {
+                *e = true;
+            }
+            queue.push_back(idx);
+        }
+    }
+    while let Some(idx) = queue.pop_front() {
+        let rx = idx % rw;
+        let ry = idx / rw;
+        let mut try_push = |nx: usize, ny: usize| {
+            let ni = ny * rw + nx;
+            if !barrier.get(ni).copied().unwrap_or(true) && !exterior.get(ni).copied().unwrap_or(true) {
+                if let Some(e) = exterior.get_mut(ni) {
+                    *e = true;
+                }
+                queue.push_back(ni);
+            }
+        };
+        if rx > 0 {
+            try_push(rx - 1, ry);
+        }
+        if rx + 1 < rw {
+            try_push(rx + 1, ry);
+        }
+        if ry > 0 {
+            try_push(rx, ry - 1);
+        }
+        if ry + 1 < rh {
+            try_push(rx, ry + 1);
+        }
+    }
+
+    // Closed interior = pixels inside the enclosure that are neither exterior nor barrier.
+    let mut out = vec![0u8; roi_len];
+    for idx in 0..roi_len {
+        let is_in = inside.get(idx).copied().unwrap_or(false);
+        let is_ext = exterior.get(idx).copied().unwrap_or(false);
+        let is_bar = barrier.get(idx).copied().unwrap_or(false);
+        if is_in
+            && !is_ext
+            && !is_bar
+            && let Some(slot) = out.get_mut(idx)
+        {
+            *slot = 255;
+        }
+    }
+
+    // For single-layer Surrounding Erase: also capture painted barrier islands strictly enclosed
+    // inside the lasso (any `raw_barrier` component that never touches the enclosure perimeter).
+    if include_solid_islands {
+        let mut touches_edge = vec![false; roi_len];
+        let mut bq = std::collections::VecDeque::new();
+        for &idx in &perimeter {
+            if raw_barrier.get(idx).copied().unwrap_or(false) && !touches_edge.get(idx).copied().unwrap_or(true) {
+                if let Some(t) = touches_edge.get_mut(idx) {
+                    *t = true;
+                }
+                bq.push_back(idx);
+            }
+        }
+        while let Some(idx) = bq.pop_front() {
+            let rx = idx % rw;
+            let ry = idx / rw;
+            let mut try_b = |nx: usize, ny: usize| {
+                let ni = ny * rw + nx;
+                if raw_barrier.get(ni).copied().unwrap_or(false) && !touches_edge.get(ni).copied().unwrap_or(true) {
+                    if let Some(t) = touches_edge.get_mut(ni) {
+                        *t = true;
+                    }
+                    bq.push_back(ni);
+                }
+            };
+            if rx > 0 {
+                try_b(rx - 1, ry);
+            }
+            if rx + 1 < rw {
+                try_b(rx + 1, ry);
+            }
+            if ry > 0 {
+                try_b(rx, ry - 1);
+            }
+            if ry + 1 < rh {
+                try_b(rx, ry + 1);
+            }
+        }
+        for idx in 0..roi_len {
+            if inside.get(idx).copied().unwrap_or(false)
+                && raw_barrier.get(idx).copied().unwrap_or(false)
+                && !touches_edge.get(idx).copied().unwrap_or(true)
+                && let Some(slot) = out.get_mut(idx)
+            {
+                *slot = 255;
+            }
+        }
+    }
+
+    // When `close_gap_px > 0`, recover thin non-barrier interior pixels along the dilated wall
+    // up to `gap_r` steps from the closed interior without crossing into raw barriers.
+    if gap_r > 0 {
+        let mut recover = std::collections::VecDeque::new();
+        for (idx, &v) in out.iter().enumerate() {
+            if v == 255 {
+                recover.push_back((idx, 0usize));
+            }
+        }
+        while let Some((idx, dist)) = recover.pop_front() {
+            if dist >= gap_r {
+                continue;
+            }
+            let rx = idx % rw;
+            let ry = idx / rw;
+            let mut try_rec = |nx: usize, ny: usize| {
+                let ni = ny * rw + nx;
+                if out.get(ni).copied().unwrap_or(255) == 0
+                    && inside.get(ni).copied().unwrap_or(false)
+                    && !raw_barrier.get(ni).copied().unwrap_or(true)
+                    && !exterior.get(ni).copied().unwrap_or(true)
+                {
+                    if let Some(slot) = out.get_mut(ni) {
+                        *slot = 255;
+                    }
+                    recover.push_back((ni, dist + 1));
+                }
+            };
+            if rx > 0 {
+                try_rec(rx - 1, ry);
+            }
+            if rx + 1 < rw {
+                try_rec(rx + 1, ry);
+            }
+            if ry > 0 {
+                try_rec(rx, ry - 1);
+            }
+            if ry + 1 < rh {
+                try_rec(rx, ry + 1);
+            }
+        }
+    }
+
+    let mut mask = Mask { width: roi.width(), height: roi.height(), data: out };
+    if bg[3] == 0 {
+        under_edges(&mut mask, &roi_rgba);
+    }
+    if expand_px != 0 {
+        adjust_mask_area(&mut mask, expand_px);
+    }
+    crate::selection::MaskPatch { rect: roi, coverage: mask.data }.trim()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,5 +1493,67 @@ mod tests {
         assert_eq!(mask.data[4 + 1], 255);
         let v = recolour(1.01, 1.0, 0.5);
         assert!(v.is_finite(), "recolour must never produce NaN: {v}");
+    }
+
+    #[test]
+    fn surrounding_mask_fills_closed_islands_ignores_open_lineart_and_closes_gaps() {
+        use crate::geom::Vec2;
+        let (w, h) = (64u32, 64u32);
+        let mut px = vec![0u8; (w * h * 4) as usize]; // transparent lineart layer
+        let put = |buf: &mut [u8], x: u32, y: u32, a: u8| {
+            let i = ((y * w + x) * 4) as usize;
+            buf[i..i + 4].copy_from_slice(&[0, 0, 0, a]);
+        };
+        // 1. Closed box at x=8..=20, y=8..=20 (with anti-aliased fringe pixel inside).
+        for x in 8..=20 {
+            put(&mut px, x, 8, 255);
+            put(&mut px, x, 20, 255);
+        }
+        for y in 8..=20 {
+            put(&mut px, 8, y, 255);
+            put(&mut px, 20, y, 255);
+        }
+        put(&mut px, 9, 9, 90); // soft AA fringe
+        // 2. Open U-shape at x=28..=40, y=8..=20 (missing right wall -> open).
+        for x in 28..=40 {
+            put(&mut px, x, 8, 255);
+            put(&mut px, x, 20, 255);
+        }
+        for y in 8..=20 {
+            put(&mut px, 28, y, 255);
+        }
+        // 3. Almost-closed box with a 2px gap at x=8..=20, y=32..=44.
+        for x in 8..=20 {
+            put(&mut px, x, 32, 255);
+            put(&mut px, x, 44, 255);
+        }
+        for y in 32..=44 {
+            put(&mut px, 8, y, 255);
+            if y != 38 && y != 39 {
+                put(&mut px, 20, y, 255);
+            }
+        }
+        let enclosure = [Vec2::new(2.0, 2.0), Vec2::new(56.0, 2.0), Vec2::new(56.0, 56.0), Vec2::new(2.0, 56.0)];
+
+        // Without close_gap: only box 1 fills; open U (box 2) and gapped box 3 stay empty.
+        let p0 = surrounding_mask(w, h, &px, &enclosure, 0.2, 0, 0).expect("box 1 fills");
+        let cov = |patch: &crate::selection::MaskPatch, x: i32, y: i32| -> u8 {
+            if x < patch.rect.x0 || y < patch.rect.y0 || x >= patch.rect.x1 || y >= patch.rect.y1 {
+                return 0;
+            }
+            let lx = (x - patch.rect.x0) as usize;
+            let ly = (y - patch.rect.y0) as usize;
+            patch.coverage[ly * patch.rect.width() as usize + lx]
+        };
+        assert_eq!(cov(&p0, 14, 14), 255, "closed box 1 interior fills");
+        assert_eq!(cov(&p0, 34, 14), 0, "open U-shape must NOT fill");
+        assert_eq!(cov(&p0, 14, 38), 0, "2px gapped box stays empty when close_gap=0");
+        assert_eq!(cov(&p0, 4, 4), 0, "exterior space inside lasso must NOT fill");
+
+        // With close_gap=4: both box 1 and box 3 fill; open U-shape still stays empty!
+        let p4 = surrounding_mask(w, h, &px, &enclosure, 0.2, 4, 0).expect("box 1 + box 3 fill");
+        assert_eq!(cov(&p4, 14, 14), 255, "closed box 1 still fills");
+        assert_eq!(cov(&p4, 14, 38), 255, "2px gapped box 3 fills with close_gap=4");
+        assert_eq!(cov(&p4, 34, 14), 0, "wide-open U-shape still stays empty");
     }
 }

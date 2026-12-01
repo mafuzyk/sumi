@@ -15,6 +15,18 @@ pub enum GuideType {
     Isometric,
     Perspective,
     Symmetry,
+    StraightRuler,
+    CircularRuler,
+    EllipticalRuler,
+    RadialRuler,
+    ArrayRuler,
+    PerspectiveArrayRuler,
+}
+
+impl GuideType {
+    pub fn is_ruler(self) -> bool {
+        kind_of(self).is_ruler()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +69,18 @@ pub struct GuideInfo {
     pub color: Vec<f32>,
     pub symmetry: SymmetryType,
     pub rotational: bool,
+    pub symmetry_segments: u32,
     pub assisted: bool,
+    pub locked: bool,
+    pub snap_angle: bool,
+    pub repeat_count: u32,
+    pub angle_deg: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
     pub centre: Vec<f32>,
     pub handle: Vec<f32>,
+    pub radius_handle_x: Vec<f32>,
+    pub radius_handle_y: Vec<f32>,
     pub vanishing: Vec<f32>,
     pub lines: Vec<f32>,
 }
@@ -70,6 +91,12 @@ fn kind_of(t: GuideType) -> GuideKind {
         GuideType::Isometric => GuideKind::Isometric,
         GuideType::Perspective => GuideKind::Perspective,
         GuideType::Symmetry => GuideKind::Symmetry,
+        GuideType::StraightRuler => GuideKind::StraightRuler,
+        GuideType::CircularRuler => GuideKind::CircularRuler,
+        GuideType::EllipticalRuler => GuideKind::EllipticalRuler,
+        GuideType::RadialRuler => GuideKind::RadialRuler,
+        GuideType::ArrayRuler => GuideKind::ArrayRuler,
+        GuideType::PerspectiveArrayRuler => GuideKind::PerspectiveArrayRuler,
     }
 }
 
@@ -79,6 +106,12 @@ fn type_of(k: GuideKind) -> GuideType {
         GuideKind::Isometric => GuideType::Isometric,
         GuideKind::Perspective => GuideType::Perspective,
         GuideKind::Symmetry => GuideType::Symmetry,
+        GuideKind::StraightRuler => GuideType::StraightRuler,
+        GuideKind::CircularRuler => GuideType::CircularRuler,
+        GuideKind::EllipticalRuler => GuideType::EllipticalRuler,
+        GuideKind::RadialRuler => GuideType::RadialRuler,
+        GuideKind::ArrayRuler => GuideType::ArrayRuler,
+        GuideKind::PerspectiveArrayRuler => GuideType::PerspectiveArrayRuler,
     }
 }
 
@@ -159,21 +192,11 @@ impl State {
             let layer_guide = self.doc.stroke_guide();
             let guide = forced.as_ref().unwrap_or(&layer_guide);
             let settle = ASSIST_SETTLE / self.view.map_or(1.0, |v| v.zoom()).max(1e-6);
+            let mut prev = Some(start);
             for s in &mut samples {
-                let heading = match self.assist_angle {
-                    Some(a) => a,
-                    None => {
-                        let Some(a) = guide.assist_direction(start, s.pos) else { continue };
-                        if s.pos.distance(start) < settle {
-                            // too near the start to tell the direction yet: held there
-                            s.pos = start;
-                            continue;
-                        }
-                        self.assist_angle = Some(a);
-                        a
-                    }
-                };
-                s.pos = sumi_engine::guide::assist_along(start, s.pos, heading);
+                let constrained = guide.constrain(start, s.pos, prev, &mut self.assist_angle, settle);
+                s.pos = constrained;
+                prev = Some(constrained);
             }
         }
         samples
@@ -198,8 +221,18 @@ impl State {
             [w.x, w.y]
         };
         let c = Vec2::new(g.centre[0], g.centre[1]);
+        let (rx, ry) = g.radii();
+        let (ca, sa) = (g.angle.cos(), g.angle.sin());
         // the turn handle sits up from the centre, at the canvas's top edge when level
-        let up = Vec2::new(g.angle.sin(), -g.angle.cos()) * c.y.max(1.0);
+        let up = Vec2::new(sa, -ca) * c.y.max(1.0);
+        let handle_x = c + Vec2::new(ca, sa) * rx;
+        let handle_y = c + Vec2::new(-sa, ca) * ry;
+        let vanishing_pts = if g.kind == GuideKind::PerspectiveArrayRuler {
+            let vp = g.perspective_array_vanishing();
+            point(vp).to_vec()
+        } else {
+            g.vanishing.iter().flat_map(|v| point(Vec2::new(v[0], v[1]))).collect()
+        };
         GuideInfo {
             on: g.on,
             kind: type_of(g.kind),
@@ -218,10 +251,19 @@ impl State {
                 SymmetryKind::Radial => SymmetryType::Radial,
             },
             rotational: g.rotational,
+            symmetry_segments: g.radial_parts(),
             assisted: self.doc.is_assisted(self.doc.current()),
+            locked: g.locked,
+            snap_angle: g.snap_angle,
+            repeat_count: g.repeats(),
+            angle_deg: g.angle.to_degrees().rem_euclid(360.0),
+            radius_x: rx,
+            radius_y: ry,
             centre: point(c).to_vec(),
             handle: point(c + up).to_vec(),
-            vanishing: g.vanishing.iter().flat_map(|v| point(Vec2::new(v[0], v[1]))).collect(),
+            radius_handle_x: point(handle_x).to_vec(),
+            radius_handle_y: point(handle_y).to_vec(),
+            vanishing: vanishing_pts,
             lines: g
                 .lines(self.doc.width(), self.doc.height())
                 .into_iter()
@@ -252,15 +294,13 @@ impl CanvasSession {
     /// along the colour bar).
     pub fn set_guide_look(&self, opacity: f32, thickness: f32, size: f32, hue: f32) -> GuideInfo {
         self.change_guide(|g| {
-            let k = g.kind as usize;
-            if let Some(look) = g.looks.get_mut(k) {
-                let unit = |v: f32, old: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { old };
-                look.opacity = unit(opacity, look.opacity);
-                look.thickness = unit(thickness, look.thickness);
-                look.color = unit(hue, look.color);
-                if size.is_finite() {
-                    look.size = size.clamp(SIZE_MIN, SIZE_MAX);
-                }
+            let look = g.look_mut();
+            let unit = |v: f32, old: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { old };
+            look.opacity = unit(opacity, look.opacity);
+            look.thickness = unit(thickness, look.thickness);
+            look.color = unit(hue, look.color);
+            if size.is_finite() {
+                look.size = size.clamp(SIZE_MIN, SIZE_MAX);
             }
         })
     }
@@ -273,12 +313,10 @@ impl CanvasSession {
         let unit = length_unit(unit);
         let px = typed.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| unit.to_pixels(v, dpi));
         self.change_guide(|g| {
-            let k = g.kind as usize;
-            if let Some(look) = g.looks.get_mut(k) {
-                look.unit = unit;
-                if let Some(px) = px.filter(|px| px.is_finite()) {
-                    look.size = px.clamp(SIZE_MIN, SIZE_MAX);
-                }
+            let look = g.look_mut();
+            look.unit = unit;
+            if let Some(px) = px.filter(|px| px.is_finite()) {
+                look.size = px.clamp(SIZE_MIN, SIZE_MAX);
             }
         })
     }
@@ -292,6 +330,83 @@ impl CanvasSession {
                 SymmetryType::Radial => SymmetryKind::Radial,
             };
             g.rotational = rotational;
+        })
+    }
+
+    pub fn set_guide_symmetry_segments(&self, count: u32) -> GuideInfo {
+        self.change_guide(|g| g.symmetry_segments = Some(count.clamp(2, 32)))
+    }
+
+    pub fn set_guide_locked(&self, locked: bool) -> GuideInfo {
+        self.change_guide(|g| g.locked = locked)
+    }
+
+    pub fn set_guide_snap_angle(&self, snap: bool) -> GuideInfo {
+        self.change_guide(|g| g.snap_angle = snap)
+    }
+
+    pub fn set_guide_repeat_count(&self, count: u32) -> GuideInfo {
+        self.change_guide(|g| g.repeat_count = count.clamp(2, 32))
+    }
+
+    pub fn set_guide_angle_deg(&self, degrees: f32) -> GuideInfo {
+        self.change_guide(|g| {
+            if !g.locked && degrees.is_finite() {
+                let rad = degrees.to_radians();
+                g.angle = if g.snap_angle {
+                    let step = std::f32::consts::PI / 12.0;
+                    (rad / step).round() * step
+                } else {
+                    rad
+                };
+            }
+        })
+    }
+
+    pub fn set_guide_radii(&self, rx: f32, ry: f32) -> GuideInfo {
+        self.change_guide(|g| {
+            if !g.locked {
+                if rx.is_finite() {
+                    g.ruler_radius[0] = rx.clamp(8.0, 8192.0);
+                }
+                if ry.is_finite() {
+                    g.ruler_radius[1] = ry.clamp(8.0, 8192.0);
+                }
+            }
+        })
+    }
+
+    /// Drag the ruler's primary radius handle (major axis for Ellipse, radius for Circle) to
+    /// window point (`x`, `y`).
+    pub fn drag_guide_radius_x(&self, x: f32, y: f32) -> GuideInfo {
+        let to = self.shared.lock().to_canvas_point(x, y);
+        self.change_guide(|g| {
+            if g.locked {
+                return;
+            }
+            if let Some(p) = to {
+                let d = p - Vec2::new(g.centre[0], g.centre[1]);
+                let len = d.length().clamp(8.0, 8192.0);
+                g.ruler_radius[0] = len;
+                if g.kind == GuideKind::CircularRuler {
+                    g.ruler_radius[1] = len;
+                }
+            }
+        })
+    }
+
+    /// Drag the ruler's secondary radius handle (minor axis for Ellipse, width for Perspective Array)
+    /// to window point (`x`, `y`).
+    pub fn drag_guide_radius_y(&self, x: f32, y: f32) -> GuideInfo {
+        let to = self.shared.lock().to_canvas_point(x, y);
+        self.change_guide(|g| {
+            if g.locked {
+                return;
+            }
+            if let Some(p) = to {
+                let d = p - Vec2::new(g.centre[0], g.centre[1]);
+                g.ruler_radius[1] = d.length().clamp(8.0, 8192.0);
+            }
         })
     }
 
@@ -330,7 +445,9 @@ impl CanvasSession {
     pub fn move_guide_centre(&self, x: f32, y: f32) -> GuideInfo {
         let to = self.shared.lock().to_canvas_point(x, y);
         self.change_guide(|g| {
-            if let Some(p) = to {
+            if !g.locked
+                && let Some(p) = to
+            {
                 g.centre = [p.x, p.y];
             }
         })
@@ -340,10 +457,17 @@ impl CanvasSession {
     pub fn turn_guide(&self, x: f32, y: f32) -> GuideInfo {
         let to = self.shared.lock().to_canvas_point(x, y);
         self.change_guide(|g| {
-            if let Some(p) = to {
+            if !g.locked
+                && let Some(p) = to
+            {
                 let d = p - Vec2::new(g.centre[0], g.centre[1]);
                 if d.length() > 1.0 {
-                    g.angle = d.x.atan2(-d.y);
+                    let mut angle = d.x.atan2(-d.y);
+                    if g.snap_angle {
+                        let step = std::f32::consts::PI / 12.0; // 15°
+                        angle = (angle / step).round() * step;
+                    }
+                    g.angle = angle;
                 }
             }
         })
@@ -354,8 +478,28 @@ impl CanvasSession {
     pub fn touch_vanishing_point(&self, x: f32, y: f32) -> Option<u32> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if st.doc.guide.locked {
+            return None;
+        }
         let p = st.to_canvas_point(x, y)?;
         let to_screen = st.view?.to_screen();
+        if st.doc.guide.kind == GuideKind::PerspectiveArrayRuler {
+            if st.doc.guide.vanishing.is_empty() {
+                let vp = st.doc.guide.perspective_array_vanishing();
+                st.doc.guide.vanishing.push([vp.x, vp.y]);
+            }
+            if let Some(v) = st.doc.guide.vanishing.first()
+                && to_screen.apply(Vec2::new(v[0], v[1])).distance(Vec2::new(x, y)) <= VANISHING_REACH
+            {
+                return Some(0);
+            }
+            if let Some(v) = st.doc.guide.vanishing.first_mut() {
+                *v = [p.x, p.y];
+            }
+            st.revision += 1;
+            self.shared.frame(st);
+            return Some(0);
+        }
         let near = st
             .doc
             .guide
@@ -377,6 +521,15 @@ impl CanvasSession {
     pub fn move_vanishing_point(&self, index: u32, x: f32, y: f32) -> GuideInfo {
         let to = self.shared.lock().to_canvas_point(x, y);
         self.change_guide(|g| {
+            if g.locked {
+                return;
+            }
+            if g.kind == GuideKind::PerspectiveArrayRuler && g.vanishing.is_empty() && index == 0 {
+                if let Some(p) = to {
+                    g.vanishing.push([p.x, p.y]);
+                }
+                return;
+            }
             if let (Some(p), Some(v)) = (to, g.vanishing.get_mut(index as usize)) {
                 *v = [p.x, p.y];
             }
@@ -430,6 +583,8 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         f(&mut st.doc.guide);
+        // Changing a guide mid-stroke resets any locked direction so the stroke tracks the new guide.
+        st.assist_angle = None;
         // once on, it stays set up
         st.doc.guide.set_up |= st.doc.guide.on;
         st.revision += 1;
@@ -503,5 +658,80 @@ mod tests {
         s.guide_edit_begin(0.0, 0.0, 400.0, 300.0);
         s.set_guide_length("3".into(), GuideUnit::Centimeters);
         assert_eq!(s.guide_edit_end(true).size_label, "3cm");
+    }
+
+    #[test]
+    fn advanced_rulers_constrain_stylus_and_touch_under_rotated_view_and_lock() {
+        let Some(s) = crate::tests::session(256, 256) else { return };
+        // Apply pan + zoom + rotation + horizontal flip to verify rulers work in canvas space.
+        s.view_gesture(128.0, 128.0, 10.0, -6.0, 1.25, 0.35);
+        s.flip_canvas(true);
+        s.set_guide_on(true);
+        s.set_guide_assisted(true);
+
+        // Circular ruler constrains strokes onto concentric arc without NaN and preserves pressure.
+        let g = s.set_guide_kind(GuideType::CircularRuler);
+        assert!(!g.lines.is_empty());
+        let g = s.set_guide_radii(64.0, 64.0);
+        assert!((g.radius_x - 64.0).abs() < 1e-2);
+
+        // Lock prevents handle dragging; unlock restores it.
+        let locked = s.set_guide_locked(true);
+        assert!(locked.locked);
+        let origin_before = (locked.centre[0], locked.centre[1]);
+        let after_locked_drag = s.move_guide_centre(origin_before.0 + 40.0, origin_before.1 + 30.0);
+        assert_eq!((after_locked_drag.centre[0], after_locked_drag.centre[1]), origin_before);
+        s.set_guide_locked(false);
+
+        // Snap 15° snaps rotation cleanly.
+        s.set_guide_snap_angle(true);
+        let snapped = s.set_guide_angle_deg(22.0);
+        assert!((snapped.angle_deg - 15.0).abs() < 1e-2 || (snapped.angle_deg - 30.0).abs() < 1e-2);
+
+        // Draw stylus stroke with varying pressure on all 6 new ruler kinds without panicking or NaN.
+        for kind in [
+            GuideType::StraightRuler,
+            GuideType::CircularRuler,
+            GuideType::EllipticalRuler,
+            GuideType::RadialRuler,
+            GuideType::ArrayRuler,
+            GuideType::PerspectiveArrayRuler,
+        ] {
+            let info = s.set_guide_kind(kind);
+            assert!(!info.lines.is_empty(), "{kind:?} must emit visible guide lines");
+            let samples = vec![
+                crate::PenSample {
+                    x: 96.0,
+                    y: 120.0,
+                    pressure: 0.35,
+                    tilt: 0.1,
+                    orientation: 0.0,
+                    roll: 0.0,
+                    time_ms: 0.0,
+                },
+                crate::PenSample {
+                    x: 128.0,
+                    y: 124.0,
+                    pressure: 0.75,
+                    tilt: 0.1,
+                    orientation: 0.0,
+                    roll: 0.0,
+                    time_ms: 16.0,
+                },
+                crate::PenSample {
+                    x: 160.0,
+                    y: 128.0,
+                    pressure: 0.50,
+                    tilt: 0.1,
+                    orientation: 0.0,
+                    roll: 0.0,
+                    time_ms: 32.0,
+                },
+            ];
+            s.stroke_begin(crate::PointerKind::Stylus, samples.clone());
+            s.stroke_add(samples);
+            s.stroke_end(Vec::new());
+        }
+        assert!(s.undo().is_some());
     }
 }

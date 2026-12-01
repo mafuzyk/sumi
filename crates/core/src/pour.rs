@@ -518,6 +518,113 @@ impl CanvasSession {
         end_pour(&self.shared, st, keep, name.as_deref());
     }
 
+    /// Surrounding Fill / Surrounding Erase (ibisPaint enclosure fill): takes a polygon in window
+    /// pixels, analyses lineart strictly inside the polygon's bounding box (honouring
+    /// `pour_options`: `close_gap_px`, `expand_px`, `source`), and fills or erases only closed
+    /// interior regions bounded by lineart inside the enclosure as one atomic undo step.
+    pub fn surrounding_paint(&self, window_points: &[(f32, f32)], erase: bool, threshold: f32) -> bool {
+        let canvas_pts: Vec<(f32, f32)> = {
+            let st = self.shared.lock();
+            let Some(view) = st.view else { return false };
+            window_points
+                .iter()
+                .filter_map(|&(x, y)| view.screen_to_canvas(Vec2::new(x, y)).filter(|p| p.is_finite()))
+                .map(|p| (p.x, p.y))
+                .collect()
+        };
+        self.surrounding_paint_canvas(&canvas_pts, erase, threshold)
+    }
+
+    /// Like [`CanvasSession::surrounding_paint`], taking enclosure points already in canvas pixels.
+    pub(crate) fn surrounding_paint_canvas(&self, canvas_points: &[(f32, f32)], erase: bool, threshold: f32) -> bool {
+        self.pour_end(true, None);
+        self.await_pour();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let current = st.doc.current();
+        let Some(layer) = st.doc.layer(current).cloned() else { return false };
+        if st.doc.is_locked(current) || layer.drawn_from_data() {
+            return false;
+        }
+        let canvas_pts: Vec<Vec2> =
+            canvas_points.iter().map(|&(x, y)| Vec2::new(x, y)).filter(|p| p.is_finite()).collect();
+        if canvas_pts.len() < 3 {
+            return false;
+        }
+        let (w, h) = (st.doc.width(), st.doc.height());
+        let Some(before) = st.current_pixels() else { return false };
+        let elsewhere = sample_elsewhere(st, current, st.pour_options.source);
+        let sample = elsewhere.as_deref().unwrap_or(&before);
+        let include_solid_islands = erase && elsewhere.is_none();
+        let Some(mut patch) = fill::surrounding_mask_with_islands(
+            w,
+            h,
+            sample,
+            &canvas_pts,
+            threshold,
+            st.pour_options.close_gap_px,
+            st.pour_options.expand_px,
+            include_solid_islands,
+        ) else {
+            return false;
+        };
+        if let Some(sel) = st.reach_selection() {
+            let pw = patch.rect.width() as usize;
+            let ph = patch.rect.height() as usize;
+            let sw = w as usize;
+            for py in 0..ph {
+                let sy = patch.rect.y0 as usize + py;
+                for px in 0..pw {
+                    let sx = patch.rect.x0 as usize + px;
+                    let s = sel.data.get(sy * sw + sx).copied().unwrap_or(0);
+                    if let Some(v) = patch.coverage.get_mut(py * pw + px) {
+                        *v = ((u16::from(*v) * u16::from(s) + 127) / 255) as u8;
+                    }
+                }
+            }
+            patch = match patch.trim() {
+                Some(p) => p,
+                None => return false,
+            };
+        }
+        let rect = patch.rect;
+        let (rw, rh) = (rect.width() as usize, rect.height() as usize);
+        let stride = w as usize;
+        let mut pixels = Vec::with_capacity(rw * rh * 4);
+        for ry in 0..rh {
+            let sy = rect.y0 as usize + ry;
+            let sx = rect.x0 as usize;
+            pixels.extend_from_slice(before.get((sy * stride + sx) * 4..(sy * stride + sx + rw) * 4).unwrap_or(&[]));
+        }
+        let mask = Mask { width: rect.width(), height: rect.height(), data: patch.coverage };
+        if erase {
+            let alpha_lock = layer.alpha_lock;
+            if !alpha_lock {
+                for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&mask.data) {
+                    if m == 0 {
+                        continue;
+                    }
+                    let keep = 255u16.saturating_sub(u16::from(m));
+                    for c in px.iter_mut() {
+                        *c = ((u16::from(*c) * keep + 127) / 255) as u8;
+                    }
+                }
+            }
+        } else {
+            let colour = st.color.map(unit);
+            fill::pour_over(&mut pixels, &mask, colour, layer.alpha_lock);
+        }
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(if erase { "Surrounding Erase" } else { "Surrounding Fill" });
+            canvas.write_layer_part(current, rect, pixels);
+            st.flush();
+            st.revision += 1;
+            self.shared.frame(st);
+            return true;
+        }
+        false
+    }
+
     /// Whether a fill let go is still being finished by a plugin: nothing should be started until
     /// it is. The pour's own calls wait for it.
     pub fn pour_finishing(&self) -> bool {
@@ -766,5 +873,66 @@ pub(crate) mod tests {
         mask.data[0..2].fill(255);
         assert!(closed_by(&hooks, mask, (1, 0)).is_none());
         assert_eq!(hooks.take_said(), None);
+    }
+
+    #[test]
+    fn surrounding_fill_erase_and_global_color_range_work_end_to_end() {
+        let Some(s) = crate::tests::session(64, 64) else { return };
+        let layer_id = s.shared.lock().doc.current();
+        // Draw two separate black rectangular rings: [8..26, 8..26] and [38..56, 8..26].
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for (x0, x1) in [(8usize, 26usize), (38usize, 56usize)] {
+            for y in 8..=26 {
+                for x in x0..=x1 {
+                    if x == x0 || x == x1 || y == 8 || y == 26 {
+                        let i = (y * 64 + x) * 4;
+                        rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+        }
+        if let Some(canvas) = s.shared.lock().canvas.as_mut() {
+            canvas.put_layer_region(layer_id, 0, 0, 64, 64, rgba);
+        }
+        s.set_color(0.0, 0.8, 0.2);
+
+        // Enclose BOTH rings with Surrounding Fill via touch/lasso gesture.
+        let enclosure = vec![(4.0, 4.0), (60.0, 4.0), (60.0, 32.0), (4.0, 32.0)];
+        assert!(s.surrounding_paint(&enclosure, false, 0.15));
+        let filled = s.shared.lock().layer_pixels(layer_id).unwrap();
+        // Interiors of both closed rings must be filled green; exterior stays transparent.
+        assert!(filled[(17 * 64 + 17) * 4 + 3] > 200, "left ring interior filled");
+        assert!(filled[(17 * 64 + 47) * 4 + 3] > 200, "right ring interior filled");
+        assert_eq!(filled[(2 * 64 + 2) * 4 + 3], 0, "exterior outside rings untouched");
+        assert_eq!(filled[(17 * 64 + 32) * 4 + 3], 0, "gap between rings untouched");
+
+        // Magic Wand contiguous vs global color range:
+        // Clicking inside left green island in contiguous mode selects ONLY left island;
+        // switching to global (`contiguous = false`) selects BOTH disconnected green islands.
+        s.select_by_colour_mode(17.0, 17.0, 0.15, crate::SelectionJoin::Add, false, true);
+        let cont_count = {
+            let st = s.shared.lock();
+            st.selection.as_ref().expect("sel").data.iter().filter(|&&v| v > 127).count()
+        };
+        s.select_none();
+        s.select_by_colour_mode(17.0, 17.0, 0.15, crate::SelectionJoin::Add, false, false);
+        let glob_count = {
+            let st = s.shared.lock();
+            st.selection.as_ref().expect("sel").data.iter().filter(|&&v| v > 127).count()
+        };
+        assert!(
+            glob_count > cont_count + 100,
+            "global selection ({glob_count}) must include both islands vs contiguous ({cont_count})"
+        );
+
+        // Surrounding Erase removes both filled interiors in one atomic undo step.
+        s.select_none();
+        assert!(s.surrounding_paint(&enclosure, true, 0.15));
+        let erased = s.shared.lock().layer_pixels(layer_id).unwrap();
+        assert_eq!(erased[(17 * 64 + 17) * 4 + 3], 0, "left interior erased");
+        assert_eq!(erased[(17 * 64 + 47) * 4 + 3], 0, "right interior erased");
+        assert!(s.undo().is_some());
+        let restored = s.shared.lock().layer_pixels(layer_id).unwrap();
+        assert!(restored[(17 * 64 + 17) * 4 + 3] > 200, "undo restores surrounding erase");
     }
 }

@@ -63,6 +63,7 @@ mod reference_window;
 mod reveal;
 mod scene3d;
 mod selection;
+mod shape_tool;
 mod sharp;
 mod sound_file;
 mod stroke_sound;
@@ -183,6 +184,7 @@ pub use scene3d::{
     unpack_model_artwork, zip_model_name,
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
+pub use shape_tool::{GeometricShape, GeometricShapeKind, ShapeFillMode, ShapeParams, ShapeStyle};
 pub use studio::{
     SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
     small_source, source_from_copy, source_from_picture, source_library, source_size,

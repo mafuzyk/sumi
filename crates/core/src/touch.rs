@@ -104,12 +104,14 @@ pub enum SelectKind {
 }
 
 /// What a freehand selection paints when it is let go: the enclosure filled with the paint colour,
-/// or erased. Ordinary freehand selection is left as it is; this is on only while one of these is
-/// set.
+/// erased, or analysed for closed lineart islands (Surrounding Fill / Surrounding Erase). Ordinary
+/// freehand selection is left as it is; this is on only while one of these is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LassoAction {
     Fill,
     Erase,
+    SurroundingFill,
+    SurroundingErase,
 }
 
 /// The selection tool is open: how it selects, whether a new selection adds to the one there is
@@ -476,6 +478,7 @@ pub(crate) struct Touches {
     /// A freehand path being drawn paints its enclosure when let go (fill or erase), rather than
     /// becoming a selection.
     lasso: Option<LassoAction>,
+    colour_contiguous: bool,
     select_moved: bool,
     lasso_snapped: bool,
     /// An adjustment's touch went past the slop (it is not a tap), and has begun displacing;
@@ -592,6 +595,7 @@ impl Default for Touches {
             filling: None,
             selecting: None,
             lasso: None,
+            colour_contiguous: true,
             select_moved: false,
             lasso_snapped: false,
             adjust_moved: false,
@@ -793,6 +797,12 @@ impl CanvasSession {
             t.lasso_snapped = false;
         }
         t.lasso = action;
+    }
+
+    /// Sets whether Magic Wand (`SelectKind::Automatic`) selects only contiguous pixels (`true`)
+    /// or all pixels across the canvas matching the seed colour within threshold (`false`).
+    pub fn set_touch_colour_contiguous(&self, contiguous: bool) {
+        self.touches().colour_contiguous = contiguous;
     }
 
     /// The colour selection being slid, shown at `threshold` from window point (`x`, `y`) where it
@@ -2284,8 +2294,23 @@ impl CanvasSession {
                     if done {
                         t.lasso_snapped = false;
                         let points = std::mem::take(&mut t.freehand);
+                        let threshold = t.select_threshold;
                         drop(t);
-                        if points.len() >= 3 && self.lasso_paint(&points, action == LassoAction::Erase) {
+                        let changed = if points.len() >= 3 {
+                            match action {
+                                LassoAction::Fill => self.lasso_paint(&points, false),
+                                LassoAction::Erase => self.lasso_paint(&points, true),
+                                LassoAction::SurroundingFill => {
+                                    self.surrounding_paint_canvas(&points, false, threshold)
+                                }
+                                LassoAction::SurroundingErase => {
+                                    self.surrounding_paint_canvas(&points, true, threshold)
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
                             out.push(TouchCommand::SelectionChanged);
                         }
                         out.push(TouchCommand::FreehandChanged);
@@ -2348,9 +2373,10 @@ impl CanvasSession {
     /// Selects by colour at `at` with `threshold`: `live` while it is being slid (shown filled),
     /// else as it stays (tinted).
     fn select_colour_at(&self, at: (f32, f32), threshold: f32, join: crate::SelectionJoin, live: bool) {
+        let contiguous = self.touches().colour_contiguous;
         let display = if live { crate::SelectionDisplay::Fill } else { crate::SelectionDisplay::Tint };
         self.set_selection_display(display);
-        self.select_by_colour(at.0, at.1, threshold, join, live);
+        self.select_by_colour_mode(at.0, at.1, threshold, join, live, contiguous);
     }
 
     /// What a transform's touch at `at` takes: a warp's shown control point, or the box's nearest

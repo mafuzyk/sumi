@@ -56,6 +56,7 @@ mod reference;
 mod screen;
 mod selection;
 mod settings;
+mod shape_tool;
 mod shortcuts;
 mod sound;
 mod source_editor;

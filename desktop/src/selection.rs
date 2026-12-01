@@ -48,6 +48,8 @@ pub struct Selection {
     removes: bool,
     /// The colour selection's threshold, kept from one to the next; while slid, where and how far.
     threshold: f32,
+    /// Magic Wand contiguous flood (`true`) vs global color range across canvas (`false`).
+    colour_contiguous: bool,
     sliding: Option<(Pos2, f32)>,
     /// A rectangle or ellipse being dragged out (window pixels).
     drag: Option<(Pos2, Pos2)>,
@@ -82,6 +84,8 @@ impl Selection {
         match self.lasso {
             Some(LassoAction::Fill) => "Lasso Fill",
             Some(LassoAction::Erase) => "Lasso Erase",
+            Some(LassoAction::SurroundingFill) => "Surround Fill",
+            Some(LassoAction::SurroundingErase) => "Surround Erase",
             None if self.color_fill => "Color Fill",
             None => "Fill",
         }
@@ -94,8 +98,8 @@ impl Selection {
         }
         if let Some(action) = self.lasso {
             return match action {
-                LassoAction::Fill => &icons::COLOR_FILL,
-                LassoAction::Erase => &icons::ERASE,
+                LassoAction::Fill | LassoAction::SurroundingFill => &icons::COLOR_FILL,
+                LassoAction::Erase | LassoAction::SurroundingErase => &icons::ERASE,
             };
         }
         match self.kind {
@@ -194,6 +198,7 @@ impl Default for Selection {
             lasso: None,
             removes: false,
             threshold: 0.5,
+            colour_contiguous: true,
             sliding: None,
             drag: None,
             polyline: Vec::new(),
@@ -306,6 +311,7 @@ impl Selection {
         let join =
             if self.removes && self.kind != SelectKind::Automatic { SelectionJoin::Remove } else { SelectionJoin::Add };
         session.set_touch_selecting(Some(SelectTouch { kind: self.kind, join, threshold: self.threshold }));
+        session.set_touch_colour_contiguous(self.colour_contiguous);
         session.set_touch_lasso(self.lasso);
     }
 
@@ -529,6 +535,44 @@ impl Selection {
             Some(Tapped::Button(_)) => {}
             None => {}
         }
+        if self.kind == SelectKind::Automatic && self.popup == Popup::None {
+            let screen = ctx.content_rect();
+            let pill_w = 216.0;
+            let pill_h = 30.0;
+            let bar_r = Rect::from_min_size(
+                pos2(screen.center().x - pill_w * 0.5, (screen.bottom() - 128.0).max(bar_top + 8.0)),
+                vec2(pill_w, pill_h),
+            );
+            egui::Area::new(Id::unique("selection wand mode"))
+                .fixed_pos(bar_r.min)
+                .default_size(bar_r.size())
+                .order(Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(bar_r, 9.0, argb(MENU_GROUP));
+                    let half = (bar_r.width() - 6.0) * 0.5;
+                    for (idx, (label, is_cont)) in [("Contiguous", true), ("All Colors", false)].into_iter().enumerate()
+                    {
+                        let r = Rect::from_min_size(
+                            pos2(bar_r.left() + 3.0 + idx as f32 * half, bar_r.top() + 3.0),
+                            vec2(half, bar_r.height() - 6.0),
+                        );
+                        let active = self.colour_contiguous == is_cont;
+                        if active {
+                            ui.painter().rect_filled(r, 7.0, argb(crate::look::pc::ACTIVE));
+                        }
+                        let ink = if active { argb(crate::look::pc::ACCENT_INK) } else { argb(MENU_TEXT) };
+                        text(ui.painter(), r.center(), Align2::CENTER_CENTER, label, 12.5, Weight::Medium, ink);
+                        if ui
+                            .interact(r, ui.scope_id().with(("wand mode", idx)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.colour_contiguous = is_cont;
+                            self.touches(session);
+                        }
+                    }
+                });
+        }
         if self.polyline_armed && self.popup == Popup::None {
             self.polyline_input(ctx, session, bar_top);
         }
@@ -581,10 +625,11 @@ impl Selection {
         }
         if self.popup == Popup::Fill {
             // One compact menu keeps the toolbar at its old width: Colour Fill stays, and the
-            // lasso modes have their full names. A model's textures take no raster lasso.
+            // lasso & surrounding modes have their full names. A model's textures take no raster lasso.
             let index = 6;
-            let rows = if model { 1 } else { 3 };
-            let width = 200.0;
+            let labels = fill_labels(model);
+            let rows = labels.len();
+            let width = 224.0;
             let height = 40.0 + rows as f32 * 44.0 + 16.0 + 20.0;
             let (tip_x, tip_y) = button_tip(ctx, (BUTTON_ROOMY, BUTTON_NARROW), index, buttons);
             let screen = ctx.content_rect();
@@ -596,7 +641,6 @@ impl Selection {
                     popover_frame(ui, rect, tip_x, tip_y);
                     let inner = rect.shrink(10.0);
                     menu_title(ui, inner, "Fill");
-                    let labels = fill_labels(model);
                     for (i, label) in labels.iter().enumerate() {
                         let row = Rect::from_min_size(
                             pos2(inner.left(), inner.top() + 44.0 + 44.0 * i as f32),
@@ -605,13 +649,15 @@ impl Selection {
                         let active = match *label {
                             "Color Fill" => self.color_fill,
                             "Lasso Fill" => self.lasso == Some(LassoAction::Fill),
-                            _ => self.lasso == Some(LassoAction::Erase),
+                            "Lasso Erase" => self.lasso == Some(LassoAction::Erase),
+                            "Surrounding Fill" => self.lasso == Some(LassoAction::SurroundingFill),
+                            _ => self.lasso == Some(LassoAction::SurroundingErase),
                         };
                         if active {
                             ui.painter().rect_filled(row, 10, argb(MENU_GROUP));
                         }
                         let icon = match *label {
-                            "Color Fill" => &icons::COLOR_FILL,
+                            "Color Fill" | "Surrounding Fill" => &icons::COLOR_FILL,
                             "Lasso Fill" => &icons::FREEHAND,
                             _ => &icons::ERASE,
                         };
@@ -621,7 +667,7 @@ impl Selection {
                             pos2(row.left() + 40.0, row.center().y),
                             Align2::LEFT_CENTER,
                             label,
-                            16.5,
+                            16.0,
                             Weight::Regular,
                             argb(MENU_TEXT),
                         );
@@ -635,12 +681,13 @@ impl Selection {
                                         session.fill_selection();
                                     }
                                 }
-                                "Lasso Fill" | "Lasso Erase" => {
+                                "Lasso Fill" | "Lasso Erase" | "Surrounding Fill" | "Surrounding Erase" => {
                                     self.kind = SelectKind::Freehand;
-                                    self.lasso = Some(if *label == "Lasso Fill" {
-                                        LassoAction::Fill
-                                    } else {
-                                        LassoAction::Erase
+                                    self.lasso = Some(match *label {
+                                        "Lasso Fill" => LassoAction::Fill,
+                                        "Lasso Erase" => LassoAction::Erase,
+                                        "Surrounding Fill" => LassoAction::SurroundingFill,
+                                        _ => LassoAction::SurroundingErase,
                                     });
                                     self.color_fill = false;
                                     self.touches(session);
@@ -870,10 +917,12 @@ impl Selection {
                         let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                         let [r, g, b] = paint_rgb;
                         let (base, alpha) = match action {
-                            LassoAction::Fill => {
+                            LassoAction::Fill | LassoAction::SurroundingFill => {
                                 (Color32::from_rgb(ch(r), ch(g), ch(b)), (0.35 * paint_opacity).clamp(0.12, 0.6))
                             }
-                            LassoAction::Erase => (Color32::from_rgb(235, 85, 92), 0.28),
+                            LassoAction::Erase | LassoAction::SurroundingErase => {
+                                (Color32::from_rgb(235, 85, 92), 0.28)
+                            }
                         };
                         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                         painter.image(tex.id(), *rect, uv, base.gamma_multiply(alpha));
@@ -926,9 +975,13 @@ impl Selection {
     }
 }
 
-/// What the compact Fill menu offers: Color Fill always; the raster lasso modes except on a model.
+/// What the compact Fill menu offers: Color Fill always; the raster lasso & surrounding fill modes except on a model.
 fn fill_labels(model: bool) -> &'static [&'static str] {
-    if model { &["Color Fill"] } else { &["Color Fill", "Lasso Fill", "Lasso Erase"] }
+    if model {
+        &["Color Fill"]
+    } else {
+        &["Color Fill", "Lasso Fill", "Lasso Erase", "Surrounding Fill", "Surrounding Erase"]
+    }
 }
 
 /// The view's six numbers, exactly as the selection overlay maps document points to window pixels.
@@ -1018,7 +1071,10 @@ mod tests {
 
     #[test]
     fn the_fill_menu_offers_lasso_modes_only_off_a_model() {
-        assert_eq!(fill_labels(false), &["Color Fill", "Lasso Fill", "Lasso Erase"]);
+        assert_eq!(
+            fill_labels(false),
+            &["Color Fill", "Lasso Fill", "Lasso Erase", "Surrounding Fill", "Surrounding Erase"]
+        );
         assert_eq!(fill_labels(true), &["Color Fill"]);
     }
 
@@ -1062,8 +1118,8 @@ mod tests {
                 let _ = selection.show(&ctx, &mut look, &session, 0.0, false);
                 if selection.popup == Popup::Fill {
                     let (x, tip_y) = button_tip(&ctx, (BUTTON_ROOMY, BUTTON_NARROW), 6, 8);
-                    let width = 200.0;
-                    let rows = 3.0;
+                    let width = 224.0;
+                    let rows = fill_labels(false).len() as f32;
                     let height = 40.0 + rows * 44.0 + 16.0 + 20.0;
                     let left = (x - width / 2.0).clamp(ctx.content_rect().left(), ctx.content_rect().right() - width);
                     let top = tip_y - MENU_ARROW - height;
@@ -1278,8 +1334,8 @@ mod tests {
         let _ = click_at(&mut selection, &mut look, pos2(-10.0, -10.0), 1200.0, &mut time);
         let (x, tip_y) = button_tip(&ctx, (BUTTON_ROOMY, BUTTON_NARROW), 6, 8);
         let fill_btn = pos2(x, tip_y + 30.0);
-        let menu_width = 200.0;
-        let menu_height = 40.0 + 3.0 * 44.0 + 16.0 + 20.0;
+        let menu_width = 224.0;
+        let menu_height = 40.0 + fill_labels(false).len() as f32 * 44.0 + 16.0 + 20.0;
         let menu_left = (x - menu_width / 2.0).clamp(0.0, 1200.0 - menu_width);
         let menu_top = tip_y - MENU_ARROW - menu_height;
         let row_center = |row_idx: usize| -> Pos2 {

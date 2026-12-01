@@ -21,6 +21,9 @@ const LABEL: Themed = Themed(0xFFD0D0D0, 0xFF414141);
 const OPTIONS: u32 = 0xFF303030;
 const NODE_CENTRE: u32 = 0xFFB5322A;
 const NODE_TURN: u32 = 0xFF30D158;
+const NODE_RADIUS_X: u32 = 0xFF3E8EDE;
+const NODE_RADIUS_Y: u32 = 0xFFE5A035;
+const NODE_LOCKED: u32 = 0xFF7A7A7A;
 /// The grid size's chip, as the Android app's slider chip.
 const CHIP: Themed = crate::look::pc::BAR_PILL;
 const CHIP_INK: Themed = Themed(0xFFEDEDED, 0xFF363636);
@@ -64,11 +67,21 @@ const BAR: [u32; 21] = [
     0xFFFB92FD, 0xFFFCCAFF, 0xFFE8E1E9,
 ];
 
-const KINDS: [(GuideType, &str, f32, &icons::Icon); 4] = [
-    (GuideType::Grid, "2D Grid", 114.0, &icons::GUIDE_GRID),
-    (GuideType::Isometric, "Isometric", 123.0, &icons::GUIDE_ISOMETRIC),
-    (GuideType::Perspective, "Perspective", 138.0, &icons::CHROMA_PERSPECTIVE),
-    (GuideType::Symmetry, "Symmetry", 129.0, &icons::GUIDE_SYMMETRY),
+const KINDS: [(GuideType, &str, f32, &icons::Icon); 5] = [
+    (GuideType::Grid, "2D Grid", 104.0, &icons::GUIDE_GRID),
+    (GuideType::Isometric, "Isometric", 112.0, &icons::GUIDE_ISOMETRIC),
+    (GuideType::Perspective, "Perspective", 124.0, &icons::CHROMA_PERSPECTIVE),
+    (GuideType::Symmetry, "Symmetry", 116.0, &icons::GUIDE_SYMMETRY),
+    (GuideType::StraightRuler, "Rulers", 104.0, &icons::GUIDE_GRID),
+];
+
+const RULERS: [(GuideType, &str); 6] = [
+    (GuideType::StraightRuler, "Straight"),
+    (GuideType::CircularRuler, "Circle"),
+    (GuideType::EllipticalRuler, "Ellipse"),
+    (GuideType::RadialRuler, "Radial"),
+    (GuideType::ArrayRuler, "Array"),
+    (GuideType::PerspectiveArrayRuler, "Persp. Array"),
 ];
 
 /// A grid size slider's place for a size, and back (canvas pixels, 10 to 500).
@@ -80,12 +93,15 @@ fn slider_to_size(v: f32) -> f32 {
     10.0 + v * v * 490.0
 }
 
-/// What a press on the canvas took: a vanishing point (by index), the centre, or the turning handle.
+/// What a press on the canvas took: a vanishing point (by index), the centre, turning handle, or
+/// ruler scale handles.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Grab {
     Point(u32),
     Centre,
     Turn,
+    RadiusX,
+    RadiusY,
     Nothing,
 }
 
@@ -94,6 +110,8 @@ pub struct GuideEditor {
     pub open: bool,
     grab: Option<Grab>,
     symmetry_open: bool,
+    /// Last selected ruler subtype so clicking "Rulers" restores the user's preferred ruler.
+    last_ruler: Option<GuideType>,
     /// The grid size's keypad, while it is up.
     keypad: Option<SizeKeypad>,
 }
@@ -242,11 +260,32 @@ impl GuideEditor {
     /// What a press at window pixel `p` takes.
     fn grab(&mut self, session: &CanvasSession, g: &GuideInfo, p: Pos2, ppp: f32) -> Grab {
         self.symmetry_open = false;
+        if g.locked {
+            return Grab::Nothing;
+        }
+        let near = |v: &[f32]| v.first().zip(v.get(1)).is_some_and(|(&x, &y)| pos2(x, y).distance(p) <= REACH * ppp);
         if g.kind == GuideType::Perspective {
             return session.touch_vanishing_point(p.x, p.y).map_or(Grab::Nothing, Grab::Point);
         }
-        let near = |v: &[f32]| v.first().zip(v.get(1)).is_some_and(|(&x, &y)| pos2(x, y).distance(p) <= REACH * ppp);
-        if near(&g.handle) {
+        if g.kind == GuideType::PerspectiveArrayRuler {
+            if near(&g.vanishing) {
+                return Grab::Point(0);
+            }
+            if near(&g.radius_handle_y) {
+                return Grab::RadiusY;
+            }
+            if near(&g.centre) {
+                return Grab::Centre;
+            }
+            return session.touch_vanishing_point(p.x, p.y).map_or(Grab::Nothing, Grab::Point);
+        }
+        if matches!(g.kind, GuideType::CircularRuler | GuideType::EllipticalRuler) && near(&g.radius_handle_x) {
+            return Grab::RadiusX;
+        }
+        if g.kind == GuideType::EllipticalRuler && near(&g.radius_handle_y) {
+            return Grab::RadiusY;
+        }
+        if !matches!(g.kind, GuideType::CircularRuler | GuideType::RadialRuler) && near(&g.handle) {
             Grab::Turn
         } else if near(&g.centre) {
             Grab::Centre
@@ -268,8 +307,12 @@ impl GuideEditor {
             return false;
         }
         let g = session.guide();
+        if g.kind.is_ruler() {
+            self.last_ruler = Some(g.kind);
+        }
         let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
+        let shift_snap = ctx.input(|i| i.modifiers.shift);
         // the canvas: handles dragged, perspective points added; nothing paints
         egui::Area::new(Id::unique("guide canvas")).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
             let response = ui.allocate_rect(screen, Sense::click_and_drag());
@@ -285,7 +328,17 @@ impl GuideEditor {
                     match grab {
                         Grab::Point(i) => _ = session.move_vanishing_point(i, p.x, p.y),
                         Grab::Centre => _ = session.move_guide_centre(p.x, p.y),
-                        Grab::Turn => _ = session.turn_guide(p.x, p.y),
+                        Grab::Turn => {
+                            if shift_snap && !g.snap_angle {
+                                session.set_guide_snap_angle(true);
+                                session.turn_guide(p.x, p.y);
+                                session.set_guide_snap_angle(false);
+                            } else {
+                                session.turn_guide(p.x, p.y);
+                            }
+                        }
+                        Grab::RadiusX => _ = session.drag_guide_radius_x(p.x, p.y),
+                        Grab::RadiusY => _ = session.drag_guide_radius_y(p.x, p.y),
                         Grab::Nothing => {}
                     }
                 }
@@ -294,16 +347,39 @@ impl GuideEditor {
             }
             // the handles
             let node = |at: Pos2, fill: u32| {
+                let c = if g.locked { NODE_LOCKED } else { fill };
                 ui.painter().circle_filled(at, 7.0, Color32::WHITE);
-                ui.painter().circle_filled(at, 5.0, argb(fill));
+                ui.painter().circle_filled(at, 5.0, argb(c));
             };
             if g.kind == GuideType::Perspective {
                 for &[x, y] in g.vanishing.as_chunks::<2>().0 {
                     node(pos2(x, y) / ppp, NODE_CENTRE);
                 }
-            } else {
-                if let [x, y, ..] = g.handle.as_slice() {
+            } else if g.kind == GuideType::PerspectiveArrayRuler {
+                if let [x, y, ..] = g.vanishing.as_slice() {
                     node(pos2(*x, *y) / ppp, NODE_TURN);
+                }
+                if let [x, y, ..] = g.radius_handle_y.as_slice() {
+                    node(pos2(*x, *y) / ppp, NODE_RADIUS_Y);
+                }
+                if let [x, y, ..] = g.centre.as_slice() {
+                    node(pos2(*x, *y) / ppp, NODE_CENTRE);
+                }
+            } else {
+                if !matches!(g.kind, GuideType::CircularRuler | GuideType::RadialRuler)
+                    && let [x, y, ..] = g.handle.as_slice()
+                {
+                    node(pos2(*x, *y) / ppp, NODE_TURN);
+                }
+                if matches!(g.kind, GuideType::CircularRuler | GuideType::EllipticalRuler)
+                    && let [x, y, ..] = g.radius_handle_x.as_slice()
+                {
+                    node(pos2(*x, *y) / ppp, NODE_RADIUS_X);
+                }
+                if g.kind == GuideType::EllipticalRuler
+                    && let [x, y, ..] = g.radius_handle_y.as_slice()
+                {
+                    node(pos2(*x, *y) / ppp, NODE_RADIUS_Y);
                 }
                 if let [x, y, ..] = g.centre.as_slice() {
                     node(pos2(*x, *y) / ppp, NODE_CENTRE);
@@ -319,13 +395,33 @@ impl GuideEditor {
                 ui.painter(),
                 band.min + vec2(32.0, 27.0),
                 Align2::LEFT_TOP,
-                "Drawing Guides",
+                if g.kind.is_ruler() { "Drawing Rulers" } else { "Drawing Guides" },
                 20.0,
                 Weight::Bold,
                 argb(TITLE),
             );
             let done = Rect::from_min_size(pos2(band.right() - 20.0 - 44.0, band.top() + 20.0), vec2(44.0, 44.0));
             let cancel = Rect::from_min_size(pos2(done.left() - 13.0 - 73.0, band.top() + 20.0), vec2(73.0, 43.0));
+            let lock_btn = Rect::from_min_size(pos2(cancel.left() - 12.0 - 74.0, band.top() + 20.0), vec2(74.0, 43.0));
+            let snap_btn =
+                Rect::from_min_size(pos2(lock_btn.left() - 10.0 - 84.0, band.top() + 20.0), vec2(84.0, 43.0));
+            for (rect, label, active, id) in [
+                (snap_btn, "Snap 15°", g.snap_angle, "snap angle"),
+                (lock_btn, if g.locked { "Locked" } else { "Lock" }, g.locked, "lock guide"),
+            ] {
+                let fill = if active { argb(DONE) } else { argb(BUTTON) };
+                let ink = if active { argb(crate::look::pc::ACCENT_INK) } else { argb(TITLE) };
+                ui.painter().rect_filled(rect, 21.5, fill);
+                ui.painter().rect_stroke(rect, 21.5, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
+                text(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, 14.0, Weight::Medium, ink);
+                if ui.interact(rect, ui.scope_id().with(id), Sense::click()).clicked() {
+                    if id == "snap angle" {
+                        session.set_guide_snap_angle(!g.snap_angle);
+                    } else {
+                        session.set_guide_locked(!g.locked);
+                    }
+                }
+            }
             ui.painter().rect_filled(cancel, 21.5, argb(BUTTON));
             ui.painter().rect_stroke(cancel, 21.5, Stroke::new(1.0, argb(BUTTON_EDGE)), egui::StrokeKind::Inside);
             text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, "Cancel", 17.0, Weight::Regular, argb(TITLE));
@@ -362,8 +458,9 @@ impl GuideEditor {
             }
         });
         self.toolbar(ctx, look, session, &g, screen);
-        // the grid size's keypad over the toolbar, while the kind has a grid
-        if !matches!(g.kind, GuideType::Grid | GuideType::Isometric) {
+        // the grid size's keypad over the toolbar, while the kind has a grid or spacing
+        if !matches!(g.kind, GuideType::Grid | GuideType::Isometric | GuideType::ArrayRuler | GuideType::StraightRuler)
+        {
             self.keypad = None;
         }
         if let Some(keypad) = self.keypad.as_mut()
@@ -378,26 +475,52 @@ impl GuideEditor {
         false
     }
 
-    /// The toolbar: the four kinds, then the kind's look and assisted drawing (on a wide window the
-    /// whole width less 8 each side, the sliders in one row and the switch at the end).
+    /// The toolbar: the five top-level tabs (classic guides + Rulers), optional ruler-subtype bar,
+    /// then the kind's look and assisted drawing.
     fn toolbar(&mut self, ctx: &egui::Context, look: &mut Look, session: &CanvasSession, g: &GuideInfo, screen: Rect) {
         let wide = screen.width() > screen.height();
-        let (w, h) = if wide { (screen.width() - 16.0, 137.0) } else { (652.0, 199.0) };
+        let ruler_extra = if g.kind.is_ruler() { 38.0 } else { 0.0 };
+        let (w, h) = if wide { (screen.width() - 16.0, 137.0 + ruler_extra) } else { (652.0, 199.0 + ruler_extra) };
         let rect = panel_rect(screen, w, h);
         let mut options_button = Rect::NOTHING;
         let set_look =
             |opacity: f32, thickness: f32, size: f32| _ = session.set_guide_look(opacity, thickness, size, g.hue);
         panel(ctx, "guide toolbar", rect, |ui| {
             let kinds: Vec<(&str, f32, &icons::Icon)> = KINDS.iter().map(|k| (k.1, k.2, k.3)).collect();
-            let chosen = KINDS.iter().position(|k| k.0 == g.kind).unwrap_or(0);
-            if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 16.0), 546.0, &kinds, chosen)
+            let chosen =
+                if g.kind.is_ruler() { KINDS.len() - 1 } else { KINDS.iter().position(|k| k.0 == g.kind).unwrap_or(0) };
+            if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 16.0), 580.0, &kinds, chosen)
                 && let Some(k) = KINDS.get(i)
             {
-                session.set_guide_kind(k.0);
+                let next = if i == KINDS.len() - 1 { self.last_ruler.unwrap_or(GuideType::StraightRuler) } else { k.0 };
+                session.set_guide_kind(next);
                 self.symmetry_open = false;
             }
+            if g.kind.is_ruler() {
+                let pill_h = 28.0;
+                let pill_w = 96.0;
+                let gap = 6.0;
+                let total = RULERS.len() as f32 * pill_w + (RULERS.len().saturating_sub(1)) as f32 * gap;
+                let start_x = rect.center().x - total / 2.0;
+                let y = rect.top() + 56.0;
+                for (i, (rkind, label)) in RULERS.iter().enumerate() {
+                    let pr = Rect::from_min_size(pos2(start_x + i as f32 * (pill_w + gap), y), vec2(pill_w, pill_h));
+                    let active = g.kind == *rkind;
+                    let fill = if active { argb(DONE) } else { argb(BUTTON) };
+                    let ink = if active { argb(crate::look::pc::ACCENT_INK) } else { argb(LABEL) };
+                    ui.painter().rect_filled(pr, 14.0, fill);
+                    text(ui.painter(), pr.center(), Align2::CENTER_CENTER, label, 13.0, Weight::Medium, ink);
+                    if ui.interact(pr, ui.scope_id().with(("ruler kind", i)), Sense::click()).clicked() {
+                        session.set_guide_kind(*rkind);
+                    }
+                }
+            }
             let (slider_w, gap) = if wide { (257.0, 19.0) } else { (300.0, 20.0) };
-            let row_top = if wide { rect.top() + 16.0 + 34.0 + 16.0 } else { rect.top() + 14.0 + 34.0 + 14.0 };
+            let row_top = if wide {
+                rect.top() + 16.0 + 34.0 + 16.0 + ruler_extra
+            } else {
+                rect.top() + 14.0 + 34.0 + 14.0 + ruler_extra
+            };
             let left = if wide { rect.left() + 16.0 } else { rect.center().x - 310.0 };
             if let Some(v) = option_slider(
                 ui,
@@ -423,17 +546,17 @@ impl GuideEditor {
             ) {
                 set_look(g.opacity, v, g.size);
             }
-            // the third: the grid's size, or symmetry's options; upright on a row of its own
+            // the third: the grid's size, ruler parameter, or symmetry's options
             let (third, third_top) =
                 if wide { (left + (slider_w + gap) * 2.0, row_top) } else { (left, row_top + 54.0 + 8.0) };
             match g.kind {
-                GuideType::Grid | GuideType::Isometric => {
-                    // the size on a chip that opens its keypad
+                GuideType::Grid | GuideType::Isometric | GuideType::StraightRuler => {
+                    let slider_label = if g.kind == GuideType::StraightRuler { "Tick spacing" } else { "Grid size" };
                     if let Some(v) = option_slider(
                         ui,
                         pos2(third, third_top),
                         slider_w,
-                        "Grid size",
+                        slider_label,
                         size_to_slider(g.size),
                         "",
                         false,
@@ -443,6 +566,49 @@ impl GuideEditor {
                     }
                     if size_chip(ui, pos2(third, third_top), slider_w, &g.size_label) {
                         self.keypad = Some(SizeKeypad { typed: g.size_text.clone(), unit: g.unit });
+                    }
+                }
+                GuideType::CircularRuler | GuideType::EllipticalRuler => {
+                    let norm = ((g.radius_x - 16.0) / 784.0).clamp(0.0, 1.0);
+                    let lbl = format!("{}px", g.radius_x.round() as u32);
+                    if let Some(v) = option_slider(
+                        ui,
+                        pos2(third, third_top),
+                        slider_w,
+                        if g.kind == GuideType::CircularRuler { "Radius" } else { "Major Radius" },
+                        norm,
+                        &lbl,
+                        false,
+                        LABEL,
+                    ) {
+                        let rx = 16.0 + v * 784.0;
+                        let ry = if g.kind == GuideType::CircularRuler { rx } else { g.radius_y };
+                        session.set_guide_radii(rx, ry);
+                    }
+                }
+                GuideType::ArrayRuler | GuideType::PerspectiveArrayRuler => {
+                    let norm = ((g.repeat_count.saturating_sub(2)) as f32 / 30.0).clamp(0.0, 1.0);
+                    let lbl = format!("{}", g.repeat_count);
+                    if let Some(v) =
+                        option_slider(ui, pos2(third, third_top), slider_w, "Divisions", norm, &lbl, false, LABEL)
+                    {
+                        let n = (2.0 + v * 30.0).round() as u32;
+                        session.set_guide_repeat_count(n);
+                    }
+                }
+                GuideType::RadialRuler => {
+                    let lbl = format!("{}°", g.angle_deg.round() as u32);
+                    if let Some(v) = option_slider(
+                        ui,
+                        pos2(third, third_top),
+                        slider_w,
+                        "Ray Offset",
+                        (g.angle_deg / 360.0).clamp(0.0, 1.0),
+                        &lbl,
+                        false,
+                        LABEL,
+                    ) {
+                        session.set_guide_angle_deg(v * 360.0);
                     }
                 }
                 GuideType::Symmetry => {
@@ -481,8 +647,8 @@ impl GuideEditor {
         }
     }
 
-    /// Symmetry's options over its button: vertical, horizontal, quadrant or radial; turned
-    /// instead of mirrored; assisted.
+    /// Symmetry's options over its button: vertical, horizontal, quadrant or radial; kaleidoscope vs
+    /// rotational; segment count for radial; assisted.
     fn symmetry_options(
         &mut self,
         ctx: &egui::Context,
@@ -493,18 +659,20 @@ impl GuideEditor {
     ) {
         let kinds = [SymmetryType::Vertical, SymmetryType::Horizontal, SymmetryType::Quadrant, SymmetryType::Radial];
         let chosen = kinds.iter().position(|k| *k == g.symmetry).unwrap_or(0);
-        let height = 44.0 * 4.0 + 3.0 + 14.0 + 40.0 * 2.0;
+        let radial_extra = if g.symmetry == SymmetryType::Radial { 44.0 } else { 0.0 };
+        let height = 44.0 * 4.0 + 3.0 + 14.0 + 40.0 * 2.0 + radial_extra;
         let mut open = true;
         options_menu(ctx, &mut open, button, "Guide Options", height, |ui, inner| {
             let group = Rect::from_min_size(inner.min, vec2(inner.width(), 44.0 * 4.0 + 3.0));
-            let labels = ["Vertical", "Horizontal", "Quadrant", "Radial"];
+            let labels = ["Vertical", "Horizontal", "Quadrant", "Radial / Kaleidoscope"];
             if let Some(k) = options_choices(ui, look, group, 44.0, &labels, chosen)
                 && let Some(kind) = kinds.get(k)
             {
                 session.set_guide_symmetry(*kind, g.rotational);
             }
+            let rot_label = if g.rotational { "Rotational (turned)" } else { "Kaleidoscope (mirrored)" };
             for (i, (label, on)) in
-                [("Rotational Symmetry", g.rotational), ("Assisted Drawing", g.assisted)].into_iter().enumerate()
+                [(rot_label, g.rotational), ("Assisted Drawing", g.assisted)].into_iter().enumerate()
             {
                 let row = Rect::from_min_size(
                     pos2(inner.left(), group.bottom() + 14.0 + 40.0 * i as f32),
@@ -515,7 +683,7 @@ impl GuideEditor {
                     pos2(row.left() + 6.0, row.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    15.0,
+                    14.0,
                     Weight::Regular,
                     argb(LABEL),
                 );
@@ -525,6 +693,30 @@ impl GuideEditor {
                         session.set_guide_symmetry(g.symmetry, !g.rotational);
                     } else {
                         session.set_guide_assisted(!g.assisted);
+                    }
+                }
+            }
+            if g.symmetry == SymmetryType::Radial {
+                let row =
+                    Rect::from_min_size(pos2(inner.left(), group.bottom() + 14.0 + 80.0), vec2(inner.width(), 40.0));
+                text(
+                    ui.painter(),
+                    pos2(row.left() + 6.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    &format!("Segments: {}", g.symmetry_segments),
+                    14.0,
+                    Weight::Regular,
+                    argb(LABEL),
+                );
+                let minus = Rect::from_min_size(pos2(row.right() - 72.0, row.center().y - 14.0), vec2(32.0, 28.0));
+                let plus = Rect::from_min_size(pos2(row.right() - 34.0, row.center().y - 14.0), vec2(32.0, 28.0));
+                for (r, sym, delta) in [(minus, "−", -2i32), (plus, "+", 2i32)] {
+                    ui.painter().rect_filled(r, 8.0, argb(BUTTON));
+                    text(ui.painter(), r.center(), Align2::CENTER_CENTER, sym, 16.0, Weight::Bold, argb(LABEL));
+                    if ui.interact(r, ui.scope_id().with(("seg step", sym)), Sense::click()).clicked() {
+                        let step = if g.rotational { delta / 2 } else { delta };
+                        let next = (g.symmetry_segments as i32 + step).clamp(2, 32) as u32;
+                        session.set_guide_symmetry_segments(next);
                     }
                 }
             }

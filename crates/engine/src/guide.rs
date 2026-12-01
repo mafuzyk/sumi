@@ -13,6 +13,28 @@ pub enum GuideKind {
     Isometric,
     Perspective,
     Symmetry,
+    StraightRuler,
+    CircularRuler,
+    EllipticalRuler,
+    RadialRuler,
+    ArrayRuler,
+    PerspectiveArrayRuler,
+}
+
+impl GuideKind {
+    /// Whether this kind is one of the positionable drawing rulers (rather than the four classic
+    /// grids/symmetry guides).
+    pub fn is_ruler(self) -> bool {
+        matches!(
+            self,
+            GuideKind::StraightRuler
+                | GuideKind::CircularRuler
+                | GuideKind::EllipticalRuler
+                | GuideKind::RadialRuler
+                | GuideKind::ArrayRuler
+                | GuideKind::PerspectiveArrayRuler
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,17 +91,48 @@ pub struct GuideLook {
     pub unit: LengthUnit,
 }
 
+fn default_ruler_look() -> GuideLook {
+    GuideLook { opacity: 0.78, thickness: 0.65, size: 64.0, color: 0.26, unit: LengthUnit::Pixels }
+}
+
+fn default_ruler_radius() -> [f32; 2] {
+    [180.0, 120.0]
+}
+
+fn default_repeat_count() -> u32 {
+    6
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Guide {
     pub on: bool,
     pub kind: GuideKind,
-    /// Each kind's look, in [`GuideKind`] order.
+    /// Each classic kind's look, in [`GuideKind`] order (Grid, Isometric, Perspective, Symmetry).
     pub looks: [GuideLook; 4],
-    /// Where the grid starts and the symmetry turns about (canvas pixels), and its turn (radians).
+    /// Look shared by the positionable rulers (Straight, Circular, Elliptical, Radial, Array,
+    /// Perspective Array). Defaulted so pre-0.1.5 documents deserialize cleanly.
+    #[serde(default = "default_ruler_look")]
+    pub ruler_look: GuideLook,
+    /// Where the grid/ruler sits and the symmetry turns about (canvas pixels), and its turn (radians).
     pub centre: [f32; 2],
     pub angle: f32,
+    /// Semi-axes (rx, ry) in canvas pixels for Circular (`rx`) and Elliptical (`rx, ry`) rulers.
+    #[serde(default = "default_ruler_radius")]
+    pub ruler_radius: [f32; 2],
+    /// Prevents accidental handle dragging on the canvas while locked.
+    #[serde(default)]
+    pub locked: bool,
+    /// Snap rotation handles to 15° steps.
+    #[serde(default)]
+    pub snap_angle: bool,
+    /// Division / repetition count for Array and Perspective Array rulers (2..=32).
+    #[serde(default = "default_repeat_count")]
+    pub repeat_count: u32,
+    /// Persisted radial symmetry segment count (2..=32); none uses the classic 8.
+    #[serde(default)]
+    pub symmetry_segments: Option<u32>,
     pub symmetry: SymmetryKind,
-    /// Symmetry turns copies round instead of mirroring them.
+    /// Symmetry turns copies round instead of mirroring them (false = kaleidoscope mirroring).
     pub rotational: bool,
     pub assisted: bool,
     /// Perspective's vanishing points (canvas pixels), one to three.
@@ -219,12 +272,19 @@ impl Default for Guide {
 impl Guide {
     /// A guide for a `width` × `height` canvas, off, centred on it.
     pub fn new(width: u32, height: u32) -> Guide {
+        let base_r = (width.min(height) as f32 * 0.25).clamp(40.0, 240.0);
         Guide {
             on: false,
             kind: GuideKind::Grid,
             looks: STARTS,
+            ruler_look: default_ruler_look(),
             centre: [width as f32 / 2.0, height as f32 / 2.0],
             angle: 0.0,
+            ruler_radius: [base_r, (base_r * 0.65).max(24.0)],
+            locked: false,
+            snap_angle: false,
+            repeat_count: default_repeat_count(),
+            symmetry_segments: None,
             symmetry: SymmetryKind::Vertical,
             rotational: false,
             assisted: false,
@@ -235,9 +295,10 @@ impl Guide {
     }
 
     /// How many parts radial symmetry makes: eight, or as asked for (2 to 64; even, when copies
-    /// are mirrored in between).
+    /// are mirrored in between). A plugin's runtime override (`radial`) takes precedence over the
+    /// persisted native `symmetry_segments`.
     pub fn radial_parts(&self) -> u32 {
-        match self.radial {
+        match self.radial.or(self.symmetry_segments) {
             None => 8,
             Some(n) => {
                 let n = n.clamp(2, 64);
@@ -246,8 +307,47 @@ impl Guide {
         }
     }
 
+    /// Division / repetition count clamped to a sensible range (2..=32).
+    pub fn repeats(&self) -> u32 {
+        self.repeat_count.clamp(2, 32)
+    }
+
+    /// Semi-axes (rx, ry) in canvas pixels, guarded against zero/non-finite values.
+    pub fn radii(&self) -> (f32, f32) {
+        let rx = if self.ruler_radius[0].is_finite() { self.ruler_radius[0].clamp(8.0, 8192.0) } else { 180.0 };
+        let ry = if self.ruler_radius[1].is_finite() { self.ruler_radius[1].clamp(8.0, 8192.0) } else { 120.0 };
+        (rx, ry)
+    }
+
+    /// Effective vanishing point for `PerspectiveArrayRuler` (explicit `vanishing[0]` or a default
+    /// point along `self.angle` from `centre`).
+    pub fn perspective_array_vanishing(&self) -> Vec2 {
+        if let Some(&[x, y]) = self.vanishing.first()
+            && x.is_finite()
+            && y.is_finite()
+        {
+            return Vec2::new(x, y);
+        }
+        let c = self.centre();
+        let (rx, _) = self.radii();
+        let dist = (rx * 2.5).max(240.0);
+        c + Vec2::new(self.angle.cos(), self.angle.sin()) * dist
+    }
+
     pub fn look(&self) -> GuideLook {
-        self.looks.get(self.kind as usize).copied().unwrap_or(STARTS[0])
+        if self.kind.is_ruler() {
+            self.ruler_look
+        } else {
+            self.looks.get(self.kind as usize).copied().unwrap_or(STARTS[0])
+        }
+    }
+
+    pub fn look_mut(&mut self) -> &mut GuideLook {
+        if self.kind.is_ruler() {
+            &mut self.ruler_look
+        } else {
+            self.looks.get_mut(self.kind as usize).unwrap_or(&mut self.ruler_look)
+        }
     }
 
     fn centre(&self) -> Vec2 {
@@ -336,13 +436,143 @@ impl Guide {
                     })
                     .collect()
             }
+            GuideKind::StraightRuler => {
+                let along = Vec2::new(self.angle.cos(), self.angle.sin());
+                let across = Vec2::new(-along.y, along.x);
+                let mut out = vec![(c - along * reach, c + along * reach)];
+                // Subtle ruler ticks every `size` pixels along the edge.
+                let tick = (size * 0.16).clamp(5.0, 14.0);
+                let n = (reach / size).ceil() as i32 + 1;
+                for k in -n..=n {
+                    let o = c + along * (k as f32 * size);
+                    let len = if k % 5 == 0 { tick * 1.6 } else { tick };
+                    out.push((o - across * len, o + across * len));
+                }
+                out
+            }
+            GuideKind::CircularRuler | GuideKind::EllipticalRuler => {
+                let (rx, ry_raw) = self.radii();
+                let ry = if self.kind == GuideKind::CircularRuler { rx } else { ry_raw };
+                let (ca, sa) = (self.angle.cos(), self.angle.sin());
+                let pt = |t: f32| {
+                    let lx = rx * t.cos();
+                    let ly = ry * t.sin();
+                    c + Vec2::new(lx * ca - ly * sa, lx * sa + ly * ca)
+                };
+                const SEGS: usize = 96;
+                let mut out = Vec::with_capacity(SEGS + 2);
+                for i in 0..SEGS {
+                    let t0 = TAU * i as f32 / SEGS as f32;
+                    let t1 = TAU * (i + 1) as f32 / SEGS as f32;
+                    out.push((pt(t0), pt(t1)));
+                }
+                // Crosshair showing major and minor axes.
+                let u = Vec2::new(ca, sa);
+                let v = Vec2::new(-sa, ca);
+                out.push((c - u * rx, c + u * rx));
+                out.push((c - v * ry, c + v * ry));
+                out
+            }
+            GuideKind::RadialRuler => {
+                // 36 converging guide rays around `centre` (every 10°); visually distinct from
+                // Radial Symmetry by a small centre ring.
+                const RAYS: usize = 36;
+                let mut out = Vec::with_capacity(RAYS + 16);
+                let inner = 12.0_f32;
+                for i in 0..RAYS {
+                    let a = self.angle + TAU * i as f32 / RAYS as f32;
+                    let dir = Vec2::new(a.cos(), a.sin());
+                    out.push((c + dir * inner, c + dir * reach));
+                }
+                for i in 0..16 {
+                    let t0 = TAU * i as f32 / 16.0;
+                    let t1 = TAU * (i + 1) as f32 / 16.0;
+                    out.push((c + Vec2::new(t0.cos(), t0.sin()) * inner, c + Vec2::new(t1.cos(), t1.sin()) * inner));
+                }
+                out
+            }
+            GuideKind::ArrayRuler => {
+                // Straight repetition ruler: `repeats` parallel bands spaced by `size` along
+                // `angle`, centred on `c`.
+                let count = self.repeats() as i32;
+                let along = Vec2::new(self.angle.cos(), self.angle.sin());
+                let across = Vec2::new(-along.y, along.x);
+                let span = count as f32 * size;
+                let start = c - along * (span * 0.5);
+                let mut out = Vec::with_capacity(count as usize + 2);
+                // Baseline through centre
+                out.push((start, start + along * span));
+                for k in 0..=count {
+                    let o = start + along * (k as f32 * size);
+                    out.push((o - across * reach, o + across * reach));
+                }
+                out
+            }
+            GuideKind::PerspectiveArrayRuler => {
+                // Perspective repetition ruler: converging rails from `c` to `vp`, subdivided by
+                // projective harmonic spacing (`t_k = k / (k + (N - k) * ratio)`).
+                let vp = self.perspective_array_vanishing();
+                let to_vp = vp - c;
+                let dist = to_vp.length().max(16.0);
+                let dir = to_vp * (1.0 / dist);
+                let across = Vec2::new(-dir.y, dir.x);
+                let (_, half_w) = self.radii();
+                let n = self.repeats();
+                let mut out = Vec::with_capacity(n as usize + 4);
+                let left0 = c - across * half_w;
+                let right0 = c + across * half_w;
+                // Rails converging to vanishing point + centre rail.
+                out.push((left0, vp));
+                out.push((right0, vp));
+                out.push((c, vp));
+                // Projective divisions (foreshortening factor 1.8 gives clear depth compression).
+                const FORESHORTEN: f32 = 1.8;
+                for k in 0..=n {
+                    let kf = k as f32;
+                    let nf = n as f32;
+                    let t = if k == n { 1.0 } else { (kf * FORESHORTEN) / (kf * FORESHORTEN + (nf - kf)) };
+                    let a = left0.lerp(vp, t);
+                    let b = right0.lerp(vp, t);
+                    if a.distance(b) >= 0.5 {
+                        out.push((a, b));
+                    }
+                }
+                out
+            }
         }
     }
 
-    /// Where a stamp at `p` is drawn again by the symmetry (not counting `p` itself), each with the
-    /// turn to add to its angle and whether it is mirrored.
+    /// Where a stamp at `p` is drawn again by Symmetry or Array repetition (not counting `p`
+    /// itself), each with the turn to add to its angle and whether it is mirrored.
+    /// Note: `RadialRuler` intentionally returns empty — it constrains strokes along converging
+    /// rays without replicating them (unlike `SymmetryKind::Radial`).
     pub fn copies(&self, p: Vec2) -> Vec<(Vec2, f32, bool)> {
-        if !self.on || !self.assisted || self.kind != GuideKind::Symmetry {
+        if !self.on || !self.assisted {
+            return Vec::new();
+        }
+        if self.kind == GuideKind::ArrayRuler {
+            let count = self.repeats();
+            let size = self.look().size.max(4.0);
+            let along = Vec2::new(self.angle.cos(), self.angle.sin());
+            let c = self.centre();
+            let span = count as f32 * size;
+            let origin = c - along * (span * 0.5);
+            // Determine which slot index (0..count) `p` falls into along the ruler axis so copies
+            // populate every other slot uniformly across the repetition band.
+            let proj = (p - origin).dot(along);
+            let slot = (proj / size).floor() as i32;
+            let base_slot = slot.rem_euclid(count as i32);
+            let mut out = Vec::with_capacity(count.saturating_sub(1) as usize);
+            for k in 0..(count as i32) {
+                if k == base_slot {
+                    continue;
+                }
+                let delta = (k - base_slot) as f32 * size;
+                out.push((p + along * delta, 0.0, false));
+            }
+            return out;
+        }
+        if self.kind != GuideKind::Symmetry {
             return Vec::new();
         }
         let c = self.centre();
@@ -383,17 +613,110 @@ impl Guide {
     }
 
     /// Assisted drawing: where a stroke begun at `start` goes when the input is at `p` (canvas
-    /// pixels), kept along the guide's nearest direction.
+    /// pixels), constrained to the active guide or ruler.
     pub fn assist(&self, start: Vec2, p: Vec2) -> Vec2 {
-        match self.assist_direction(start, p) {
-            Some(a) => assist_along(start, p, a),
-            None => p,
+        let mut angle = None;
+        self.constrain(start, p, None, &mut angle, 0.0)
+    }
+
+    /// Constrains a stroke sample `p` (in canvas pixels) given stroke `start`, previous constrained
+    /// position `prev`, locked linear angle `locked_angle`, and settle distance `settle` (canvas
+    /// pixels). Handles curved rulers (circular/elliptical) and radial singularities without
+    /// emitting NaN, preserving all non-positional sample dynamics (pressure, tilt, timing).
+    pub fn constrain(
+        &self,
+        start: Vec2,
+        p: Vec2,
+        prev: Option<Vec2>,
+        locked_angle: &mut Option<f32>,
+        settle: f32,
+    ) -> Vec2 {
+        if !self.on || !self.assisted || !p.is_finite() || !start.is_finite() {
+            return p;
+        }
+        match self.kind {
+            GuideKind::Symmetry | GuideKind::ArrayRuler => p,
+            GuideKind::StraightRuler => {
+                let a = *locked_angle.get_or_insert(self.angle);
+                assist_along(start, p, a)
+            }
+            GuideKind::CircularRuler => {
+                let c = self.centre();
+                let (base_r, _) = self.radii();
+                let d0 = start.distance(c);
+                let snap_band = (base_r * 0.08).clamp(6.0, 20.0);
+                let r = if d0 < 1.0 || (d0 - base_r).abs() <= snap_band { base_r } else { d0 };
+                let d = p - c;
+                let len = d.length();
+                if !len.is_finite() || len < 1e-4 {
+                    return prev.unwrap_or_else(|| c + Vec2::new(r, 0.0));
+                }
+                c + d * (r / len)
+            }
+            GuideKind::EllipticalRuler => {
+                let c = self.centre();
+                let (rx, ry) = self.radii();
+                let (ca, sa) = (self.angle.cos(), self.angle.sin());
+                // Rotate into ellipse-local coordinates (-angle).
+                let to_local = |q: Vec2| {
+                    let d = q - c;
+                    Vec2::new(d.x * ca + d.y * sa, -d.x * sa + d.y * ca)
+                };
+                let s_loc = to_local(start);
+                let k0 = (s_loc.x / rx).hypot(s_loc.y / ry);
+                let k = if !k0.is_finite() || k0 < 0.05 || (k0 - 1.0).abs() <= 0.08 { 1.0 } else { k0 };
+                let (erx, ery) = (rx * k, ry * k);
+                let p_loc = to_local(p);
+                if p_loc.length() < 1e-4 {
+                    return prev.unwrap_or(start);
+                }
+                let theta = (p_loc.y / ery).atan2(p_loc.x / erx);
+                let q_loc = Vec2::new(erx * theta.cos(), ery * theta.sin());
+                c + Vec2::new(q_loc.x * ca - q_loc.y * sa, q_loc.x * sa + q_loc.y * ca)
+            }
+            GuideKind::RadialRuler => {
+                let c = self.centre();
+                let angle = match *locked_angle {
+                    Some(a) => a,
+                    None => {
+                        let from_c = start - c;
+                        if from_c.length() >= 2.0 {
+                            let a = from_c.y.atan2(from_c.x);
+                            *locked_angle = Some(a);
+                            a
+                        } else {
+                            let d = p - c;
+                            if d.length() < settle.max(1e-3) {
+                                return c;
+                            }
+                            let a = d.y.atan2(d.x);
+                            *locked_angle = Some(a);
+                            a
+                        }
+                    }
+                };
+                assist_along(c, p, angle)
+            }
+            GuideKind::Grid | GuideKind::Isometric | GuideKind::Perspective | GuideKind::PerspectiveArrayRuler => {
+                let heading = match *locked_angle {
+                    Some(a) => a,
+                    None => {
+                        let Some(a) = self.assist_direction(start, p) else { return p };
+                        if p.distance(start) < settle {
+                            return start;
+                        }
+                        *locked_angle = Some(a);
+                        a
+                    }
+                };
+                assist_along(start, p, heading)
+            }
         }
     }
 
     /// The direction (an angle, radians) a stroke from `start` that has reached `p` is kept to:
     /// of the guide's directions, the one its movement is nearest to; none when the guide doesn't
-    /// assist (off, not assisted, or symmetry).
+    /// assist linearly (off, not assisted, symmetry, array, or curved rulers).
     pub fn assist_direction(&self, start: Vec2, p: Vec2) -> Option<f32> {
         if !self.on || !self.assisted {
             return None;
@@ -412,6 +735,11 @@ impl Guide {
         Some(match self.kind {
             GuideKind::Grid => along(&[self.angle, self.angle + PI / 2.0]),
             GuideKind::Isometric => along(&[self.angle + PI / 2.0, self.angle + FRAC_PI_6, self.angle - FRAC_PI_6]),
+            GuideKind::StraightRuler => self.angle,
+            GuideKind::RadialRuler => {
+                let to = start - self.centre();
+                if to.length() >= 1e-3 { to.y.atan2(to.x) } else { (p - self.centre()).y.atan2(p.x - self.centre().x) }
+            }
             GuideKind::Perspective => {
                 // towards one of the vanishing points, or level or upright
                 let mut dirs: Vec<f32> = self
@@ -430,7 +758,17 @@ impl Guide {
                 }
                 along(&dirs)
             }
-            GuideKind::Symmetry => return None,
+            GuideKind::PerspectiveArrayRuler => {
+                let vp = self.perspective_array_vanishing();
+                let to_vp = vp - start;
+                let ray = to_vp.y.atan2(to_vp.x);
+                let axis_to_vp = vp - self.centre();
+                let cross = axis_to_vp.y.atan2(axis_to_vp.x) + PI / 2.0;
+                along(&[ray, cross])
+            }
+            GuideKind::Symmetry | GuideKind::CircularRuler | GuideKind::EllipticalRuler | GuideKind::ArrayRuler => {
+                return None;
+            }
         })
     }
 }
@@ -584,5 +922,83 @@ mod tests {
         assert!(bar_color(0.0).iter().all(|&v| v < 0.05));
         assert!(bar_color(1.0).iter().all(|&v| v > 0.85));
         assert_eq!(bar_color(f32::NAN), bar_color(0.0));
+    }
+
+    #[test]
+    fn advanced_rulers_constrain_without_singularities_and_radial_does_not_replicate() {
+        let mut straight = on(GuideKind::StraightRuler);
+        straight.angle = FRAC_PI_6; // 30°
+        let p = straight.assist(Vec2::new(20.0, 20.0), Vec2::new(120.0, 40.0));
+        let d = p - Vec2::new(20.0, 20.0);
+        assert!((d.y.atan2(d.x) - FRAC_PI_6).abs() < 1e-4);
+        assert!(!straight.lines(200, 100).is_empty());
+
+        let mut circle = on(GuideKind::CircularRuler);
+        circle.centre = [100.0, 100.0];
+        circle.ruler_radius = [60.0, 60.0];
+        let mut ang = None;
+        let q = circle.constrain(Vec2::new(160.0, 100.0), Vec2::new(100.0, 20.0), None, &mut ang, 4.0);
+        assert!((q.distance(Vec2::new(100.0, 100.0)) - 60.0).abs() < 1e-3);
+        // Passing exactly through the center falls back cleanly without NaN.
+        let sing = circle.constrain(Vec2::new(160.0, 100.0), Vec2::new(100.0, 100.0), Some(q), &mut ang, 4.0);
+        assert!(sing.is_finite());
+        assert_eq!(sing, q);
+
+        let mut ellipse = on(GuideKind::EllipticalRuler);
+        ellipse.centre = [100.0, 100.0];
+        ellipse.ruler_radius = [80.0, 40.0];
+        ellipse.angle = 0.25;
+        let mut eang = None;
+        let eq = ellipse.constrain(Vec2::new(180.0, 100.0), Vec2::new(100.0, 190.0), None, &mut eang, 4.0);
+        assert!(eq.is_finite());
+        assert!(!ellipse.lines(200, 200).is_empty());
+
+        // Radial ruler constrains along converging rays AND does NOT replicate stamps (unlike Radial Symmetry).
+        let mut radial = on(GuideKind::RadialRuler);
+        radial.centre = [100.0, 100.0];
+        assert!(radial.copies(Vec2::new(140.0, 100.0)).is_empty(), "radial ruler must not mirror/replicate");
+        let mut rang = None;
+        let rq = radial.constrain(Vec2::new(140.0, 100.0), Vec2::new(160.0, 130.0), None, &mut rang, 4.0);
+        assert!((rq.y - 100.0).abs() < 1e-3 && (rq.x - 160.0).abs() < 1e-3);
+
+        // Array ruler replicates uniformly across its repeat slots.
+        let mut arr = on(GuideKind::ArrayRuler);
+        arr.centre = [100.0, 50.0];
+        arr.repeat_count = 4;
+        arr.ruler_look.size = 30.0;
+        let copies = arr.copies(Vec2::new(50.0, 50.0));
+        assert_eq!(copies.len(), 3);
+        assert!(!arr.lines(200, 100).is_empty());
+
+        // Perspective array ruler draws converging rails + foreshortened crossbars and assists.
+        let mut parr = on(GuideKind::PerspectiveArrayRuler);
+        parr.centre = [100.0, 180.0];
+        parr.vanishing = vec![[100.0, 20.0]];
+        parr.repeat_count = 5;
+        assert!(parr.lines(200, 200).len() >= 6);
+        let pq = parr.assist(Vec2::new(100.0, 180.0), Vec2::new(104.0, 120.0));
+        assert!((pq.x - 100.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn pre_015_guide_json_deserializes_with_defaults() {
+        let old = serde_json::json!({
+            "on": true,
+            "kind": "Grid",
+            "looks": STARTS,
+            "centre": [100.0, 100.0],
+            "angle": 0.0,
+            "symmetry": "Vertical",
+            "rotational": false,
+            "assisted": true,
+            "vanishing": [],
+            "set_up": true
+        });
+        let g: Guide = serde_json::from_value(old).unwrap();
+        assert!(!g.locked);
+        assert!(!g.snap_angle);
+        assert_eq!(g.repeats(), 6);
+        assert_eq!(g.radii(), (180.0, 120.0));
+        assert_eq!(g.radial_parts(), 8);
     }
 }

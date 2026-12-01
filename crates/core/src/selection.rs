@@ -153,6 +153,20 @@ impl CanvasSession {
     /// `threshold` (0..1) of its colour join the selection. While `live` (the
     /// threshold being dragged) each call replaces the last one's shape; the last call is not live.
     pub fn select_by_colour(&self, x: f32, y: f32, threshold: f32, join: SelectionJoin, live: bool) {
+        self.select_by_colour_mode(x, y, threshold, join, live, true);
+    }
+
+    /// Like [`CanvasSession::select_by_colour`], choosing between contiguous flood (`contiguous = true`)
+    /// and global colour-range matching across the whole canvas (`contiguous = false`).
+    pub fn select_by_colour_mode(
+        &self,
+        x: f32,
+        y: f32,
+        threshold: f32,
+        join: SelectionJoin,
+        live: bool,
+        contiguous: bool,
+    ) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let Some(seed) = st.window_texel(x, y) else { return };
@@ -171,14 +185,14 @@ impl CanvasSession {
         };
         let Some(flood) = flood.or_else(|| {
             let flood = ColourFlood::new(w, h, &pixels, seed)?;
-            if live {
+            if live && contiguous {
                 flood.work_out_reach();
             }
             Some(flood)
         }) else {
             return;
         };
-        let shape = flood.mask(threshold);
+        let shape = if contiguous { flood.mask(threshold) } else { flood.mask_global(threshold) };
         let before = st.selection_before.clone().flatten();
         st.selection = before.clone();
         if live {
@@ -188,7 +202,8 @@ impl CanvasSession {
             // the drag ends: one step from before it
             st.join(shape, join, false);
             st.selection_before = None;
-            st.record_selection(before, "Automatic Selection");
+            let step_name = if contiguous { "Automatic Selection" } else { "Color Range Selection" };
+            st.record_selection(before, step_name);
         }
         self.shared.frame(st);
     }

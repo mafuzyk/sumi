@@ -27,10 +27,14 @@ const BADGE_BG: Themed = Themed(0xFF211E20, 0xFFFBF8F3);
 pub enum RailTool {
     Brush,
     Smudge,
+    BlurBrush,
     Erase,
+    Shape,
     Bucket,
     LassoFill,
+    SurroundingFill,
     LassoErase,
+    SurroundingErase,
     MagicWand,
     Selection,
     Transform,
@@ -45,6 +49,8 @@ pub enum RailTool {
 #[derive(Clone, Copy)]
 pub struct RailState {
     pub tool: ToolKind,
+    pub blur_brush: bool,
+    pub shape_tool: bool,
     pub bucket: bool,
     pub lasso: Option<LassoAction>,
     pub select_kind: Option<SelectKind>,
@@ -59,6 +65,8 @@ impl Default for RailState {
     fn default() -> Self {
         Self {
             tool: ToolKind::Paint,
+            blur_brush: false,
+            shape_tool: false,
             bucket: false,
             lasso: None,
             select_kind: None,
@@ -115,7 +123,12 @@ pub fn show(
     state: &RailState,
 ) -> Option<RailTool> {
     let dim = panel::chrome_dim(ctx);
-    let paint_active = !state.bucket && state.lasso.is_none() && state.select_kind.is_none() && !state.transform;
+    let paint_active = !state.bucket
+        && !state.shape_tool
+        && !state.blur_brush
+        && state.lasso.is_none()
+        && state.select_kind.is_none()
+        && !state.transform;
     let magic_wand_active = state.select_kind == Some(SelectKind::Automatic);
     let select_active = state.select_kind.is_some() && !magic_wand_active;
 
@@ -137,6 +150,14 @@ pub fn show(
             divider_before: false,
         },
         Slot {
+            tool: RailTool::BlurBrush,
+            icon: &icons::ADJUST_BLUR,
+            tip: "Blur Brush (paint localized Gaussian Blur)",
+            active: state.blur_brush,
+            badge: Badge::None,
+            divider_before: false,
+        },
+        Slot {
             tool: RailTool::Erase,
             icon: &icons::ERASE,
             tip: "Eraser (E)",
@@ -145,12 +166,20 @@ pub fn show(
             divider_before: false,
         },
         Slot {
+            tool: RailTool::Shape,
+            icon: &icons::RECTANGLE_SHAPE,
+            tip: "Geometric Shape (Line, Polyline, Bezier, Ellipse, Rect, Polygon, Star, Arrow)",
+            active: state.shape_tool,
+            badge: Badge::None,
+            divider_before: true,
+        },
+        Slot {
             tool: RailTool::Bucket,
             icon: &icons::COLOR_FILL,
             tip: "Bucket Fill (click canvas to fill)",
             active: state.bucket,
             badge: Badge::None,
-            divider_before: true,
+            divider_before: false,
         },
     ];
 
@@ -158,16 +187,16 @@ pub fn show(
         slots.push(Slot {
             tool: RailTool::LassoFill,
             icon: &icons::FREEHAND,
-            tip: "Lasso Fill (draw shape to fill)",
-            active: state.lasso == Some(LassoAction::Fill),
+            tip: "Lasso Fill (right-click for Surrounding Fill)",
+            active: matches!(state.lasso, Some(LassoAction::Fill | LassoAction::SurroundingFill)),
             badge: Badge::FillDot,
             divider_before: false,
         });
         slots.push(Slot {
             tool: RailTool::LassoErase,
             icon: &icons::FREEHAND,
-            tip: "Lasso Erase (draw shape to erase)",
-            active: state.lasso == Some(LassoAction::Erase),
+            tip: "Lasso Erase (right-click for Surrounding Erase)",
+            active: matches!(state.lasso, Some(LassoAction::Erase | LassoAction::SurroundingErase)),
             badge: Badge::Minus,
             divider_before: false,
         });
@@ -310,8 +339,13 @@ pub fn show(
 
                 if resp.clicked() {
                     chosen = Some(slot.tool);
-                } else if slot.tool == RailTool::Symmetry && resp.secondary_clicked() {
-                    chosen = Some(RailTool::SymmetryEdit);
+                } else if resp.secondary_clicked() {
+                    chosen = match slot.tool {
+                        RailTool::Symmetry => Some(RailTool::SymmetryEdit),
+                        RailTool::LassoFill => Some(RailTool::SurroundingFill),
+                        RailTool::LassoErase => Some(RailTool::SurroundingErase),
+                        _ => chosen,
+                    };
                 }
 
                 y += btn_h + BUTTON_GAP;
