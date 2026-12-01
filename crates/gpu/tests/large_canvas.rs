@@ -9,7 +9,6 @@
 //! 100 layers did on an 11.5 GB tablet: the crop step takes about three canvases' layers).
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::unwrap_used)]
 
 use sumi_engine::brush::{GrainMode, Rendering};
 use sumi_engine::document::Document;

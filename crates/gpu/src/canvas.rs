@@ -3771,12 +3771,14 @@ impl Canvas {
                 }
                 Op::MergeDown { upper, lower, before, masks, .. } => {
                     read.extend(contents(before, *upper));
+                    read.extend(clip_base_and_mask(before, *upper));
                     read.extend(masks.iter().map(|(_, m)| *m));
                     written.extend(masks.iter().map(|(l, _)| *l));
                     written.push(*lower);
                 }
                 Op::MergeMany { uppers, lower, before, masks, .. } => {
                     read.extend(uppers.iter().flat_map(|u| contents(before, *u)));
+                    read.extend(uppers.iter().flat_map(|u| clip_base_and_mask(before, *u)));
                     read.extend(masks.iter().map(|(_, m)| *m));
                     written.extend(masks.iter().map(|(l, _)| *l));
                     written.push(*lower);
@@ -4295,6 +4297,7 @@ impl Canvas {
             | Op::MergeMany { before: d, .. }
             | Op::ApplyMask { before: d, .. }
             | Op::Flatten { before: d, .. }
+            | Op::Flip { before: Some(d), .. }
             | Op::Release { before: Some(d), .. }
             | Op::Write { before: Some(d), .. } = op
             {
@@ -4310,6 +4313,8 @@ impl Canvas {
         self.parked.retain(|id, _| keep.contains(id));
         self.pictures.retain(|id, _| keep.contains(id));
         self.needed_at.retain(|id, _| keep.contains(id));
+        self.versions.retain(|id, _| keep.contains(id));
+        self.changed.retain(|id| keep.contains(id));
     }
 
     /// Records and submits everything queued, recomposites what changed and draws to `target`.
@@ -6084,15 +6089,25 @@ impl Canvas {
         lower: LayerId,
     ) -> Option<()> {
         let settings = doc.layer(upper)?;
-        let clip = doc.clip_base(upper).and_then(|id| self.layers.get(&id));
+        let clip_id = doc.clip_base(upper);
+        let clip = clip_id.and_then(|id| self.layers.get(&id));
+        let clip_mask = clip_id
+            .and_then(|b| doc.mask_of(b))
+            .filter(|m| doc.layer(*m).is_some_and(|l| l.visible))
+            .and_then(|m| self.layers.get(&m))
+            .map(|m| &m.view);
+        let clip_opacity = clip_id
+            .and_then(|id| doc.layer(id))
+            .map_or(1.0, |l| if l.visible { l.opacity.clamp(0.0, 1.0) } else { 0.0 });
         let up = self.layers.get(&upper)?;
         let uniform = LayerUniform {
-            opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
+            opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) * clip_opacity } else { 0.0 },
             blend: settings.blend.id(),
             clipped: u32::from(clip.is_some()),
+            clip_masked: if clip_mask.is_some() { 1.0 } else { 0.0 },
             ..Default::default()
         };
-        self.blend_down(device, encoder, uniforms, &up.view, clip.map(|c| &c.view), uniform, lower)
+        self.blend_down(device, encoder, uniforms, &up.view, clip.map(|c| &c.view), clip_mask, uniform, lower)
     }
 
     /// `upper` blended into layer `lower` (through `clip`, as `uniform` says), by way of the
@@ -6105,12 +6120,18 @@ impl Canvas {
         uniforms: &mut UniformData,
         upper: &wgpu::TextureView,
         clip: Option<&wgpu::TextureView>,
+        clip_mask: Option<&wgpu::TextureView>,
         uniform: LayerUniform,
         lower: LayerId,
     ) -> Option<()> {
         let low = self.layers.get(&lower)?;
         let offset = uniforms.push(&uniform);
-        let bind = self.quad(device, [upper, &self.stroke_view, clip.unwrap_or(&self.stroke_view), &low.view]);
+        let bind = self.quad_masked(
+            device,
+            [upper, &self.stroke_view, clip.unwrap_or(&self.stroke_view), &low.view],
+            &self.stroke_view,
+            clip_mask.unwrap_or(&self.stroke_view),
+        );
         let (scratch, scratch_view) = self.scratch.get(device);
         let mut pass = render_pass(encoder, "merge", scratch_view, wgpu::LoadOp::Load);
         pass.set_pipeline(&self.pipelines.blend);
@@ -6200,7 +6221,8 @@ impl Canvas {
     }
 
     /// Group `group` of `doc` composited and blended into layer `into` with the group's opacity
-    /// and mode.
+    /// and mode. Pass-through groups blend each child directly against `into` so child blend modes
+    /// (Multiply, Screen, Add, etc.) interact with `into` rather than transparency.
     fn draw_group_onto(
         &self,
         device: &wgpu::Device,
@@ -6211,14 +6233,32 @@ impl Canvas {
         into: LayerId,
     ) -> Option<()> {
         let settings = doc.layer(group)?;
+        if !settings.visible || settings.opacity <= 0.0 {
+            return Some(());
+        }
+        if settings.passes_through() {
+            for child_id in doc.members(Some(group)) {
+                let Some(child) = doc.layer(child_id) else { continue };
+                match child.kind {
+                    LayerKind::Paint => {
+                        self.blend_layer_into(device, encoder, uniforms, doc, child_id, into);
+                    }
+                    LayerKind::Group => {
+                        self.draw_group_onto(device, encoder, uniforms, doc, child_id, into);
+                    }
+                    LayerKind::Mask => {}
+                }
+            }
+            return Some(());
+        }
         // the group's pixels as they are: a draft's look is the window's alone
         let view = self.composite_group(device, doc, encoder, uniforms, self.full(), group, &HashSet::new())?;
         let uniform = LayerUniform {
-            opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
+            opacity: settings.opacity.clamp(0.0, 1.0),
             blend: settings.blend.id(),
             ..Default::default()
         };
-        self.blend_down(device, encoder, uniforms, view, None, uniform, into)
+        self.blend_down(device, encoder, uniforms, view, None, None, uniform, into)
     }
 
     /// Makes sure there is a pair of group textures for each of `depth` levels.
@@ -7210,9 +7250,10 @@ impl Canvas {
                 if painted.is_empty() {
                     continue;
                 }
-                // a normal item draws in place; another mode writes the stack's other texture, which
-                // has to be whole
-                let normal = doc.layer(item).is_some_and(|l| l.blend == BlendMode::Normal);
+                // A normal paint layer (or a pass-through group whose visible descendants are all
+                // normal) draws in place; any non-normal blend writes the stack's other ping-pong
+                // texture, which must be composited over the full canvas.
+                let normal = plain(doc, item);
                 let rect = if normal { painted } else { full };
                 // brought back now (the slow part, so the time taken counts), the staged pixels sent
                 // on now and then so they don't pile up
@@ -7551,8 +7592,9 @@ impl Canvas {
         current: &mut usize,
     ) {
         let clip = doc.clip_base(layer.id);
-        let clip_visible = clip.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
-        if !layer.visible || !clip_visible || layer.opacity <= 0.0 {
+        let clip_layer = clip.and_then(|id| doc.layer(id));
+        let clip_opacity = clip_layer.map_or(1.0, |l| if l.visible { l.opacity.clamp(0.0, 1.0) } else { 0.0 });
+        if !layer.visible || clip_opacity <= 0.0 || layer.opacity <= 0.0 {
             return;
         }
         let Some(gpu_layer) = self.layers.get(&layer.id) else { return };
@@ -7568,7 +7610,7 @@ impl Canvas {
         // the stroke being drawn shows on its layer, or through the mask it is painting
         let stroke = self.active.filter(|s| (s.layer == layer.id || Some(s.layer) == mask) && !s.pencil);
         let uniform = LayerUniform {
-            opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity,
+            opacity: layer.opacity.clamp(0.0, 1.0) * look.opacity * clip_opacity,
             tint: look.tint,
             stroke_mode: match stroke.map(|s| s.style.tool) {
                 None => STROKE_NONE,
@@ -8820,13 +8862,8 @@ impl Canvas {
         read_texture(gpu, &layer.texture, self.width, self.height)
     }
 
-    /// A bind group of four textures (layer, stroke, clip base, backdrop) plus the grains.
-    fn quad(&self, device: &wgpu::Device, views: [&wgpu::TextureView; 4]) -> wgpu::BindGroup {
-        let [a, b, c, d] = views;
-        self.quad_masked(device, [a, b, c, d], &self.stroke_view, &self.stroke_view)
-    }
-
-    /// As [`Self::quad`], with the layer's mask and the mask of the base it is clipped to.
+    /// A bind group of four textures (layer, stroke, clip base, backdrop), the layer's mask,
+    /// the second stroke texture, the clip base's mask, and the grains.
     fn quad_masked(
         &self,
         device: &wgpu::Device,
@@ -10766,11 +10803,19 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
     let (width, height) = (rect.width(), rect.height());
     let row = width as usize * 4;
     let padded = row.div_ceil(256) * 256;
-    let size = (padded * height as usize) as u64;
-    let buffer = gpu.readback_buffer(size);
-    // a texture there was no memory for (or one its device let go) copies nothing, and the buffer
-    // would give back what it held before, another layer's pixels perhaps: the read fails instead
+    let Some(size_usize) = padded.checked_mul(height as usize) else {
+        return Readback::Failed("readback buffer size overflow".to_owned());
+    };
+    let size = size_usize as u64;
+    let max_buf = gpu.device.limits().max_buffer_size;
+    if size == 0 || size > max_buf {
+        return Readback::Failed(format!("readback buffer {size} bytes exceeds GPU limit ({max_buf})"));
+    }
+    // a texture or buffer there was no memory for (or one its device let go) copies nothing, and
+    // the buffer would give back what it held before, another layer's pixels perhaps: fail instead
+    let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let buffer = gpu.readback_buffer(size);
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
     encoder.copy_texture_to_buffer(
         copy_at(texture, rect.x0, rect.y0),
@@ -10785,7 +10830,9 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
         extent(width, height),
     );
     gpu.queue.submit([encoder.finish()]);
-    if let Some(e) = pollster::block_on(invalid.pop()) {
+    let invalid = pollster::block_on(invalid.pop());
+    let memory = pollster::block_on(memory.pop());
+    if let Some(e) = memory.or(invalid) {
         return Readback::Failed(e.to_string());
     }
     let (tx, rx) = mpsc::channel();

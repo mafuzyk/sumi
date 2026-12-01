@@ -67,8 +67,9 @@ impl Filters {
         self.said.take()
     }
 
-    /// The one open ends, and what its undo step is called.
-    pub(crate) fn close(&mut self) -> Option<String> {
+    /// The one open ends, and what its undo step is called. Keeps it in `last` so Reset/Undo can
+    /// reopen the same filter without recompiling; `release_canvas()` drops `Filters` on tab close.
+    pub(crate) fn close(&mut self, _commit: bool) -> Option<String> {
         let closed = self.open.take()?;
         let name = closed.name.clone();
         self.last = Some(closed);

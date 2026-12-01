@@ -368,10 +368,15 @@ impl TimeLapse {
             picture
         };
         let path = self.frame_path(st.count);
+        let tmp = self.dir.join(format!(".frame-{:06}-{}.tmp", st.count, std::process::id()));
         let written = fs::create_dir_all(&self.dir).map_err(|e| e.to_string()).and_then(|()| {
-            let file = fs::File::create(&path).map_err(|e| e.to_string())?;
-            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(BufWriter::new(file), JPEG_QUALITY);
-            picture.write_with_encoder(encoder).map_err(|e| e.to_string())
+            let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut writer = BufWriter::new(file);
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY);
+            picture.write_with_encoder(encoder).map_err(|e| e.to_string())?;
+            std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+            writer.into_inner().map_err(|e| e.into_error().to_string())?.sync_all().map_err(|e| e.to_string())?;
+            fs::rename(&tmp, &path).map_err(|e| e.to_string())
         });
         match written {
             Ok(()) => {
@@ -380,6 +385,7 @@ impl TimeLapse {
                 true
             }
             Err(e) => {
+                let _ = fs::remove_file(&tmp);
                 log::warn!("keeping a time-lapse frame: {e}");
                 self.failed();
                 false
@@ -608,14 +614,25 @@ impl TimeLapse {
         }
         let mut ends = Vec::with_capacity(counted.len());
         let mut end = 0u32;
+        let mut moved: Vec<(Option<String>, String)> = Vec::with_capacity(counted.len());
         for (i, (s, Mp4 { frames, .. })) in t.segments.iter().zip(&counted).enumerate() {
             let to = self.segment_path(i);
-            if fs::rename(s, &to).or_else(|_| fs::copy(s, &to).map(|_| ())).is_err() {
-                for j in 0..i {
-                    let _ = fs::remove_file(self.segment_path(j));
+            let renamed = fs::rename(s, &to).is_ok();
+            let copied = !renamed && fs::copy(s, &to).is_ok();
+            if !renamed && !copied {
+                // Restore moved sources before removing any copies so fallback decode still has them.
+                for (src, dst) in moved {
+                    if let Some(src) = src {
+                        if fs::rename(&dst, &src).is_err() {
+                            let _ = fs::remove_file(&dst);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&dst);
+                    }
                 }
                 return false;
             }
+            moved.push((renamed.then(|| s.clone()), to));
             end = end.saturating_add(*frames);
             ends.push(end);
         }
@@ -650,7 +667,14 @@ impl TimeLapse {
     /// The videos whose frames are still pictures too: what an app reads back before those
     /// pictures go ([`Self::drop_clip_frames`]), a header not saying that a device can read it.
     pub fn clips_with_pictures(&self) -> Vec<TimeLapseClip> {
-        self.clips().into_iter().filter(|c| self.frame_path(c.first).exists()).collect()
+        let present: Vec<u32> = frame_files(&self.dir).into_iter().filter_map(|p| frame_index(&p)).collect();
+        self.clips()
+            .into_iter()
+            .filter(|c| {
+                let end = c.first.saturating_add(c.frames);
+                present.iter().any(|&idx| idx >= c.first && idx < end)
+            })
+            .collect()
     }
 
     /// The frames kept as pictures that its videos hold too, gone (as the artwork file keeps a

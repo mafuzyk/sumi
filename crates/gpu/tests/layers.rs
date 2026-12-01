@@ -2,7 +2,6 @@
 //! undo (skipped where the machine has none).
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use sumi_engine::document::{BlendMode, Document, LayerId};
 use sumi_engine::geom::Vec2;
@@ -1149,7 +1148,11 @@ fn a_canvas_makes_its_scratch_and_second_composite_only_once_wanted() {
     let mut doc = Document::new(side, side);
     // the first canvas makes the device's pipelines; the second is measured
     let _first = Canvas::new(&gpu, &doc).unwrap();
-    let before = allocated(&gpu);
+    let before_rep = {
+        gpu.flush();
+        gpu.device.generate_allocator_report()
+    };
+    let before = before_rep.as_ref().map(|r| r.total_allocated_bytes);
     let mut canvas = Canvas::new(&gpu, &doc).unwrap();
     canvas.render(&gpu, &mut doc, None);
     let per = u64::from(side * side);
@@ -1161,16 +1164,29 @@ fn a_canvas_makes_its_scratch_and_second_composite_only_once_wanted() {
     );
     let small = 256 * 4 + 1;
     assert_eq!(canvas.texture_bytes(), per * (4 + 4 + 8) + images + small);
-    // the allocator agrees, give or take its rounding of the small ones and the buffers (2 MB, or
-    // a tenth where a driver rounds more: Adreno's comes to 2.2 MB over 26 MB)
-    if let (Some(a), Some(b)) = (before, allocated(&gpu)) {
-        let made = b.saturating_sub(a);
-        let allowed = (2 << 20).max(canvas.texture_bytes() / 10);
+    // the allocator agrees, give or take its rounding of the small ones, buffers, and per-slice
+    // mip-chain alignment on the brush texture arrays (AMD Radeon Vulkan aligns each 85 KiB slice
+    // of `shapes` and `grains` to 128 KiB, ~+50% of `images`, while Adreno rounds ~2.2 MB over 26 MB)
+    let after_rep = {
+        gpu.flush();
+        gpu.device.generate_allocator_report()
+    };
+    if let (Some(a), Some(rep)) = (before, &after_rep) {
+        let made = rep.total_allocated_bytes.saturating_sub(a);
+        let allowed = (2 << 20).max(canvas.texture_bytes() / 10) + images / 2;
         assert!(
             made.abs_diff(canvas.texture_bytes()) < allowed,
-            "allocated {made}, counted {}",
+            "allocated {made}, counted {}, allowed {allowed}",
             canvas.texture_bytes()
         );
+        // Verify none of the on-demand canvas textures were allocated before they were needed.
+        if let Some(before_rep) = &before_rep {
+            for forbidden in ["composite 2", "scratch", "second stroke"] {
+                let before_n = before_rep.allocations.iter().filter(|x| x.name == forbidden).count();
+                let after_n = rep.allocations.iter().filter(|x| x.name == forbidden).count();
+                assert_eq!(after_n, before_n, "on-demand texture `{forbidden}` was allocated eagerly");
+            }
+        }
     }
     // a layer of a blend mode wants the composite's second texture, a stroke by a mode the scratch
     let id = doc.current();
@@ -1216,5 +1232,81 @@ fn the_gpu_memory_set_aside_stays_near_what_is_used() {
     let after = reserved(&gpu).unwrap_or(0);
     assert!(after.saturating_sub(between) <= 8 << 20, "{} MB for a read back", (after - between) >> 20);
     assert!(between >= before);
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn remake_cache_preserves_passthrough_group_multiply_semantics() {
+    let Some(gpu) = Gpu::headless().ok() else { return eprintln!("skipped: no GPU") };
+    let mut doc = Document::new(16, 16);
+    let base = doc.current();
+    let child = doc.add_layer();
+    doc.set_current(child);
+    let _group = doc.group_chosen().unwrap();
+    doc.set_blend(child, BlendMode::Multiply);
+    let top = doc.add_layer();
+
+    let mut uncached = Canvas::new(&gpu, &doc).unwrap();
+    let mut cached = Canvas::new(&gpu, &doc).unwrap();
+    cached.set_cache_composites(true);
+
+    // Warm yellow base (255, 255, 0) + cyan Multiply child (0, 255, 255) -> green (0, 255, 0).
+    let yellow: Vec<u8> = std::iter::repeat_n([255u8, 255, 0, 255], 16 * 16).flatten().collect();
+    let cyan: Vec<u8> = std::iter::repeat_n([0u8, 255, 255, 255], 16 * 16).flatten().collect();
+    let clear = vec![0u8; 16 * 16 * 4];
+    for c in [&mut uncached, &mut cached] {
+        c.upload_layer(&gpu, base, &yellow).unwrap();
+        c.upload_layer(&gpu, child, &cyan).unwrap();
+        c.upload_layer(&gpu, top, &clear).unwrap();
+    }
+
+    doc.set_current(top);
+    uncached.render(&gpu, &mut doc, None);
+    cached.render(&gpu, &mut doc, None);
+    while cached.busy() {
+        cached.render(&gpu, &mut doc, None);
+    }
+
+    let expected = uncached.read_composite(&gpu).unwrap();
+    let actual = cached.read_composite(&gpu).unwrap();
+    assert_eq!(actual, expected, "cached composite must preserve pass-through group Multiply");
+    assert_eq!(&actual[..4], &[0, 255, 0, 255]);
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn merge_down_respects_clip_base_mask() {
+    let Some(gpu) = Gpu::headless().ok() else { return eprintln!("skipped: no GPU") };
+    let mut doc = Document::new(8, 8);
+    let base = doc.current();
+    let mask = doc.add_mask(base).unwrap();
+    let mid = doc.add_layer();
+    let upper = doc.add_layer();
+    assert!(doc.set_clipped(mid, true));
+    assert!(doc.set_clipped(upper, true));
+
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let white: Vec<u8> = std::iter::repeat_n([255u8, 255, 255, 255], 8 * 8).flatten().collect();
+    let red: Vec<u8> = std::iter::repeat_n([255u8, 0, 0, 255], 8 * 8).flatten().collect();
+    let mut half_mask = vec![0u8; 8 * 8 * 4];
+    for y in 0..8 {
+        for x in 0..8 {
+            let v = if x < 4 { 255 } else { 0 };
+            let i = (y * 8 + x) * 4;
+            half_mask[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    canvas.upload_layer(&gpu, base, &white).unwrap();
+    canvas.upload_layer(&gpu, mask, &half_mask).unwrap();
+    canvas.upload_layer(&gpu, mid, &white).unwrap();
+    canvas.upload_layer(&gpu, upper, &red).unwrap();
+    canvas.render(&gpu, &mut doc, None);
+
+    let before = canvas.read_composite(&gpu).unwrap();
+    canvas.merge_down(upper, mid, doc.clone(), None);
+    assert!(doc.finish_merge_down(upper));
+    canvas.render(&gpu, &mut doc, None);
+    let after = canvas.read_composite(&gpu).unwrap();
+    assert_eq!(after, before, "merging clipped layers must preserve the clip base mask");
     assert_eq!(gpu.errors(), 0);
 }

@@ -126,8 +126,9 @@ fn stroke_pixel(p: vec2<i32>) -> StrokePixel {
         var raw = textureSampleLevel(grains, grain_smp, uv, lu.grain, select(level, 0.0, sharp && !own)).r;
         if (sharp) {
             if (own) {
-                // unfiltered: the texel under it at its level
-                let l = i32(round(level));
+                // unfiltered: the texel under it at its level, clamped to the mip chain
+                let max_level = max(i32(textureNumLevels(grains)) - 1, 0);
+                let l = clamp(i32(round(level)), 0, max_level);
                 raw = textureLoad(grains, vec2<i32>(fract(uv) * vec2<f32>(textureDimensions(grains, l))), lu.grain, l).r;
             } else {
                 raw = sharp_grain(raw, uv);

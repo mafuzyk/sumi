@@ -238,9 +238,19 @@ impl State {
             return;
         }
         let within = if commit && self.transform.is_some() { self.changed_since_begin() } else { None };
+        let moved = match (commit, self.transform.as_ref(), self.selection.as_ref()) {
+            (true, Some(t), Some(mask)) => match t.warp() {
+                Some(mesh) => Some(mask.warped(&warp::triangles(&mesh, t.source(), MESH_STEPS))),
+                None => Homography::quad_to_quad(t.content(), t.source()).map(|h| mask.moved(|p| h.apply(p))),
+            },
+            _ => None,
+        };
         if self.transform.take().is_some()
             && let Some(canvas) = self.canvas.as_mut()
         {
+            if commit && moved.is_some() {
+                canvas.mark_steps();
+            }
             if commit {
                 canvas.name_next_step(match self.transform_mode {
                     sumi_engine::transform::TransformMode::Freeform => "non-uniform transform",
@@ -252,6 +262,14 @@ impl State {
             match within {
                 Some(within) => canvas.end_transform_within(commit, within),
                 None => canvas.end_transform(commit),
+            }
+            if let Some(moved) = moved {
+                self.flush();
+                let before = self.selection.replace(moved);
+                self.record_selection(before, "move");
+                if let Some(canvas) = self.canvas.as_mut() {
+                    canvas.collapse_steps();
+                }
             }
         }
     }
@@ -630,25 +648,14 @@ impl CanvasSession {
         }
     }
 
-    /// Ends the transform: `commit` keeps it as one undo step, otherwise the layer is put back.
+    /// Ends the transform: `commit` keeps it (and any moved selection) as one undo step,
+    /// otherwise the layer is put back.
     pub fn transform_end(&self, commit: bool) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if let Some(t) = st.transform.as_ref() {
-            // a selection moves with what it took
-            let moved = match (commit, st.selection.as_ref()) {
-                (true, Some(mask)) => match t.warp() {
-                    Some(mesh) => Some(mask.warped(&warp::triangles(&mesh, t.source(), MESH_STEPS))),
-                    None => Homography::quad_to_quad(t.content(), t.source()).map(|h| mask.moved(|p| h.apply(p))),
-                },
-                _ => None,
-            };
+        if st.transform.is_some() {
             st.end_transform(commit);
             st.flush();
-            if let Some(moved) = moved {
-                let before = st.selection.replace(moved);
-                st.record_selection(before, "move");
-            }
             st.revision += 1;
             st.scene_back_from_tool();
             self.shared.frame(st);

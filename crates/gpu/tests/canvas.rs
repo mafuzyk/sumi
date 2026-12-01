@@ -1,7 +1,6 @@
 //! The canvas on a real GPU (skipped where the machine has none).
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use sumi_engine::brush::{Brush, Rendering, Shape, Source, Taper};
 use sumi_engine::document::Document;

@@ -210,6 +210,8 @@ enum StudioTab {
     Comic,
 }
 
+pub type SavingJob = (Arc<CanvasSession>, std::sync::mpsc::Receiver<Result<(PathBuf, u64), String>>);
+
 pub struct Interface {
     pub actions: Vec<Action>,
     /// Where the canvas shows, clear of the bar (points).
@@ -250,7 +252,7 @@ pub struct Interface {
     inserting: Vec<std::sync::mpsc::Receiver<(Inserted, bool)>>,
     /// Save As jobs currently being written, each paired with its originating session so switching
     /// tabs mid-save never assigns the path to the wrong artwork.
-    pub saving: Vec<(Arc<CanvasSession>, std::sync::mpsc::Receiver<Result<(PathBuf, u64), String>>)>,
+    pub saving: Vec<SavingJob>,
     open: Option<Popover>,
     /// The background's colour being picked, in the colour panel shown in the Layers panel's
     /// place.
@@ -489,7 +491,9 @@ impl Interface {
                 Err(std::sync::mpsc::TryRecvError::Empty) => pending.push((sess, rx)),
                 Ok(Ok((path, edits))) => completed.push((sess, path, edits)),
                 Ok(Err(e)) => crate::files::tell("Can't save", &e),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    crate::files::tell("Can't save", "The background save stopped unexpectedly.");
+                }
             }
         }
         let busy = !pending.is_empty();
@@ -965,6 +969,9 @@ impl Interface {
             self.plugin_alert(&ctx);
             self.note_alert(&ctx);
             self.export_card.show(&ctx, &mut self.look);
+            if let Some(said) = self.time_lapse.show(&ctx, &mut self.look, &session.name()) {
+                crate::files::tell("Time-lapse", said);
+            }
             self.touch_companion(&ctx, session);
             if self.show_interface_button(&ctx) {
                 self.toggle_bars(session);
@@ -986,8 +993,8 @@ impl Interface {
         );
         self.colours_dock_rect = colours_dock;
         crate::panel::colours_dock_at(&ctx, colours_dock);
-        let colours_same_side = colours_dock
-            .is_some_and(|c| (c.center().x <= ctx.content_rect().center().x) == !self.prefs.right_handed);
+        let colours_same_side =
+            colours_dock.is_some_and(|c| (c.center().x <= ctx.content_rect().center().x) == !self.prefs.right_handed);
         let tool_rail = (!colours_same_side)
             .then(|| crate::tool_rail::rect(ctx.content_rect(), self.top_inset(), self.prefs.right_handed))
             .flatten();
@@ -1300,18 +1307,27 @@ impl Interface {
                         ui.set_max_size(header.size());
                         ui.allocate_exact_size(header.size(), egui::Sense::hover());
                         let painter = ui.painter();
-                        painter.rect_filled(header, 0.0, crate::look::receded(argb(crate::panel::DOCK_HEADER_FILL), dim));
+                        painter.rect_filled(
+                            header,
+                            0.0,
+                            crate::look::receded(argb(crate::panel::DOCK_HEADER_FILL), dim),
+                        );
                         let edge_x = if !self.prefs.right_handed { header.left() } else { header.right() };
                         painter.line_segment(
                             [egui::pos2(edge_x, header.top()), egui::pos2(edge_x, header.bottom())],
                             Stroke::new(1.0, argb(crate::panel::DOCK_EDGE)),
                         );
                         painter.line_segment(
-                            [egui::pos2(header.left(), header.bottom() - 0.5), egui::pos2(header.right(), header.bottom() - 0.5)],
+                            [
+                                egui::pos2(header.left(), header.bottom() - 0.5),
+                                egui::pos2(header.right(), header.bottom() - 0.5),
+                            ],
                             Stroke::new(1.0, argb(crate::panel::DOCK_EDGE)),
                         );
-                        let toggle_rect =
-                            Rect::from_min_size(egui::pos2(header.right() - 32.0, header.top() + 3.0), vec2(26.0, 24.0));
+                        let toggle_rect = Rect::from_min_size(
+                            egui::pos2(header.right() - 32.0, header.top() + 3.0),
+                            vec2(26.0, 24.0),
+                        );
                         let tabs = [
                             (StudioTab::Colour, "Colour"),
                             (StudioTab::Brushes, "Brushes"),
@@ -3481,6 +3497,7 @@ impl Interface {
     fn canvas_shown(&self) -> bool {
         !(self.studio.open
             || self.time_lapse.replaying()
+            || self.time_lapse.blocking()
             || self.animated_export.is_some()
             || self.lighting.open
             || self.crop.open
@@ -4057,7 +4074,8 @@ mod layers_dock_tests {
                 state.dock_rect.and_then(|dock| crate::navigator::Navigator::shown(dock, false)).map(|(s, _)| s);
             assert_eq!(section.is_some(), shown, "the dock shows upper studio slot ({width}x{height})");
             if let Some(section) = section {
-                let studio_colour = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("colours compact studio slot"));
+                let studio_colour =
+                    egui::LayerId::new(egui::Order::Middle, egui::Id::unique("colours compact studio slot"));
                 assert_eq!(
                     ctx.layer_id_at(section.center()),
                     Some(studio_colour),
@@ -4122,8 +4140,10 @@ mod layers_dock_tests {
 
     #[test]
     fn status_bar_shown_respects_fullscreen_modals_and_compact_widths() {
-        let mut ui = Interface::default();
-        ui.dock_rect = Some(Rect::from_min_max(pos2(1140.0, pc::BAR_HEIGHT), pos2(1440.0, 900.0)));
+        let mut ui = Interface {
+            dock_rect: Some(Rect::from_min_max(pos2(1140.0, pc::BAR_HEIGHT), pos2(1440.0, 900.0))),
+            ..Interface::default()
+        };
         assert!(ui.status_bar_shown(1440.0));
         // compact width without dock still fits >= 240
         ui.dock_rect = None;

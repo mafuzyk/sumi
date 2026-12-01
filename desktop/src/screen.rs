@@ -264,6 +264,9 @@ impl Screen {
         self.config = configure(&self.gpu, &self.surface, (width, height), INTERFACE_WIDE);
         if let Some(format) = self.config.as_ref().map(|c| c.format).filter(|f| *f != self.format) {
             self.format = format;
+            // Dropping `pad` ensures `draw_pad` recreates its texture and registers it on the new
+            // renderer with the updated surface format.
+            self.pad = None;
             self.renderer = egui_wgpu::Renderer::new(&self.gpu.device, format, egui_wgpu::RendererOptions::default());
         }
     }
@@ -312,7 +315,8 @@ impl Screen {
     /// Draws `pad` (the brush studio's drawing pad) into its own picture, `size` pixels (made again
     /// at another size); returns the interface's name for the picture, to show it with.
     pub fn draw_pad(&mut self, pad: &CanvasSession, size: (u32, u32), started: Instant) -> egui::TextureId {
-        let size = (size.0.max(1), size.1.max(1));
+        let max_side = self.gpu.max_texture_size().max(1);
+        let size = (size.0.clamp(1, max_side), size.1.clamp(1, max_side));
         let config = self.config.as_ref();
         let screen = config.map_or(sumi_engine::profile::Profile::Srgb, screen_profile);
         if self.pad.as_ref().is_none_or(|p| p.size != size) {
@@ -394,15 +398,23 @@ impl Screen {
         };
         let size = (config.width, config.height);
         let (format, screen) = (config.format, screen_profile(config));
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.resize(size.0, size.1);
-                return Some(Duration::ZERO);
+                if self.gpu.is_lost() {
+                    return None;
+                }
+                let live = self.window.inner_size();
+                if is_minimised(live) {
+                    self.config = None;
+                    return None;
+                }
+                self.resize(live.width, live.height);
+                return Some(SURFACE_RETRY);
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return None,
+            wgpu::CurrentSurfaceTexture::Timeout => return Some(SURFACE_RETRY),
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => return None,
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let canvas_after = session.and_then(|s| s.draw(&view, format, size, screen, started));
@@ -439,6 +451,10 @@ impl Screen {
         queue.submit(uploads.into_iter().chain([encoder.finish()]));
         self.window.pre_present_notify();
         queue.present(frame);
+        if suboptimal && !self.gpu.is_lost() {
+            let live = self.window.inner_size();
+            self.resize(live.width, live.height);
+        }
         // the backend shows: a crash from now on isn't its start's
         crate::startup::gpu_shown();
         // on OpenGL the canvases' pipelines once there is a window to see

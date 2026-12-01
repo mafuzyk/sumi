@@ -145,7 +145,6 @@ pub use liquify::liquify_reach;
 pub use modes::{ModeButton, ModeSwitch, Modes, mode_switch};
 pub use palettes::{PaletteInfo, Palettes, colour_name};
 pub use pick::Pick;
-pub use pour::{PourOptions, PourSource};
 pub use pickers::{
     disc_picture, disc_to_square, disc_to_square_point, harmony_wheel, p3_hsv_of, p3_hsv_to_rgb, rgb_to_p3_hsv,
     square_to_disc, square_to_disc_point, triangle_picture, triangle_point, triangle_sv,
@@ -159,6 +158,7 @@ pub use plugins::{
     PluginSwitch, Plugins, plugin_file_most_bytes, plugin_slider_along, plugin_slider_at, plugin_slider_shown,
     plugin_slider_whole,
 };
+pub use pour::{PourOptions, PourSource};
 pub use presets::{
     CanvasPreset, P3, SRGB, per_inch, preset_height, preset_label, preset_number, preset_width, presets_from_json,
     presets_json, profile_chip, standard_presets,
@@ -1395,7 +1395,6 @@ impl Shared {
 }
 
 /// A canvas being painted: the document, the brush, the input and the renderer.
-
 pub struct CanvasSession {
     pub(crate) shared: Arc<Shared>,
     /// Itself, for what it hands plugins told of an event.
@@ -2129,6 +2128,14 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         st.closed = true;
         st.canvas = None;
+        st.crop_undo = None;
+        st.crop_redo = None;
+        st.preview = None;
+        st.sharp = sharp::Sharp::default();
+        st.display_lut = None;
+        st.picker_program = None;
+        st.filters = plugin_filter::Filters::default();
+        st.colour_source = None;
         st.pending_pixels.clear();
         st.scene = None;
     }

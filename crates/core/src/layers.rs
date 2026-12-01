@@ -273,7 +273,6 @@ pub(crate) fn resident_budget() -> u64 {
 }
 
 /// How many layers a canvas holds, has, and of which kinds.
-
 pub struct LayerStats {
     /// Layers with pixels (paint layers and masks) the canvas can hold; each of a model's texture
     /// sets holds this many. The counts below are of all of them.
@@ -329,6 +328,21 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if let Some(canvas) = st.canvas.as_mut() {
+            canvas.let_go_of_spares();
+        }
+        // Drop crop_redo if newer edits already invalidated it; otherwise trim spare textures on
+        // held crop canvases too.
+        if st
+            .crop_redo
+            .as_ref()
+            .is_some_and(|(_, _, steps)| st.canvas.as_ref().is_some_and(|c| c.steps_made() != *steps))
+        {
+            st.crop_redo = None;
+        }
+        if let Some((canvas, _)) = st.crop_undo.as_mut() {
+            canvas.let_go_of_spares();
+        }
+        if let Some((canvas, _, _)) = st.crop_redo.as_mut() {
             canvas.let_go_of_spares();
         }
         if let Some(gpu) = st.gpu.as_ref() {
@@ -583,12 +597,15 @@ impl CanvasSession {
         if !st.doc.has_room(1) {
             return None;
         }
-        let Some(mask) = st.doc.add_mask(LayerId(id)) else { return None };
+        let mask = st.doc.add_mask(LayerId(id))?;
         st.apply_drafts();
         let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
         let uploaded = if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
             canvas.upload_layer(gpu, mask, &white)
         } else {
+            // Queue white pixels so when the GPU canvas initializes later the mask starts visible
+            // instead of zero-initialized (transparent black).
+            st.pending_pixels.push((mask, crate::project::Opened::Pixels(white)));
             Ok(())
         };
         if let Err(e) = uploaded {

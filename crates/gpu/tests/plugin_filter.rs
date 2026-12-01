@@ -3,7 +3,6 @@
 //! what stops them, and a guard broken here would stop a whole machine's graphics driver.
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

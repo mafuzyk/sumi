@@ -277,7 +277,7 @@ impl State {
                 Some(Filter::Zoom { .. }) => None,
                 _ => Some("adjustment"),
             };
-            let filter = self.filters.close();
+            let filter = self.filters.close(commit);
             if let (true, Some(name)) = (commit, filter.as_deref().or(name)) {
                 canvas.name_next_step(name);
             }

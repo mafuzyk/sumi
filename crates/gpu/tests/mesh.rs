@@ -1,7 +1,6 @@
 //! 3D painting's model view: drawn with depth, textured and lit.
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use sumi_engine::mesh::read_obj;
 use sumi_gpu::{Gpu, MeshView, Orbit, read_texture, wgpu};

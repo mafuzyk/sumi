@@ -50,11 +50,14 @@ impl Projection {
         if self.drawn == Some(showing) {
             return;
         }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        let (frame, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => (f, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => (f, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                let size = (config.width, config.height);
-                self.resize(gpu, size.0, size.1);
+                if !gpu.is_lost() {
+                    let live = self.window.inner_size();
+                    self.resize(gpu, live.width, live.height);
+                }
                 return;
             }
             _ => return,
@@ -87,6 +90,10 @@ impl Projection {
         }
         self.window.pre_present_notify();
         gpu.queue.present(frame);
+        if suboptimal && !gpu.is_lost() {
+            let live = self.window.inner_size();
+            self.resize(gpu, live.width, live.height);
+        }
         self.drawn = Some(showing);
     }
 }
