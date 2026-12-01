@@ -1,6 +1,6 @@
 //! Crash-recovery snapshots for open documents.
 //!
-//! Periodically writes a self-contained `.sumi` snapshot plus a `.origin` JSON sidecar into
+//! Periodically writes a self-contained `.sumi` snapshot plus a `.origin` metadata sidecar into
 //! `app_dir()/recovery/`. Snapshots never overwrite the user's original file, are cleaned up on
 //! manual save, tab close, or normal exit, and are surfaced in the Gallery after an unexpected exit.
 
@@ -37,6 +37,21 @@ pub fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Generates a non-zero session ID unique across process launches so a new launch's tabs never
+/// collide with, hide, or overwrite an earlier crashed run's recovery snapshots.
+pub fn next_session_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    // SplitMix64 mixing so rapid calls and different PIDs/launches stay collision-free.
+    let mut z = nanos.wrapping_add(pid.rotate_left(21)).wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)).max(1)
+}
+
 fn safe_stem(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -64,7 +79,8 @@ fn backup_paths(recovery: &Path, origin: &Path) -> (PathBuf, PathBuf) {
     (recovery.with_file_name(r_bak), origin.with_file_name(o_bak))
 }
 
-/// Writes `bytes` + sidecar JSON atomically into `dir` using temp files and `.bak` rollback.
+/// Writes `bytes` and metadata into `dir` using temp files and `.bak` rollback.
+#[cfg(test)]
 pub fn write_recovery_in(dir: &Path, identity: &RecoveryIdentity, bytes: &[u8]) -> std::io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let tmp_data = dir.join(format!(".sumi-rec-{:016x}.sumi.tmp", identity.session_id));
@@ -146,101 +162,131 @@ fn parse_identity(raw: &[u8]) -> Option<RecoveryIdentity> {
 }
 
 fn commit_pair(dir: &Path, identity: &RecoveryIdentity, tmp_data: &Path) -> std::io::Result<PathBuf> {
+    let result = commit_staged_pair(dir, identity, tmp_data);
+    if result.is_err() {
+        let _ = fs::remove_file(tmp_data);
+        let _ = fs::remove_file(dir.join(format!(".sumi-rec-{:016x}.origin.tmp", identity.session_id)));
+    }
+    result
+}
+
+fn lock_recoveries(dir: &Path) -> std::io::Result<fs::File> {
+    // A second instance may list or dismiss recoveries while the first is publishing one.
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn commit_staged_pair(dir: &Path, identity: &RecoveryIdentity, tmp_data: &Path) -> std::io::Result<PathBuf> {
+    let _lock = lock_recoveries(dir)?;
     let target = dir.join(base_name(identity.session_id, &identity.name));
     let origin = origin_path(&target);
     let tmp_origin = dir.join(format!(".sumi-rec-{:016x}.origin.tmp", identity.session_id));
-    let sidecar = serialize_identity(identity);
-    let write_origin = (|| {
+    {
         let mut f = fs::File::create(&tmp_origin)?;
-        f.write_all(&sidecar)?;
+        f.write_all(&serialize_identity(identity))?;
         f.sync_all()?;
-        Ok::<(), std::io::Error>(())
-    })();
-    if let Err(err) = write_origin {
-        let _ = fs::remove_file(tmp_data);
-        let _ = fs::remove_file(&tmp_origin);
-        return Err(err);
     }
 
-    // Remove any stale snapshots with an older stem for the same `session_id`.
-    remove_other_stems_in(dir, identity.session_id, &target);
-
+    restore_interrupted_pair(&target)?;
     let (data_bak, origin_bak) = backup_paths(&target, &origin);
     let _ = fs::remove_file(&data_bak);
     let _ = fs::remove_file(&origin_bak);
 
-    let had_data = target.exists();
-    let had_origin = origin.exists();
-    if had_data {
-        fs::rename(&target, &data_bak)?;
-    }
-    if had_origin && let Err(err) = fs::rename(&origin, &origin_bak) {
-        if had_data {
-            let _ = fs::rename(&data_bak, &target);
+    let commit = (|| {
+        if target.is_file() {
+            fs::rename(&target, &data_bak)?;
         }
-        let _ = fs::remove_file(tmp_data);
-        let _ = fs::remove_file(&tmp_origin);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(tmp_data, &target).and_then(|()| fs::rename(&tmp_origin, &origin)) {
-        let _ = fs::remove_file(tmp_data);
-        let _ = fs::remove_file(&tmp_origin);
-        if had_data {
-            let _ = fs::rename(&data_bak, &target);
+        if origin.is_file() {
+            fs::rename(&origin, &origin_bak)?;
         }
-        if had_origin {
-            let _ = fs::rename(&origin_bak, &origin);
+        fs::rename(tmp_data, &target)?;
+        if let Err(err) = fs::rename(&tmp_origin, &origin) {
+            let _ = fs::remove_file(&target);
+            return Err(err);
         }
+        Ok(())
+    })();
+    if let Err(err) = commit {
+        restore_interrupted_pair(&target)?;
         return Err(err);
     }
 
     let _ = fs::remove_file(&data_bak);
     let _ = fs::remove_file(&origin_bak);
+    // Only remove older stems for this session_id after the new pair is safely committed.
+    remove_session_files(dir, identity.session_id, Some(&target));
     Ok(target)
 }
 
-fn remove_other_stems_in(dir: &Path, session_id: u64, keep: &Path) {
-    let suffix = format!("-{session_id:016x}.sumi");
+fn snapshot_name(name: &str) -> Option<(&str, u64)> {
+    if name.starts_with('.') {
+        return None;
+    }
+    let (stem, _) = name.split_once(".sumi")?;
+    let (_, id) = stem.rsplit_once('-')?;
+    (id.len() == 16).then_some(())?;
+    let id = u64::from_str_radix(id, 16).ok()?;
+    let live_name = name.get(..stem.len() + ".sumi".len())?;
+    matches!(name.get(live_name.len()..)?, "" | ".origin" | ".bak" | ".origin.bak").then_some((live_name, id))
+}
+
+fn remove_session_files(dir: &Path, session_id: u64, keep: Option<&Path>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
+    let keep = keep.and_then(Path::file_name);
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
-        if name.ends_with(&suffix) {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(origin_path(&path));
+        let name = entry.file_name();
+        if let Some((live_name, id)) = name.to_str().and_then(snapshot_name)
+            && id == session_id
+            && keep != Some(std::ffi::OsStr::new(live_name))
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
 
+fn restore_interrupted_pair(target: &Path) -> std::io::Result<()> {
+    let origin = origin_path(target);
+    let (data_bak, origin_bak) = backup_paths(target, &origin);
+    if target.is_file() && origin.is_file() {
+        return Ok(());
+    }
+    // Publish the sidecar last in both directions. Its absence means the new pair is incomplete.
+    if data_bak.is_file() {
+        fs::rename(&data_bak, target)?;
+    }
+    if target.is_file() && !origin.is_file() && origin_bak.is_file() {
+        fs::rename(&origin_bak, &origin)?;
+    }
+    Ok(())
+}
+
 /// Lists recoverable snapshots in `dir`, excluding any active `session_id`s, newest first.
 pub fn list_recoveries_in(dir: &Path, exclude_sessions: &[u64]) -> Vec<RecoveryEntry> {
+    let lock = lock_recoveries(dir).ok();
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with('.') || !name.ends_with(".sumi") {
-            continue;
+    let mut snapshots = std::collections::BTreeSet::new();
+    for name in entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()) {
+        if let Some((live_name, id)) = snapshot_name(&name)
+            && !exclude_sessions.contains(&id)
+        {
+            snapshots.insert((dir.join(live_name), id));
         }
-        if !path.is_file() {
+    }
+    for (path, id) in snapshots {
+        if (lock.is_some() && restore_interrupted_pair(&path).is_err()) || !path.is_file() {
             continue;
         }
         let sidecar = origin_path(&path);
         let Ok(raw) = fs::read(&sidecar) else { continue };
         let Some(identity) = parse_identity(&raw) else { continue };
-        if exclude_sessions.contains(&identity.session_id) {
+        if identity.session_id != id {
             continue;
         }
         found.push(RecoveryEntry { path, identity });
     }
-    found.sort_by(|a, b| b.identity.saved_unix.cmp(&a.identity.saved_unix));
+    found.sort_by_key(|a| std::cmp::Reverse(a.identity.saved_unix));
     found
 }
 
@@ -250,16 +296,8 @@ pub fn list_recoveries(exclude_sessions: &[u64]) -> Vec<RecoveryEntry> {
 
 /// Removes any snapshot and `.origin` sidecar matching `session_id` in `dir`.
 pub fn remove_recovery_in(dir: &Path, session_id: u64) {
-    let suffix = format!("-{session_id:016x}.sumi");
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.ends_with(&suffix) {
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(origin_path(&path));
-        }
-    }
+    let Ok(_lock) = lock_recoveries(dir) else { return };
+    remove_session_files(dir, session_id, None);
 }
 
 pub fn remove_recovery(session_id: u64) {
@@ -313,5 +351,81 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].identity.session_id, 22);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_session_id_is_unique_and_orphaned_bak_is_recovered() {
+        let a = next_session_id();
+        let b = next_session_id();
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(a, b);
+
+        let dir = std::env::temp_dir().join(format!("sumi-recovery-bak-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let id = RecoveryIdentity {
+            session_id: a,
+            name: "Recovered From Bak".to_owned(),
+            original: None,
+            artwork_dir: Some("art-bak".to_owned()),
+            generation: 3,
+            saved_unix: 999,
+        };
+        let rec = dir.join(base_name(id.session_id, &id.name));
+        let orig = origin_path(&rec);
+        let (rec_bak, orig_bak) = backup_paths(&rec, &orig);
+        fs::write(&rec_bak, b"PK\x03\x04bak").unwrap();
+        fs::write(&orig_bak, serialize_identity(&id)).unwrap();
+
+        let listed = list_recoveries_in(&dir, &[]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].identity.session_id, a);
+        assert_eq!(fs::read(&listed[0].path).unwrap(), b"PK\x03\x04bak");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_survives_every_interrupted_rename() {
+        let id = RecoveryIdentity {
+            session_id: next_session_id(),
+            name: "Interrupted Sketch".to_owned(),
+            original: None,
+            artwork_dir: None,
+            generation: 1,
+            saved_unix: 100,
+        };
+        let newer = RecoveryIdentity { generation: 2, saved_unix: 200, ..id.clone() };
+        let dir = std::env::temp_dir().join(format!("sumi-recovery-{:016x}", id.session_id));
+        for steps in 1..=4 {
+            let case = dir.join(steps.to_string());
+            let path = write_recovery_in(&case, &id, b"old package").unwrap();
+            let origin = origin_path(&path);
+            let (data_bak, origin_bak) = backup_paths(&path, &origin);
+            fs::rename(&path, &data_bak).unwrap();
+            if steps >= 2 {
+                fs::rename(&origin, &origin_bak).unwrap();
+            }
+            if steps >= 3 {
+                fs::write(&path, b"new package").unwrap();
+            }
+            if steps == 4 {
+                fs::write(&origin, serialize_identity(&newer)).unwrap();
+            }
+
+            assert!(list_recoveries_in(&case, &[id.session_id]).is_empty());
+            assert!(data_bak.is_file(), "an active session's backup must stay untouched");
+            let entries = list_recoveries_in(&case, &[]);
+            assert_eq!(entries.len(), 1, "interrupted after rename {steps}");
+            let expected = if steps == 4 { &newer } else { &id };
+            assert_eq!(&entries[0].identity, expected, "interrupted after rename {steps}");
+            let bytes: &[u8] = if steps == 4 { b"new package" } else { b"old package" };
+            assert_eq!(fs::read(&entries[0].path).unwrap(), bytes);
+
+            remove_recovery_in(&case, id.session_id);
+            assert!(list_recoveries_in(&case, &[]).is_empty());
+            assert!(!data_bak.exists() && !origin_bak.exists());
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
