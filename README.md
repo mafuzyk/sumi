@@ -144,14 +144,14 @@ cargo test --workspace
 ## Studio capabilities
 
 - **Brushes:** pressure and stylus tilt controls, custom shape and grain textures, stabilization, taper, wet colour mixing, colour dynamics, and interactive editing in **Brush Studio**.
-- **Layers & memory:** 27 blend modes, per-layer opacity, alpha lock, clipping masks, layer masks, and nested groups — layers outside the active GPU working set stay compressed until touched.
+- **Layers & memory:** 29 blend modes, per-layer opacity, alpha lock, clipping masks, layer masks, and nested groups — layers outside the active GPU working set stay compressed until touched.
 - **Colour:** disc, classic, harmony, and value pickers, custom swatch palettes, eyedropper, and ColourDrop flood fill by dragging a swatch onto the canvas.
 - **Selection & transform:** automatic, freehand, rectangle, ellipse, and polyline selection tools (add, remove, invert, feather) paired with freeform, uniform, distort, and warp transforms with snapping.
 - **Adjustments & effects:** hue/saturation/brightness, colour balance, curves, gradient map, Gaussian/motion/perspective blur, noise, sharpen, bloom, glitch, halftone, chromatic aberration, liquify, and clone — applied to a layer or painted selectively with a brush.
 - **Guides & typography:** 2D grid, isometric, perspective, and symmetry drawing guides, native text tool, and a floating reference image window.
 - **Animation & time-lapse:** Animation Assist, Page Assist, background time-lapse recording with `30 fps` wall-clock replay and timeline seeking, plus `GIF`, `APNG`, `MP4`, and `HEVC` export.
 - **3D painting:** load `OBJ`, `USD`, and `USDZ` models, paint directly onto 3D meshes or project through view space with environment lighting, and export textured `OBJ` / `USDZ` / maps.
-- **Files & plugins:** gallery thumbnails and artwork stacks; imports `.sumi`, `.procraft`, `PSD`, `CLIP STUDIO` (`.clip`), `Krita` (`.kra`), `PDF`, and standard rasters; exports `.sumi`, `PSD`, `PDF`, layered `PDF`, `PNG`, `JPEG`, `TIFF`, `CLIP STUDIO`, and `Krita`. Extensible via `.sumi-plugin` bundles containing `WGSL` shaders or sandboxed WebAssembly modules under *Prefs › Plugins*.
+- **Files & plugins:** gallery thumbnails and artwork stacks; imports `.sumi`, `.procraft`, `PSD`, `CLIP STUDIO` (`.clip`), `Krita` (`.kra`), `PDF`, and standard rasters; exports `.sumi`, `PSD`, `PDF`, layered `PDF`, `PNG`, `JPEG`, and `TIFF` (`.clip` and `.kra` are import-only). Extensible via `.sumi-plugin` bundles containing `WGSL` shaders or sandboxed WebAssembly modules under *Prefs › Plugins*.
 
 ---
 
@@ -162,7 +162,7 @@ cargo test --workspace
 | `crates/engine` | Document model, brush kernels, stroke geometry, compressed tile storage |
 | `crates/gpu` | `wgpu` rendering pipeline, display compositing, shader filters |
 | `crates/core` | Canvas session orchestration, tools, gallery management, multi-format exports |
-| `crates/sumi-clip` | High-level `CLIP STUDIO` and `Krita` document reading and writing |
+| `crates/sumi-clip` | High-level `CLIP STUDIO` (`.clip`) and `Krita` (`.kra`) document import and palette reading |
 | `crates/clip-core` | Vendored low-level `.clip` / `.kra` parser (`GPL-3.0-or-later`) |
 | `desktop` | Cross-platform `egui` desktop UI, in-window file choosers, audio/video bridges |
 

@@ -152,12 +152,14 @@ pub fn read(bytes: &[u8]) -> Result<Imported, ReadError> {
         items = root.array("layers");
     }
     // the archive lists the top first; ours goes bottom first
+    let mut active_groups = Vec::new();
     for item in items.iter().rev() {
         add_item(
             &canvas,
             item,
             None,
             cap,
+            &mut active_groups,
             &mut with_pixels,
             &mut layers,
             &mut pixels,
@@ -637,6 +639,8 @@ fn orient(src: Vec<u8>, w: usize, h: usize, bpp: usize, turns: u32, flip_x: bool
     out
 }
 
+const MAX_GROUP_DEPTH: usize = 64;
+
 /// Adds an archived item (a layer with its mask, or a group with what it holds, top first) to
 /// `layers`, bottom first. `with_pixels` counts the layers with pixels added so far, which may not
 /// pass `cap`: the most a canvas this size holds (see [`crate::document::layer_cap_for`]).
@@ -646,6 +650,7 @@ fn add_item(
     item: &Object<'_>,
     parent: Option<LayerId>,
     cap: usize,
+    active_groups: &mut Vec<u64>,
     with_pixels: &mut usize,
     layers: &mut Vec<Layer>,
     pixels: &mut Vec<(LayerId, Vec<u8>)>,
@@ -653,20 +658,45 @@ fn add_item(
     next: &mut u64,
     uuids: &mut Vec<(String, LayerId)>,
 ) -> Result<(), ReadError> {
+    // Cap total entries (including empty groups) to block exponential DAG amplification.
+    if layers.len() >= cap.saturating_mul(4).saturating_add(256) {
+        return Err(ReadError::TooLarge);
+    }
     let mut id = || {
         let i = LayerId(*next);
-        *next += 1;
+        *next = next.saturating_add(1);
         i
     };
     let held = item.int("animationHeldLength").and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
     match item.class() {
         Some("SilicaGroup") | Some("ValkyrieGroup") => {
+            let uid = item.uid();
+            if active_groups.len() >= MAX_GROUP_DEPTH || active_groups.contains(&uid) {
+                return Err(ReadError::Damaged("cyclic or overly deep layer group"));
+            }
+            active_groups.push(uid);
             let gid = id();
             holds.extend(held.map(|n| (gid, n)));
             // the group sits above what it holds
             for child in item.array("children").iter().rev() {
-                add_item(canvas, child, Some(gid), cap, with_pixels, layers, pixels, holds, next, uuids)?;
+                if let Err(err) = add_item(
+                    canvas,
+                    child,
+                    Some(gid),
+                    cap,
+                    active_groups,
+                    with_pixels,
+                    layers,
+                    pixels,
+                    holds,
+                    next,
+                    uuids,
+                ) {
+                    active_groups.pop();
+                    return Err(err);
+                }
             }
+            active_groups.pop();
             layers.push(Layer {
                 id: gid,
                 name: item.string("name").unwrap_or_else(|| "New group".to_owned()),
@@ -1465,10 +1495,12 @@ fn write_tiles(zip: &mut ZipWriter, uuid: &str, px: &[u8], w: u32, h: u32, bpp: 
         let packed = applz4::encode(&raw);
         Some(Ready::of(&packed, packed.len() < raw.len()))
     };
-    // packed side by side, added in order (a tile whose thread stopped is left out)
+    // packed side by side, added in order; fall back synchronously if a worker panicked/failed
+    // so non-blank tiles are never silently dropped from exported packages.
     let packed = crate::par::side_by_side(&tiles, pack);
-    for (&(tx, ty), ready) in tiles.iter().zip(packed) {
-        if let Some(ready) = ready.flatten() {
+    for (tile, ready) in tiles.iter().zip(packed) {
+        let (tx, ty) = *tile;
+        if let Some(ready) = ready.unwrap_or_else(|| pack(tile)) {
             zip.add_ready(&format!("{uuid}/{tx}~{ty}.lz4"), ready);
         }
     }

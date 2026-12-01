@@ -34,7 +34,7 @@ fn main() {
                 );
             }
             for (id, pixels) in &imported.pixels {
-                let painted = pixels.chunks_exact(4).filter(|px| px.get(3).is_some_and(|a| *a != 0)).count();
+                let painted = pixels.as_chunks::<4>().0.iter().filter(|&&[.., a]| a != 0).count();
                 println!("  pixels {:?}: {} painted of {}", id, painted, pixels.len() / 4);
             }
             for warning in &imported.warnings {

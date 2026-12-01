@@ -1659,7 +1659,7 @@ impl StrokeBuilder {
         }
         let step = last_input.pos - before;
         let mut reach = step.length();
-        if reach.is_nan() || reach <= 1e-3 {
+        if !reach.is_finite() || reach <= 1e-3 {
             return 0.0;
         }
         let mut heading = step.y.atan2(step.x);
@@ -1707,7 +1707,7 @@ impl StrokeBuilder {
             return;
         };
         let seg = from.pos.distance(to.pos);
-        if seg.is_nan() || seg <= 1e-4 {
+        if !seg.is_finite() || seg <= 1e-4 {
             self.head = Some(PathPoint { pos: from.pos, ..to });
             return;
         }

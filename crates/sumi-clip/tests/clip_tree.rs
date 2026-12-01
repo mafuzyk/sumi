@@ -146,10 +146,7 @@ fn a_pass_through_group_with_opacity_is_approximated_and_named() {
     let group = imported.document.layers().iter().find(|layer| layer.name == "Overlay").expect("the group");
     assert_eq!(group.blend, BlendMode::Normal);
     assert!((group.opacity - 0.5).abs() < 1e-4, "opacity kept: {}", group.opacity);
-    assert_eq!(
-        imported.warnings,
-        [ImportWarning::GroupPassThroughApproximated { layer: "Overlay".to_owned() }]
-    );
+    assert_eq!(imported.warnings, [ImportWarning::GroupPassThroughApproximated { layer: "Overlay".to_owned() }]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -343,7 +340,7 @@ fn masked(name: &str, lock_flags: Option<(bool, bool, bool)>, mask_painted: bool
     writer.add_layer_mask(paint).unwrap();
     let coverage = if mask_painted { 255 } else { 0 };
     let mut mask = vec![0_u8; 8 * 6 * 4];
-    for px in mask.chunks_exact_mut(4) {
+    for px in mask.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 0, coverage]);
     }
     writer.set_mask_pixels(paint, &mask, 8, 6).unwrap();
@@ -412,7 +409,7 @@ fn adjustment_layers_and_painted_group_masks_are_handled_with_warnings() {
     let group = writer.add_folder(0, "MaskedGroup").unwrap();
     writer.add_folder_mask(group, 8, 6).unwrap();
     let mut mask = vec![0_u8; 8 * 6 * 4];
-    for px in mask.chunks_exact_mut(4) {
+    for px in mask.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0, 0, 0, 255]);
     }
     writer.set_mask_pixels(group, &mask, 8, 6).unwrap();

@@ -3,8 +3,17 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use sumi_clip::{ImportError, ImportWarning, import};
+use sumi_clip::{ImportError, ImportWarning};
 use sumi_engine::document::{BlendMode, LayerKind, layer_cap_for};
+
+/// Shared gate so `a_snapshot_directory_is_removed_after_a_successful_and_a_failed_import` does
+/// not observe live temporary snapshot directories owned by sibling tests running in parallel.
+static SNAPSHOT_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn import(path: &Path) -> Result<sumi_clip::ImportedArtwork, ImportError> {
+    let _shared = SNAPSHOT_GATE.read().unwrap_or_else(|e| e.into_inner());
+    sumi_clip::import(path)
+}
 
 /// A `.kra` written for one test, removed with its directory when the test ends.
 struct Temp {
@@ -339,9 +348,9 @@ fn a_transform_mask_is_warned_as_state_not_read() {
     );
     let file = fixture("transformmask", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255]))]);
     let imported = import(file.path()).unwrap();
-    assert!(imported
-        .warnings
-        .contains(&ImportWarning::StateNotRead { layer: "Moved".to_owned(), what: "transform mask" }));
+    assert!(
+        imported.warnings.contains(&ImportWarning::StateNotRead { layer: "Moved".to_owned(), what: "transform mask" })
+    );
 }
 
 #[test]
@@ -357,9 +366,9 @@ fn a_filter_mask_is_warned_as_state_not_read() {
     );
     let file = fixture("filtermask", &xml, &[("canvas/layers/layer0", raster_tile(4, |_, _| [10, 20, 30, 255]))]);
     let imported = import(file.path()).unwrap();
-    assert!(imported
-        .warnings
-        .contains(&ImportWarning::StateNotRead { layer: "Filtered".to_owned(), what: "filter mask" }));
+    assert!(
+        imported.warnings.contains(&ImportWarning::StateNotRead { layer: "Filtered".to_owned(), what: "filter mask" })
+    );
 }
 
 #[test]
@@ -640,10 +649,7 @@ fn a_pass_through_group_at_partial_opacity_is_approximated_and_named() {
     let imported = import(file.path()).unwrap();
     let group = imported.document.layers().iter().find(|l| l.name == "Translucent").expect("group imported");
     assert_eq!(group.blend, BlendMode::Normal);
-    assert_eq!(
-        imported.warnings,
-        [ImportWarning::GroupPassThroughApproximated { layer: "Translucent".to_owned() }]
-    );
+    assert_eq!(imported.warnings, [ImportWarning::GroupPassThroughApproximated { layer: "Translucent".to_owned() }]);
 }
 
 #[test]
@@ -685,7 +691,10 @@ fn a_mask_placed_away_from_the_origin_shifts_coverage() {
         &xml,
         &[
             ("canvas/layers/layer0", raster_tile(4, |_, _| [200, 100, 50, 255])),
-            ("canvas/layers/mask0.pixelselection", raster_tile(1, |x, y| [0, 0, 0, if x < 2 && y < 2 { 255 } else { 0 }])),
+            (
+                "canvas/layers/mask0.pixelselection",
+                raster_tile(1, |x, y| [0, 0, 0, if x < 2 && y < 2 { 255 } else { 0 }]),
+            ),
         ],
     );
     let imported = import(file.path()).unwrap();
@@ -847,14 +856,15 @@ fn snapshot_directories() -> std::collections::HashSet<PathBuf> {
 
 #[test]
 fn a_snapshot_directory_is_removed_after_a_successful_and_a_failed_import() {
+    let _exclusive = SNAPSHOT_GATE.write().unwrap_or_else(|e| e.into_inner());
     let before = snapshot_directories();
     let good = grouped();
-    import(good.path()).expect("a known good file");
+    sumi_clip::import(good.path()).expect("a known good file");
     drop(good);
 
     let giant = document_sized(200_000, 200_000, "RGBA", "");
     let bad = fixture("snapshot-cleanup", &giant, &[]);
-    assert!(import(bad.path()).is_err(), "a giant canvas is refused");
+    assert!(sumi_clip::import(bad.path()).is_err(), "a giant canvas is refused");
     drop(bad);
 
     let leaked: Vec<PathBuf> = snapshot_directories().difference(&before).cloned().collect();
@@ -1026,7 +1036,9 @@ fn a_visible_group_mask_and_second_transparency_mask_warn_rather_than_fail() {
     );
     let imported = import(file.path()).unwrap();
     assert!(imported.warnings.contains(&ImportWarning::GroupMaskNotRead { layer: "Group".to_owned() }));
-    assert!(imported
-        .warnings
-        .contains(&ImportWarning::StateNotRead { layer: "TwoMasks".to_owned(), what: "extra transparency mask" }));
+    assert!(
+        imported
+            .warnings
+            .contains(&ImportWarning::StateNotRead { layer: "TwoMasks".to_owned(), what: "extra transparency mask" })
+    );
 }

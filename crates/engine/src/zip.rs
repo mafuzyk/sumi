@@ -73,9 +73,10 @@ impl<'a> ZipReader<'a> {
     pub fn names_agree(&self) -> bool {
         self.entries.iter().all(|e| {
             let named = || {
-                let len = usize::from(u16le(self.bytes, e.local + 26)?);
+                let len = usize::from(u16le(self.bytes, e.local.checked_add(26)?)?);
                 (u32le(self.bytes, e.local)? == 0x0403_4B50).then_some(())?;
-                self.bytes.get(e.local + 30..e.local + 30 + len)
+                let start = e.local.checked_add(30)?;
+                self.bytes.get(start..start.checked_add(len)?)
             };
             named().is_some_and(|n| String::from_utf8_lossy(n) == e.name)
         })
@@ -92,12 +93,17 @@ impl<'a> ZipReader<'a> {
         if e.size > MAX_ENTRY || e.compressed > MAX_ENTRY || u32le(self.bytes, e.local)? != 0x0403_4B50 {
             return None;
         }
-        let name_len = usize::from(u16le(self.bytes, e.local + 26)?);
-        let extra = usize::from(u16le(self.bytes, e.local + 28)?);
-        let start = e.local + 30 + name_len + extra;
+        let name_len = usize::from(u16le(self.bytes, e.local.checked_add(26)?)?);
+        let extra = usize::from(u16le(self.bytes, e.local.checked_add(28)?)?);
+        let start = e.local.checked_add(30)?.checked_add(name_len)?.checked_add(extra)?;
         let raw = self.bytes.get(start..start.checked_add(e.compressed)?)?;
         let data = match e.method {
-            0 => raw.to_vec(),
+            0 => {
+                if raw.len() != e.size {
+                    return None;
+                }
+                raw.to_vec()
+            }
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, e.size).ok()?,
             _ => return None,
         };
@@ -107,6 +113,8 @@ impl<'a> ZipReader<'a> {
 
 /// The end record is in the last 64 KiB of an archive (its comment can be that long).
 const TAIL: usize = 22 + 0xFFFF;
+/// Maximum central-directory size allocated when peeking archive filenames.
+const MAX_CENTRAL_DIR: usize = 64 << 20;
 
 /// Where the end record is in `tail`, the archive's last [`TAIL`] bytes (or all of it).
 fn end_record(tail: &[u8]) -> Option<usize> {
@@ -120,19 +128,21 @@ fn central_entries(bytes: &[u8], mut at: usize, count: usize) -> Option<Vec<Entr
         if u32le(bytes, at)? != 0x0201_4B50 {
             return None;
         }
-        let flags = u16le(bytes, at + 8)?;
-        let method = u16le(bytes, at + 10)?;
-        let crc = u32le(bytes, at + 16)?;
-        let compressed = usize::try_from(u32le(bytes, at + 20)?).ok()?;
-        let size = usize::try_from(u32le(bytes, at + 24)?).ok()?;
-        let name_len = usize::from(u16le(bytes, at + 28)?);
-        let extra = usize::from(u16le(bytes, at + 30)?);
-        let comment = usize::from(u16le(bytes, at + 32)?);
-        let attributes = u32le(bytes, at + 38)?;
-        let local = usize::try_from(u32le(bytes, at + 42)?).ok()?;
-        let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len)?).into_owned();
+        let flags = u16le(bytes, at.checked_add(8)?)?;
+        let method = u16le(bytes, at.checked_add(10)?)?;
+        let crc = u32le(bytes, at.checked_add(16)?)?;
+        let compressed = usize::try_from(u32le(bytes, at.checked_add(20)?)?).ok()?;
+        let size = usize::try_from(u32le(bytes, at.checked_add(24)?)?).ok()?;
+        let name_len = usize::from(u16le(bytes, at.checked_add(28)?)?);
+        let extra = usize::from(u16le(bytes, at.checked_add(30)?)?);
+        let comment = usize::from(u16le(bytes, at.checked_add(32)?)?);
+        let attributes = u32le(bytes, at.checked_add(38)?)?;
+        let local = usize::try_from(u32le(bytes, at.checked_add(42)?)?).ok()?;
+        let name_start = at.checked_add(46)?;
+        let name_end = name_start.checked_add(name_len)?;
+        let name = String::from_utf8_lossy(bytes.get(name_start..name_end)?).into_owned();
         entries.push(Entry { name, method, flags, compressed, size, crc, local, attributes });
-        at += 46 + name_len + extra + comment;
+        at = name_end.checked_add(extra)?.checked_add(comment)?;
     }
     Some(entries)
 }
@@ -151,7 +161,8 @@ pub fn names_in_file(path: &std::path::Path) -> Option<Vec<String>> {
     let count = usize::from(u16le(&tail, end + 10)?);
     let size = usize::try_from(u32le(&tail, end + 12)?).ok()?;
     let at = u64::from(u32le(&tail, end + 16)?);
-    if size > MAX_ENTRY {
+    let cd_end = at.checked_add(u64::try_from(size).ok()?)?;
+    if size > MAX_CENTRAL_DIR || cd_end > len {
         return None;
     }
     let mut directory = vec![0; size];
@@ -472,5 +483,20 @@ mod tests {
         }
         let r = ZipReader::new(&bytes).unwrap();
         assert_eq!(r.read("a"), None);
+    }
+
+    #[test]
+    fn names_in_file_rejects_huge_central_dir_header() {
+        let dir = std::env::temp_dir().join(format!("sumi-zip-eocd-bomb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bomb.zip");
+        // 22-byte EOCD claiming a 1 GiB central directory at offset 0.
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&0x0605_4B50u32.to_le_bytes());
+        eocd[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        std::fs::write(&path, eocd).unwrap();
+        assert_eq!(names_in_file(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -272,7 +272,7 @@ pub fn read_preset(kpp: &[u8], file: &dyn Fn(&Wanted<'_>) -> Option<Vec<u8>>) ->
 /// [`read_preset`], its text inflating to no more than `most_text`; with the text's length.
 fn preset(kpp: &[u8], file: &dyn Fn(&Wanted<'_>) -> Option<Vec<u8>>, most_text: usize) -> Option<(KritaBrush, usize)> {
     let (root, length) = {
-        let text = texts(kpp, most_text).into_iter().find(|(k, _)| k == "preset")?.1;
+        let text = find_text(kpp, "preset", most_text)?;
         (xml::parse(&text)?, text.len())
     };
     if root.name != "Preset" {
@@ -496,7 +496,9 @@ fn curve_points(text: &str) -> Vec<Vec2> {
     text.split(';')
         .filter_map(|p| {
             let (x, y) = p.split_once(',')?;
-            Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+            let x: f32 = x.trim().parse().ok()?;
+            let y: f32 = y.trim().parse().ok()?;
+            (x.is_finite() && y.is_finite()).then_some(Vec2::new(x, y))
         })
         .collect()
 }
@@ -875,19 +877,34 @@ pub fn png_text(png: &[u8]) -> Vec<(String, String)> {
     texts(png, MOST_TEXT)
 }
 
-/// [`png_text`], each text inflating to no more than `most`.
+/// [`png_text`], all decoded text chunks together staying within `most` bytes.
 fn texts(png: &[u8], most: usize) -> Vec<(String, String)> {
+    read_texts(png, None, most)
+}
+
+/// Decodes only the first PNG text chunk matching `wanted`, within `most` bytes.
+fn find_text(png: &[u8], wanted: &str, most: usize) -> Option<String> {
+    read_texts(png, Some(wanted), most).into_iter().next().map(|(_, t)| t)
+}
+
+fn read_texts(png: &[u8], only_keyword: Option<&str>, most: usize) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if png.get(..8) != Some(&PNG[..]) {
         return out;
     }
-    let inflate = |data: &[u8]| miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, most).ok();
+    let mut left = most;
     let mut at = 8usize;
     while let Some(len) = png.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) {
         let Some(kind) = png.get(at + 4..at + 8) else { break };
         let len = len as usize;
         let Some(data) = png.get(at + 8..(at + 8).saturating_add(len)) else { break };
         at = at.saturating_add(12).saturating_add(len);
+        if kind == b"IEND" {
+            break;
+        }
+        if !matches!(kind, b"tEXt" | b"zTXt" | b"iTXt") {
+            continue;
+        }
         let (keyword, rest) = match data.iter().position(|&b| b == 0) {
             Some(z) => (
                 String::from_utf8_lossy(data.get(..z).unwrap_or_default()).into_owned(),
@@ -895,26 +912,42 @@ fn texts(png: &[u8], most: usize) -> Vec<(String, String)> {
             ),
             None => continue,
         };
-        // tEXt and zTXt are Latin-1, iTXt UTF-8
+        if only_keyword.is_some_and(|w| w != keyword) {
+            continue;
+        }
+        let inflate = |raw: &[u8], cap: usize| miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, cap).ok();
+        // tEXt and zTXt are Latin-1 (each byte can expand up to 2 UTF-8 bytes), iTXt is UTF-8.
         let latin1 = |b: &[u8]| b.iter().map(|&b| char::from(b)).collect::<String>();
         let text = match kind {
-            b"tEXt" => Some(latin1(rest)),
-            b"zTXt" => rest.get(1..).and_then(inflate).map(|t| latin1(&t)),
+            b"tEXt" if rest.len() <= left => Some(latin1(rest)),
+            b"zTXt" => rest.get(1..).and_then(|raw| inflate(raw, left)).map(|t| latin1(&t)),
             b"iTXt" => {
                 // compressed or not, the method, then the language and translated keyword
                 let (Some(&compressed), Some(body)) = (rest.first(), rest.get(2..)) else { continue };
                 let mut parts = body.splitn(3, |&b| b == 0);
                 let (_, _, text) = (parts.next(), parts.next(), parts.next().unwrap_or_default());
-                let utf8 = if compressed == 1 { inflate(text) } else { Some(text.to_vec()) };
+                let utf8 = if compressed == 1 {
+                    inflate(text, left)
+                } else if text.len() <= left {
+                    Some(text.to_vec())
+                } else {
+                    None
+                };
                 utf8.map(|t| {
                     String::from_utf8(t).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
                 })
             }
-            b"IEND" => break,
             _ => None,
         };
         if let Some(t) = text {
+            if t.len() > left {
+                continue;
+            }
+            left -= t.len();
             out.push((keyword, t));
+            if only_keyword.is_some() {
+                break;
+            }
         }
     }
     out

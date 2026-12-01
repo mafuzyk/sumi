@@ -28,7 +28,7 @@ impl MaskPatch {
     /// The smallest nonzero rectangle in this patch, with its rows. The canvas is never touched;
     /// only the patch's own pixels are scanned. Invalid rectangles/coverage give `None`.
     pub fn trim(self) -> Option<MaskPatch> {
-        let (x, y) = (i32::try_from(self.rect.x0).ok()?, i32::try_from(self.rect.y0).ok()?);
+        let (x, y) = (self.rect.x0, self.rect.y0);
         if x < 0 || y < 0 {
             return None;
         }
@@ -308,7 +308,7 @@ impl ColourFlood {
     pub fn new(width: u32, height: u32, pixels: &[u8], seed: (u32, u32)) -> Option<ColourFlood> {
         let (w, h) = (width as usize, height as usize);
         let (sx, sy) = (seed.0 as usize, seed.1 as usize);
-        let Some(needed) = w.checked_mul(h).and_then(|count| count.checked_mul(4)) else { return None };
+        let needed = w.checked_mul(h).and_then(|count| count.checked_mul(4))?;
         if sx >= w || sy >= h || pixels.len() < needed {
             return None;
         }

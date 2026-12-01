@@ -1057,9 +1057,12 @@ impl Document {
     }
 
     fn new_id(&mut self) -> LayerId {
-        let id = LayerId(self.next_id);
-        self.next_id += 1;
-        id
+        let mut candidate = self.next_id.max(1);
+        while self.layers.iter().any(|l| l.id.0 == candidate) {
+            candidate = candidate.wrapping_add(1).max(1);
+        }
+        self.next_id = candidate.saturating_add(1);
+        LayerId(candidate)
     }
 
     /// A blank layer of `kind` named `name`, with a new id.
@@ -1642,7 +1645,7 @@ impl Document {
             }
         }
         let top = self.layers.iter().map(|l| l.id.0).max().unwrap_or(0);
-        self.next_id = self.next_id.max(top + 1);
+        self.next_id = self.next_id.max(top.saturating_add(1)).max(1);
         // masks only just above their layers; parents only groups that exist
         let ids: Vec<LayerId> = self.layers.iter().map(|l| l.id).collect();
         let kinds: Vec<(LayerId, LayerKind)> = self.layers.iter().map(|l| (l.id, l.kind)).collect();
@@ -2482,5 +2485,16 @@ mod tests {
         assert!(d.finish_merge_chosen(one, &[three]));
         assert_eq!(ids(&d), vec![one, two]);
         assert!(d.layer(one_mask).is_none() && d.layer(three_mask).is_none());
+    }
+
+    #[test]
+    fn repaired_handles_u64_max_layer_id_without_overflow() {
+        let mut d = Document::new(32, 32);
+        d.layers[0].id = LayerId(u64::MAX);
+        d.current = LayerId(u64::MAX);
+        let mut repaired = d.repaired();
+        let added = repaired.add_layer();
+        assert_ne!(added, LayerId(u64::MAX));
+        assert_ne!(added, LayerId(0));
     }
 }

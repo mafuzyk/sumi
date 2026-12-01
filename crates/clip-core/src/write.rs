@@ -1700,7 +1700,9 @@ pub fn publish_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
         .tempfile_in(&directory)?;
     temporary.write_all(bytes)?;
     temporary.as_file_mut().flush()?;
-    publish_file(temporary.path(), target)?;
+    temporary.as_file_mut().sync_all()?;
+    let temp_path = temporary.into_temp_path();
+    publish_file(temp_path.as_ref(), target)?;
     Ok(())
 }
 
@@ -1713,7 +1715,7 @@ pub fn publish_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
 pub fn publish_file(temporary: &Path, target: &Path) -> Result<()> {
     let target = resolve_link(target);
     let directory = directory_of(&target);
-    let file = std::fs::File::open(temporary)?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(temporary)?;
     file.sync_all()?;
     if let Ok(meta) = std::fs::metadata(&target) {
         let _ = file.set_permissions(meta.permissions());

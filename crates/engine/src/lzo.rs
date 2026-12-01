@@ -4,11 +4,11 @@
 
 /// Unpacks `data` into `len` bytes; `None` if it is damaged or comes out another size.
 pub fn decode(data: &[u8], len: usize) -> Option<Vec<u8>> {
-    let mut s = Stream { data, at: 0, out: Vec::with_capacity(len), len };
+    let first = *data.first()?;
+    let mut s = Stream { data, at: 0, out: Vec::with_capacity(len.min(64 * 1024)), len };
     // how many literals the last instruction left after itself (4: a run of four or more), which
     // decides what an instruction under 16 means
     let mut state;
-    let first = *data.first()?;
     if first > 17 {
         // the stream may start with a run of literals
         s.at = 1;
@@ -25,7 +25,7 @@ pub fn decode(data: &[u8], len: usize) -> Option<Vec<u8>> {
                 0 => {
                     // a run of three or more literals more
                     let n = if t == 0 { s.long(15)? } else { t };
-                    s.literals(n + 3)?;
+                    s.literals(n.checked_add(3)?)?;
                     state = 4;
                     continue;
                 }
@@ -50,13 +50,13 @@ pub fn decode(data: &[u8], len: usize) -> Option<Vec<u8>> {
             if back == 16384 {
                 break;
             }
-            s.copy(back, n + 2)?;
+            s.copy(back, n.checked_add(2)?)?;
             v & 3
         } else if t < 64 {
             // up to 16 KiB back
             let n = if t & 31 == 0 { s.long(31)? } else { t & 31 };
             let v = s.le16()?;
-            s.copy((v >> 2) + 1, n + 2)?;
+            s.copy((v >> 2) + 1, n.checked_add(2)?)?;
             v & 3
         } else {
             // three to eight bytes from up to 2 KiB back

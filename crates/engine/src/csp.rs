@@ -258,11 +258,11 @@ fn brush(name: &str, variant: Option<(&Table, &Vec<Value>)>, materials: Option<&
         pngs,
         width: size.map(|(w, _)| w),
         density: number("TextureDensity").filter(|v| (0.0..=100.0).contains(v)).map(|v| (v / 100.0) as f32),
-        scale: number("TextureScale2").filter(|v| *v > 0.0).map(|v| (v / 100.0) as f32),
+        scale: number("TextureScale2").filter(|v| *v > 0.0).map(|v| (v / 100.0) as f32).filter(|v| v.is_finite()),
         reverse: number("TextureReverseDensity").is_some_and(|v| v != 0.0),
         emphasized: number("TextureStressDensity").is_some_and(|v| v != 0.0),
         mode: number("TextureCompositeMode").map_or(TextureMode::Normal, |v| TextureMode::from_number(v as i64)),
-        rotation: number("TextureRotate").map_or(0.0, |v| v.to_radians() as f32),
+        rotation: number("TextureRotate").map(|v| v.to_radians() as f32).filter(|v| v.is_finite()).unwrap_or(0.0),
         brightness: share("TextureBrightness"),
         contrast: share("TextureContrast"),
     });
@@ -289,7 +289,7 @@ fn brush(name: &str, variant: Option<(&Table, &Vec<Value>)>, materials: Option<&
         } else {
             0.0
         };
-        number(key).map(|v| v * per).filter(|v| *v > 0.0).map(|v| v as f32)
+        number(key).map(|v| (v * per) as f32).filter(|v| v.is_finite() && *v > 0.0)
     };
     // its start and end: by length, or (kind 1) by a share of the stroke
     let of_stroke = number("BrushInOutType").is_some_and(|v| v == 1.0);
@@ -312,7 +312,10 @@ fn brush(name: &str, variant: Option<(&Table, &Vec<Value>)>, materials: Option<&
             density: number("BrushSprayDensity").map_or(1, |v| v.clamp(1.0, 100.0) as u32),
             density_by: follows("BrushSprayDensityEffector"),
             bias: number("BrushSprayBias").map_or(0.0, |v| (v / 100.0).clamp(-1.0, 1.0) as f32),
-            angle: number("BrushRotationInSpray").map_or(0.0, |v| v.to_radians() as f32),
+            angle: number("BrushRotationInSpray")
+                .map(|v| v.to_radians() as f32)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
             random_turn: if spray_turns & TURNS_AT_RANDOM != 0 {
                 percent("BrushRotationRandomInSpray").unwrap_or(1.0)
             } else {
@@ -324,10 +327,13 @@ fn brush(name: &str, variant: Option<(&Table, &Vec<Value>)>, materials: Option<&
     CspBrush {
         name: name.to_owned(),
         hardness: percent("BrushHardness"),
-        spacing: number("BrushInterval").filter(|v| fixed && *v > 0.0).map(|v| (v / 100.0) as f32),
+        spacing: number("BrushInterval")
+            .filter(|v| fixed && *v > 0.0)
+            .map(|v| (v / 100.0) as f32)
+            .filter(|v| v.is_finite()),
         roundness: number("BrushThickness").filter(|v| (1.0..=100.0).contains(v)).map(|v| (v / 100.0) as f32),
         flattened_vertically: number("BrushVerticalThicknes").is_some_and(|v| v != 0.0),
-        angle: number("BrushRotation").map_or(0.0, |v| v.to_radians() as f32),
+        angle: number("BrushRotation").map(|v| v.to_radians() as f32).filter(|v| v.is_finite()).unwrap_or(0.0),
         follows: turns & TURNS_WITH_STROKE != 0,
         random_turn: if turns & TURNS_AT_RANDOM != 0 {
             percent("BrushRotationRandomScale").unwrap_or(1.0)

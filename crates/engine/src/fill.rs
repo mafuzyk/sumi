@@ -60,8 +60,8 @@ impl Flood {
     /// `pixels` (premultiplied RGBA8, `width` x `height`) measured from the pixel at `seed`; None
     /// when the seed is off the picture.
     pub fn new(width: u32, height: u32, pixels: &[u8], seed: (u32, u32)) -> Option<Flood> {
-        let Some(count) = (width as usize).checked_mul(height as usize) else { return None };
-        let Some(needed) = count.checked_mul(4) else { return None };
+        let count = (width as usize).checked_mul(height as usize)?;
+        let needed = count.checked_mul(4)?;
         if seed.0 >= width || seed.1 >= height || pixels.len() < needed {
             return None;
         }
@@ -151,12 +151,7 @@ impl Flood {
                 if depth >= reach_lim {
                     continue;
                 }
-                for (nx, ny) in [
-                    (cx.wrapping_sub(1), cy),
-                    (cx + 1, cy),
-                    (cx, cy.wrapping_sub(1)),
-                    (cx, cy + 1),
-                ] {
+                for (nx, ny) in [(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)] {
                     if nx >= w || ny >= h {
                         continue;
                     }
@@ -164,12 +159,17 @@ impl Flood {
                     if reached.get(ni) != Some(&0) || self.distance.get(ni).is_none_or(|&d| d > cut) {
                         continue;
                     }
-                    if let Some(m) = reached.get_mut(ni) {
-                        *m = 1;
-                    }
                     if closed_dist.get(ni).is_some_and(|&d| d <= cut) {
+                        // Mark as queued open seed (2) so the scanline flood expands from it
+                        // instead of skipping it as already flooded (1).
+                        if let Some(m) = reached.get_mut(ni) {
+                            *m = 2;
+                        }
                         open_seeds.push((nx, ny));
                     } else {
+                        if let Some(m) = reached.get_mut(ni) {
+                            *m = 1;
+                        }
                         local_q.push_back((nx, ny, depth + 1));
                     }
                 }
@@ -180,21 +180,19 @@ impl Flood {
         let mut stack = open_seeds;
         while let Some((x, y)) = stack.pop() {
             let row_start = y * w;
-            if reached.get(row_start + x) == Some(&1)
-                || closed_dist.get(row_start + x).is_none_or(|&d| d > cut)
-            {
+            if reached.get(row_start + x) == Some(&1) || closed_dist.get(row_start + x).is_none_or(|&d| d > cut) {
                 continue;
             }
             let mut l = x;
             while l > 0
-                && reached.get(row_start + l - 1) == Some(&0)
+                && reached.get(row_start + l - 1).is_some_and(|&v| v != 1)
                 && closed_dist.get(row_start + l - 1).is_some_and(|&d| d <= cut)
             {
                 l -= 1;
             }
             let mut right = x;
             while right + 1 < w
-                && reached.get(row_start + right + 1) == Some(&0)
+                && reached.get(row_start + right + 1).is_some_and(|&v| v != 1)
                 && closed_dist.get(row_start + right + 1).is_some_and(|&d| d <= cut)
             {
                 right += 1;
@@ -210,7 +208,7 @@ impl Flood {
                 let mut nx = l;
                 let mut in_run = false;
                 while nx <= right {
-                    let ok = reached.get(nr + nx) == Some(&0)
+                    let ok = reached.get(nr + nx).is_some_and(|&v| v != 1)
                         && closed_dist.get(nr + nx).is_some_and(|&d| d <= cut);
                     if ok && !in_run {
                         stack.push((nx, ny));
@@ -224,29 +222,19 @@ impl Flood {
         }
 
         // Recover the `r`-pixel rim next to real lineart without crossing bridged gaps.
-        let mut frontier: Vec<usize> = reached
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &v)| (v > 0).then_some(idx))
-            .collect();
+        let mut frontier: Vec<usize> =
+            reached.iter().enumerate().filter_map(|(idx, &v)| (v > 0).then_some(idx)).collect();
         for _ in 0..r {
             let mut next_frontier = Vec::new();
             for idx in frontier {
                 let cx = idx % w;
                 let cy = idx / w;
-                for (nx, ny) in [
-                    (cx.wrapping_sub(1), cy),
-                    (cx + 1, cy),
-                    (cx, cy.wrapping_sub(1)),
-                    (cx, cy + 1),
-                ] {
+                for (nx, ny) in [(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)] {
                     if nx >= w || ny >= h {
                         continue;
                     }
                     let ni = ny * w + nx;
-                    if reached.get(ni) == Some(&0)
-                        && self.distance.get(ni).is_some_and(|&d| d <= cut)
-                    {
+                    if reached.get(ni) == Some(&0) && self.distance.get(ni).is_some_and(|&d| d <= cut) {
                         if let Some(m) = reached.get_mut(ni) {
                             *m = 1;
                         }
@@ -263,9 +251,7 @@ impl Flood {
         let data: Vec<u8> = reached
             .into_iter()
             .zip(self.distance.iter())
-            .map(|(inside, &d)| {
-                if inside > 0 { weights.get(usize::from(d)).copied().unwrap_or(0) } else { 0 }
-            })
+            .map(|(inside, &d)| if inside > 0 { weights.get(usize::from(d)).copied().unwrap_or(0) } else { 0 })
             .collect();
         Mask { width: self.width, height: self.height, data }
     }
@@ -616,7 +602,7 @@ fn farthest(threshold: f32) -> u8 {
 /// How much a pixel at each distance takes a fill at `threshold` (0..1): fully within it,
 /// fading out over [`FADE`] past it.
 fn weights(threshold: f32) -> [u8; 256] {
-    let t = threshold.clamp(0.0, 1.0) * 255.0;
+    let t = (if threshold.is_finite() { threshold.clamp(0.0, 1.0) } else { 0.0 }) * 255.0;
     let fade = FADE * 255.0;
     std::array::from_fn(|d| {
         let d = d as f32;
@@ -849,7 +835,17 @@ fn pour_with(pixels: &mut [u8], mask: &Mask, alpha_lock: bool, full: impl Fn([f3
 /// A channel `p` (0..1) with the seed's `s` taken to `f`: darker than the seed scaled toward
 /// black, lighter toward white.
 fn recolour(p: f32, s: f32, f: f32) -> f32 {
-    if p <= s { if s > 0.0 { p / s * f } else { f } } else { f + (p - s) / (1.0 - s) * (1.0 - f) }
+    if !p.is_finite() || !s.is_finite() || !f.is_finite() {
+        return 0.0;
+    }
+    let (p, s, f) = (p.clamp(0.0, 1.0), s.clamp(0.0, 1.0), f.clamp(0.0, 1.0));
+    if p <= s {
+        if s > 0.0 { p / s * f } else { f }
+    } else if s < 1.0 {
+        f + (p - s) / (1.0 - s) * (1.0 - f)
+    } else {
+        f
+    }
 }
 
 #[cfg(test)]
@@ -1164,5 +1160,32 @@ mod tests {
         adjust_mask_area(&mut m, -1);
         assert_eq!(m.data.iter().filter(|&&v| v == 255).count(), 1);
         assert_eq!(m.data[3 * 7 + 3], 255);
+    }
+
+    #[test]
+    fn close_gap_fills_interior_when_clicking_near_a_wall() {
+        // 64x64 white interior with a black border wall at x = 0. Clicking at (2, 32) is within
+        // r = ceil(8 / 2) = 4 px of the wall and must still flood the whole interior.
+        let (w, h) = (64u32, 64u32);
+        let mut px = [255u8, 255, 255, 255].repeat((w * h) as usize);
+        for y in 0..h {
+            let i = (y * w * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        let flood = Flood::new(w, h, &px, (2, 32)).unwrap();
+        let mask = flood.mask_closed(0.2, 8);
+        assert_eq!(mask.data[32 * 64 + 2], 255);
+        assert_eq!(mask.data[32 * 64 + 50], 255, "far interior must be flooded");
+        assert_eq!(mask.data[32 * 64], 0, "wall stays unfilled");
+    }
+
+    #[test]
+    fn nan_threshold_and_overbright_recolour_stay_finite() {
+        let px = [255u8, 255, 255, 255].repeat(16);
+        let flood = Flood::new(4, 4, &px, (1, 1)).unwrap();
+        let mask = flood.mask(f32::NAN);
+        assert_eq!(mask.data[4 + 1], 255);
+        let v = recolour(1.01, 1.0, 0.5);
+        assert!(v.is_finite(), "recolour must never produce NaN: {v}");
     }
 }

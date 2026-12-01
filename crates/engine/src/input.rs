@@ -42,6 +42,11 @@ impl Sample {
     }
 
     pub fn is_finite(&self) -> bool {
-        self.pos.is_finite() && self.pressure.is_finite() && self.time_ms.is_finite()
+        self.pos.is_finite()
+            && self.pressure.is_finite()
+            && self.tilt.is_finite()
+            && self.azimuth.is_finite()
+            && self.roll.is_finite()
+            && self.time_ms.is_finite()
     }
 }

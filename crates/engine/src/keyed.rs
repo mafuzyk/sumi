@@ -51,6 +51,7 @@ impl<'a> Entry<'a> {
 #[derive(Clone, Copy)]
 pub struct Object<'a> {
     archive: &'a Archive,
+    uid: u64,
     fields: &'a Value,
 }
 
@@ -74,7 +75,7 @@ impl Archive {
     fn object(&self, uid: u64) -> Option<Object<'_>> {
         let fields = self.objects.get(usize::try_from(uid).ok()?)?;
         match fields {
-            Value::Dict(_) => Some(Object { archive: self, fields }),
+            Value::Dict(_) => Some(Object { archive: self, uid, fields }),
             _ => None,
         }
     }
@@ -89,6 +90,11 @@ impl Archive {
 }
 
 impl<'a> Object<'a> {
+    /// The object's unique index in the archive's `$objects` table.
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
     /// The class the object was archived as.
     pub fn class(&self) -> Option<&'a str> {
         let uid = self.fields.get("$class")?.as_uid()?;

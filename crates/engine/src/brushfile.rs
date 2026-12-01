@@ -368,13 +368,15 @@ impl Fields<'_> {
             .filter_map(|v| {
                 let s = v.as_str()?;
                 let (x, y) = s.trim_matches(|c| c == '{' || c == '}').split_once(',')?;
-                Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+                let x: f32 = x.trim().parse().ok()?;
+                let y: f32 = y.trim().parse().ok()?;
+                (x.is_finite() && y.is_finite()).then_some(Vec2::new(x, y))
             })
             .collect();
         (points.len() >= 2).then_some(points)
     }
     fn reals(&self, key: &str) -> Vec<f32> {
-        self.0.values(key).iter().filter_map(|v| v.as_real()).map(|v| v as f32).collect()
+        self.0.values(key).iter().filter_map(|v| v.as_real()).map(|v| v as f32).filter(|v| v.is_finite()).collect()
     }
 }
 
@@ -383,11 +385,33 @@ pub fn read(bytes: &[u8]) -> Option<BrushFile> {
     read_in(&ZipReader::new(bytes)?, "")
 }
 
+/// Maximum number of brushes read from one `.brushset` archive and total decoded texture budget.
+const MOST_SET_BRUSHES: usize = 512;
+const MOST_SET_BYTES: usize = 256 << 20;
+
 /// Reads a set file: the set's name and its brushes in order; none if it isn't one.
 pub fn read_set(bytes: &[u8]) -> Option<(String, Vec<BrushFile>)> {
     let zip = ZipReader::new(bytes)?;
     let (name, folders) = set_list(&zip.read("brushset.plist")?)?;
-    let brushes: Vec<BrushFile> = folders.iter().filter_map(|f| read_in(&zip, &format!("{f}/"))).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = MOST_SET_BYTES;
+    let mut brushes = Vec::new();
+    for f in folders {
+        if brushes.len() >= MOST_SET_BRUSHES || !seen.insert(f.clone()) {
+            continue;
+        }
+        let Some(brush) = read_in(&zip, &format!("{f}/")) else { continue };
+        let tex_bytes = |t: &Texture| match t {
+            Texture::Image { bytes, .. } => bytes.len(),
+            Texture::None | Texture::Stock { .. } => 0,
+        };
+        let cost = tex_bytes(&brush.shape)
+            + tex_bytes(&brush.grain)
+            + brush.secondary.as_ref().map_or(0, |s| tex_bytes(&s.shape) + tex_bytes(&s.grain));
+        let Some(left) = budget.checked_sub(cost) else { break };
+        budget = left;
+        brushes.push(brush);
+    }
     (!brushes.is_empty()).then_some((name, brushes))
 }
 

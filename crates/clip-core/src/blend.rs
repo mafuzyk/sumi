@@ -105,7 +105,13 @@ pub fn blend(mode: i64, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         }
         MODE_COLOR_BURN => {
             for i in 0..3 {
-                out[i] = if cs[i] >= 1.0 { 1.0 } else { 1.0 - ((1.0 - cb[i]) / cs[i]).min(1.0) };
+                out[i] = if cb[i] >= 1.0 {
+                    1.0
+                } else if cs[i] <= 0.0 {
+                    0.0
+                } else {
+                    1.0 - ((1.0 - cb[i]) / cs[i]).min(1.0)
+                };
             }
         }
         MODE_LINEAR_BURN => {
@@ -133,7 +139,13 @@ pub fn blend(mode: i64, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         }
         MODE_COLOR_DODGE | MODE_COLOR_DODGE_GLOW => {
             for i in 0..3 {
-                out[i] = if cs[i] <= 0.0 { 0.0 } else { (cb[i] / (1.0 - cs[i])).min(1.0) };
+                out[i] = if cb[i] <= 0.0 {
+                    0.0
+                } else if cs[i] >= 1.0 {
+                    1.0
+                } else {
+                    (cb[i] / (1.0 - cs[i])).min(1.0)
+                };
             }
         }
         MODE_ADD | MODE_ADD_GLOW => {

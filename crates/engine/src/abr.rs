@@ -129,6 +129,7 @@ pub fn read_brushes(bytes: &[u8]) -> Option<Vec<AbrBrush>> {
 fn read_old(r: &mut Reader<'_>, version: u16) -> Option<Vec<AbrTip>> {
     let count = r.u16()?;
     let mut tips = Vec::new();
+    let mut left = MOST_TIP_BYTES;
     for n in 1..=count {
         let kind = r.u16()?;
         let len = r.u32()? as usize;
@@ -143,15 +144,21 @@ fn read_old(r: &mut Reader<'_>, version: u16) -> Option<Vec<AbrTip>> {
         b.u8()?;
         // a short rectangle, then the one used
         b.take(8)?;
-        let (top, left, bottom, right) = (b.i32()?, b.i32()?, b.i32()?, b.i32()?);
+        let (top, left_edge, bottom, right) = (b.i32()?, b.i32()?, b.i32()?, b.i32()?);
         let depth = b.u16()?;
         let compression = b.u8()?;
-        if let Some(pixels) = image(&mut b, top, left, bottom, right, depth, compression) {
+        let (Some(width), Some(height)) = (span(left_edge, right), span(top, bottom)) else { continue };
+        let needed = (width as usize).saturating_mul(height as usize);
+        if needed > left {
+            continue;
+        }
+        if let Some(pixels) = image(&mut b, top, left_edge, bottom, right, depth, compression) {
+            left = left.saturating_sub(pixels.len());
             tips.push(AbrTip {
                 name: if name.trim().is_empty() { format!("Brush {n}") } else { name },
                 spacing: (spacing > 0).then(|| f32::from(spacing) / 100.0),
-                width: span(left, right)?,
-                height: span(top, bottom)?,
+                width,
+                height,
                 pixels,
             });
         }
@@ -241,9 +248,11 @@ fn read_sections(r: &mut Reader<'_>) -> Option<Vec<AbrBrush>> {
             dynamics: p.dynamics,
         });
     }
-    // samples nothing names, as they are
+    // samples nothing names, as they are (still bounded by `left`)
     for ((_, width, height, pixels), u) in samples.into_iter().zip(used) {
         if !u {
+            let Some(rest) = left.checked_sub(pixels.len()) else { continue };
+            left = rest;
             let name = named("", out.len());
             let tip = AbrTip { name: name.clone(), spacing: None, width, height, pixels };
             out.push(AbrBrush {
@@ -267,19 +276,21 @@ fn read_sections(r: &mut Reader<'_>) -> Option<Vec<AbrBrush>> {
 fn read_samples(data: &[u8], minor: u16) -> Vec<(String, u32, u32, Vec<u8>)> {
     let mut r = Reader::new(data);
     let mut out = Vec::new();
+    let mut left = MOST_TIP_BYTES;
     while r.remaining() >= 4 {
         let Some(len) = r.u32() else { break };
         // samples are padded to a multiple of four
-        let padded = (len as usize).div_ceil(4) * 4;
+        let Some(padded) = (len as usize).checked_add(3).map(|n| n & !3) else { break };
         let Some(body) = r.take(padded.min(r.remaining())) else { break };
-        if let Some(sample) = read_sample(body.get(..len as usize).unwrap_or(body), minor) {
+        if let Some(sample) = read_sample(body.get(..len as usize).unwrap_or(body), minor, left) {
+            left = left.saturating_sub(sample.3.len());
             out.push(sample);
         }
     }
     out
 }
 
-fn read_sample(body: &[u8], minor: u16) -> Option<(String, u32, u32, Vec<u8>)> {
+fn read_sample(body: &[u8], minor: u16, budget: usize) -> Option<(String, u32, u32, Vec<u8>)> {
     let mut b = Reader::new(body);
     let n = usize::from(b.u8()?);
     let id = String::from_utf8_lossy(b.take(n)?).into_owned();
@@ -289,22 +300,27 @@ fn read_sample(body: &[u8], minor: u16) -> Option<(String, u32, u32, Vec<u8>)> {
         let (top, left, bottom, right) = (b.i32()?, b.i32()?, b.i32()?, b.i32()?);
         let depth = b.u16()?;
         let compression = b.u8()?;
+        let (width, height) = (span(left, right)?, span(top, bottom)?);
+        if (width as usize).saturating_mul(height as usize) > budget {
+            return None;
+        }
         let pixels = image(&mut b, top, left, bottom, right, depth, compression)?;
-        return Some((id, span(left, right)?, span(top, bottom)?, pixels));
+        return Some((id, width, height, pixels));
     }
     b.take(4)?;
-    let (width, height, pixels) = channels(&mut b, 1)?.into_iter().next()?;
+    let (width, height, pixels) = channels(&mut b, 1, budget)?.into_iter().next()?;
     Some((id, width, height, pixels))
 }
 
 /// The first `most` channels written in an array of them (its version, length and rectangle, then
 /// each channel's rectangle, depth, compression and image), as grey images; none if there are none.
-fn channels(b: &mut Reader<'_>, most: usize) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+fn channels(b: &mut Reader<'_>, most: usize, budget: usize) -> Option<Vec<(u32, u32, Vec<u8>)>> {
     b.u32()?;
     b.u32()?;
     b.take(16)?;
     let count = b.u32()?;
     let mut out = Vec::new();
+    let mut left_budget = budget;
     // the colour channels, then a mask's and a sheet's
     for _ in 0..count.saturating_add(2).min(64) {
         if out.len() >= most {
@@ -322,9 +338,15 @@ fn channels(b: &mut Reader<'_>, most: usize) -> Option<Vec<(u32, u32, Vec<u8>)>>
         c.u32()?;
         let (top, left, bottom, right) = (c.i32()?, c.i32()?, c.i32()?, c.i32()?);
         let depth = c.u16()?;
+        let (width, height) = (span(left, right)?, span(top, bottom)?);
+        let bytes = (width as usize).saturating_mul(height as usize);
+        if bytes > left_budget {
+            return None;
+        }
         let compression = c.u8()?;
         let pixels = image(&mut c, top, left, bottom, right, depth, compression)?;
-        out.push((span(left, right)?, span(top, bottom)?, pixels));
+        left_budget = left_budget.saturating_sub(pixels.len());
+        out.push((width, height, pixels));
     }
     (!out.is_empty()).then_some(out)
 }
@@ -348,9 +370,9 @@ fn read_patterns(data: &[u8]) -> Vec<Pattern> {
     while r.remaining() >= 4 {
         let Some(len) = r.u32() else { break };
         // patterns are padded to a multiple of four
-        let padded = (len as usize).div_ceil(4) * 4;
+        let Some(padded) = (len as usize).checked_add(3).map(|n| n & !3) else { break };
         let Some(body) = r.take(padded.min(r.remaining())) else { break };
-        let Some(p) = read_pattern(body.get(..len as usize).unwrap_or(body)) else { continue };
+        let Some(p) = read_pattern(body.get(..len as usize).unwrap_or(body), left) else { continue };
         let Some(rest) = left.checked_sub(p.pixels.len()) else { break };
         left = rest;
         out.push(p);
@@ -358,7 +380,7 @@ fn read_patterns(data: &[u8]) -> Vec<Pattern> {
     out
 }
 
-fn read_pattern(body: &[u8]) -> Option<Pattern> {
+fn read_pattern(body: &[u8], budget: usize) -> Option<Pattern> {
     let mut b = Reader::new(body);
     b.u32()?;
     let mode = b.u32()?;
@@ -367,7 +389,8 @@ fn read_pattern(body: &[u8]) -> Option<Pattern> {
     let n = usize::from(b.u8()?);
     let id = String::from_utf8_lossy(b.take(n)?).into_owned();
     let palette = if mode == 2 { Some(b.take(768)?) } else { None };
-    let found = channels(&mut b, if mode == 3 { 3 } else { 1 })?;
+    let needed = if mode == 3 { 3 } else { 1 };
+    let found = channels(&mut b, needed, budget.saturating_mul(needed))?;
     let (width, height, first) = found.first()?;
     let bright = |r: u8, g: u8, b: u8| ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000) as u8;
     let pixels = match (palette, found.as_slice()) {
@@ -407,7 +430,11 @@ fn image(
         0 => r.take(row * h)?.to_vec(),
         1 => {
             let counts: Vec<usize> = (0..h).map(|_| r.u16().map(usize::from)).collect::<Option<_>>()?;
-            let mut out = Vec::with_capacity(row * h);
+            let total_packed: usize = counts.iter().try_fold(0usize, |acc, &c| acc.checked_add(c))?;
+            if total_packed > r.remaining() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(row.checked_mul(h)?);
             for c in counts {
                 unpack(r.take(c)?, row, &mut out);
             }
@@ -598,10 +625,10 @@ fn read_presets(data: &[u8]) -> (Vec<Preset>, Vec<String>) {
                 }
                 done = true;
             }
-            4 => p.angle = r.f64().filter(|v| v.is_finite()).map_or(0.0, |v| v.to_radians() as f32),
+            4 => p.angle = r.f64().map(|v| v.to_radians() as f32).filter(|v| v.is_finite()).unwrap_or(0.0),
             5 => p.roundness = percent(&mut r).filter(|v| *v > 0.0 && *v <= 1.0),
             6 => p.hardness = percent(&mut r).map(|v| v.clamp(0.0, 1.0)),
-            22 => p.diameter = r.f64().filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32),
+            22 => p.diameter = r.f64().filter(|v| *v > 0.0).map(|v| v as f32).filter(|v| v.is_finite()),
             7 => computed = true,
             8 => end(&p, computed, &mut done, &mut out),
             _ => {}

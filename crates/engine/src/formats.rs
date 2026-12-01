@@ -68,6 +68,10 @@ pub fn psd(
     psd_checked(width, height, dpi, icc, layers, composite, press).unwrap_or_default()
 }
 
+fn safe_dpi(dpi: f32) -> f32 {
+    if dpi.is_finite() { dpi.clamp(1.0, 9999.0) } else { 72.0 }
+}
+
 /// A layered PSD, as [`psd`] writes it, refusing a document it can't hold.
 pub fn psd_checked(
     width: u32,
@@ -81,7 +85,7 @@ pub fn psd_checked(
     if layers.len() > MOST_LAYERS_IN_FILE {
         return Err(PsdWriteError::TooManyLayers(MOST_LAYERS_IN_FILE));
     }
-    let fixed = (dpi.clamp(1.0, 9999.0) * 65536.0).round() as u32;
+    let fixed = (safe_dpi(dpi) * 65536.0).round() as u32;
     let mut out = Vec::new();
     out.extend_from_slice(b"8BPS");
     put16(&mut out, 1);
@@ -341,10 +345,15 @@ fn plane(rgba: &[u8], c: usize) -> Vec<u8> {
 
 /// Byte `c` of every pixel (`stride` bytes) in `rect` (left, top, right, bottom).
 fn cropped_plane(pixels: &[u8], width: u32, [left, top, right, bottom]: [u32; 4], stride: usize, c: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(((right - left) * (bottom - top)) as usize);
+    let w = right.saturating_sub(left) as usize;
+    let h = bottom.saturating_sub(top) as usize;
+    let mut out = Vec::with_capacity(w.saturating_mul(h));
+    let width = width as usize;
     for y in top..bottom {
+        let row_base = (y as usize).saturating_mul(width);
         for x in left..right {
-            out.push(pixels.get((y * width + x) as usize * stride + c).copied().unwrap_or(0));
+            let at = row_base.saturating_add(x as usize).saturating_mul(stride).saturating_add(c);
+            out.push(pixels.get(at).copied().unwrap_or(0));
         }
     }
     out
@@ -371,9 +380,12 @@ fn packed(plane: &[u8], [left, top, right, bottom]: [u32; 4]) -> Vec<u8> {
 /// The smallest box (left, top, right, bottom) around pixels with any alpha.
 fn bounds(rgba: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
     let mut b: Option<[u32; 4]> = None;
+    let w = width as usize;
     for y in 0..height {
+        let row_base = (y as usize).saturating_mul(w);
         for x in 0..width {
-            if rgba.get(((y * width + x) * 4 + 3) as usize).is_some_and(|a| *a > 0) {
+            let at = row_base.saturating_add(x as usize).saturating_mul(4).saturating_add(3);
+            if rgba.get(at).is_some_and(|a| *a > 0) {
                 b = Some(match b {
                     Some([l, t, r, bt]) => [l.min(x), t.min(y), r.max(x + 1), bt.max(y + 1)],
                     None => [x, y, x + 1, y + 1],
@@ -466,7 +478,7 @@ pub fn tiff_cmyk(width: u32, height: u32, dpi: f32, icc: &[u8], rgba: &[u8], pre
 const TIFF_STRIP_ROWS: u32 = 256;
 
 fn write_tiff(width: u32, height: u32, dpi: f32, icc: &[u8], pixels: &[u8], cmyk: bool) -> Vec<u8> {
-    let tenths = (dpi.clamp(1.0, 9999.0) * 10.0).round() as u32;
+    let tenths = (safe_dpi(dpi) * 10.0).round() as u32;
     // the pixels in strips of rows, each compressed on its own, side by side
     let zlib = |strip: &&[u8]| miniz_oxide::deflate::compress_to_vec_zlib(strip, 6);
     let strips: Vec<&[u8]> = pixels.chunks((width as usize * 4 * TIFF_STRIP_ROWS as usize).max(1)).collect();
@@ -568,7 +580,7 @@ pub fn pdf(
     quality: u8,
     press: Option<&Lut>,
 ) -> Vec<u8> {
-    let dpi = dpi.clamp(1.0, 9999.0);
+    let dpi = safe_dpi(dpi);
     let (pw, ph) = (width as f32 * 72.0 / dpi, height as f32 * 72.0 / dpi);
     let mut objects: Vec<Vec<u8>> = Vec::new();
     // 1: the catalog, 2: the page tree; then per page: page, contents, image, its alpha

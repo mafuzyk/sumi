@@ -1778,8 +1778,14 @@ fn lzf_decompress(src: &[u8], expected: usize) -> Result<Vec<u8>> {
         } else {
             length -= 1;
             if length == 6 {
+                if ip >= src.len() {
+                    bail!("LZF back-reference length truncated");
+                }
                 length += src[ip] as usize;
                 ip += 1;
+            }
+            if ip >= src.len() {
+                bail!("LZF back-reference offset truncated");
             }
             let mut reference = out
                 .len()

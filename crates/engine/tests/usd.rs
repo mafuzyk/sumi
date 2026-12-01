@@ -1,7 +1,6 @@
 //! Reading USD models (see `models/README.md` for how the files were made).
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use sumi_engine::mesh::Mesh;
 use sumi_engine::usd::{read_usdc, read_usdz};

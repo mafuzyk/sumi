@@ -19,10 +19,10 @@ pub fn decode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
                     return None;
                 }
                 let block = data.get(at + 12..at.checked_add(12)?.checked_add(comp)?)?;
-                let goal = out.len() + raw;
-                out.reserve(raw);
+                let goal = out.len().checked_add(raw)?;
+                out.reserve(raw.min(BLOCK));
                 block_into(block, &mut out, goal)?;
-                at += 12 + comp;
+                at = at.checked_add(12)?.checked_add(comp)?;
             }
             b"bv4-" => {
                 let raw = le(data, at + 4)?;
@@ -30,7 +30,7 @@ pub fn decode(data: &[u8], limit: usize) -> Option<Vec<u8>> {
                     return None;
                 }
                 out.extend_from_slice(data.get(at + 8..at.checked_add(8)?.checked_add(raw)?)?);
-                at += 8 + raw;
+                at = at.checked_add(8)?.checked_add(raw)?;
             }
             _ => return None,
         }
@@ -69,31 +69,34 @@ fn decode_block(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Option<()> {
             loop {
                 let b = *src.get(i)?;
                 i += 1;
-                literals += usize::from(b);
+                literals = literals.checked_add(usize::from(b))?;
                 if b != 255 {
                     break;
                 }
             }
         }
+        if out.len().checked_add(literals)? > goal {
+            return None;
+        }
         out.extend_from_slice(src.get(i..i.checked_add(literals)?)?);
-        i += literals;
+        i = i.checked_add(literals)?;
         if i >= src.len() || out.len() >= goal {
             break;
         }
-        let offset = usize::from(u16::from_le_bytes(src.get(i..i + 2)?.try_into().ok()?));
+        let offset = usize::from(u16::from_le_bytes(src.get(i..i.checked_add(2)?)?.try_into().ok()?));
         i += 2;
         let mut length = usize::from(token & 15);
         if length == 15 {
             loop {
                 let b = *src.get(i)?;
                 i += 1;
-                length += usize::from(b);
+                length = length.checked_add(usize::from(b))?;
                 if b != 255 {
                     break;
                 }
             }
         }
-        length += 4;
+        length = length.checked_add(4)?;
         let start = out.len().checked_sub(offset)?;
         if offset == 0 || out.len().checked_add(length)? > goal {
             return None;

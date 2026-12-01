@@ -192,12 +192,11 @@ pub fn read(bytes: &[u8]) -> Result<Imported, PsdError> {
             }
         }
     }
-    let flat = merged(&mut r, &format, channels);
-
     let doc = Document::new(width, height);
     let mut built = build(&records, &format);
-    // nothing to bring: the flattened picture
+    // nothing to bring: read the flattened picture only when there are no layers
     if built.layers.is_empty() {
+        let flat = merged(&mut r, &format, channels);
         let rgba = flat.as_ref().map(|f| premultiplied(f)).ok_or(damaged("picture"))?;
         let id = LayerId(1);
         built = Built {
@@ -256,7 +255,11 @@ pub fn flattened(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if r.take(4)? != b"8BPS" {
         return None;
     }
-    let big = r.u16()? == 2;
+    let version = r.u16()?;
+    if version != 1 && version != 2 {
+        return None;
+    }
+    let big = version == 2;
     r.take(6)?;
     let channels = r.u16()?;
     let height = r.u32()?;
@@ -731,17 +734,18 @@ fn merged(r: &mut Reader<'_>, f: &Format, channels: u16) -> Option<Vec<u8>> {
         return None;
     }
     let colours = f.colour.channels();
+    let needed = (colours + 1).min(count);
     let compression = r.u16()?;
     let planes: Vec<Vec<u8>> = match compression {
         1 => {
-            // every row's length first, all channels', then the rows
+            // every row's length first, all channels', then the rows (decode only needed planes)
             let rows = h.checked_mul(count)?;
             let counts: Vec<usize> = (0..rows)
                 .map(|_| if f.big { r.u32().map(|c| c as usize) } else { r.u16().map(usize::from) })
                 .collect::<Option<_>>()?;
             let row = row_bytes(w, f.sample)?;
-            let mut planes = Vec::with_capacity(count);
-            for chunk in counts.chunks(h.max(1)) {
+            let mut planes = Vec::with_capacity(needed);
+            for chunk in counts.chunks(h.max(1)).take(needed) {
                 // room made as the rows come, as in a layer's channel
                 let mut raw = Vec::new();
                 for &c in chunk {
@@ -757,7 +761,7 @@ fn merged(r: &mut Reader<'_>, f: &Format, channels: u16) -> Option<Vec<u8>> {
         }
         0 => {
             let size = row_bytes(w, f.sample)?.checked_mul(h)?;
-            (0..count)
+            (0..needed)
                 .map(|c| {
                     let raw = r.take(size)?;
                     Some(if f.sample == 0 { spread_bits(raw, w, h) } else { to8(raw, f.sample, c < colours) })
@@ -904,8 +908,8 @@ fn build(records: &[Record], f: &Format) -> Built {
         let Some(r) = records.get(i).filter(|r| !matches!(r.section, Some(1..=3))) else { return Made::Nothing };
         match picture(r, f) {
             None => Made::Nothing,
-            Some(p) => match p.uniform() {
-                Some(colour) if i == 0 => Made::Uniform(colour),
+            Some(p) => match p.opaque_uniform() {
+                Some(colour) if i == 0 && !r.hidden && r.opacity == 255 => Made::Uniform(colour),
                 _ => Made::Pixels(p.on_canvas(w, h)),
             },
         }
@@ -990,11 +994,11 @@ struct Picture {
 }
 
 impl Picture {
-    /// Its colour, if every pixel of it is the same.
-    fn uniform(&self) -> Option<[u8; 3]> {
+    /// Its colour, if every pixel of it is the same fully opaque colour.
+    fn opaque_uniform(&self) -> Option<[u8; 3]> {
         let mut px = self.rgba.as_chunks::<4>().0.iter();
         let first = *px.next()?;
-        px.all(|p| *p == first).then_some([first[0], first[1], first[2]])
+        (first[3] == 255 && px.all(|p| *p == first)).then_some([first[0], first[1], first[2]])
     }
 
     /// Premultiplied, on a transparent canvas `w` x `h`.

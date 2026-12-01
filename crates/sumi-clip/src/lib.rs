@@ -194,7 +194,8 @@ fn import_clip(path: &Path) -> Result<ImportedArtwork, ImportError> {
     let ClipBuilding { layers, mut pixels, mut warnings, ids, paper, clipped, .. } = building;
     let current = clip_current(&layers, file.canvas.current_layer, &ids);
     let mut document = Document::from_layers(width, height, layers, current);
-    document.dpi = file.canvas.resolution.clamp(1.0, 9999.0) as f32;
+    document.dpi =
+        if file.canvas.resolution.is_finite() { file.canvas.resolution.clamp(1.0, 9999.0) as f32 } else { 72.0 };
     let paper = paper.and_then(|id| file.layers.get(&id));
     document.background_visible = paper.is_some_and(|paper| paper.is_visible());
     if let Some(paper) = paper {
@@ -371,10 +372,10 @@ fn clip_nodes(
 
 /// The layer the file has current when it is a paint layer; the first paint layer otherwise.
 fn clip_current(layers: &[Layer], csp_current: i64, ids: &HashMap<i64, LayerId>) -> LayerId {
-    if let Some(&id) = ids.get(&csp_current) {
-        if layers.iter().any(|layer| layer.id == id && layer.kind == LayerKind::Paint) {
-            return id;
-        }
+    if let Some(&id) = ids.get(&csp_current)
+        && layers.iter().any(|layer| layer.id == id && layer.kind == LayerKind::Paint)
+    {
+        return id;
     }
     layers.iter().find(|layer| layer.kind == LayerKind::Paint).map_or(LayerId(1), |layer| layer.id)
 }
@@ -481,7 +482,7 @@ fn kra_nodes(
                 kra_nodes(file, &folder.children, Some(id), meta_map, building)?;
                 let mut layer = plain_layer(id, folder.name.clone(), LayerKind::Group, parent);
                 layer.visible = folder.visible;
-                layer.opacity = folder.opacity as f32;
+                layer.opacity = if folder.opacity.is_finite() { folder.opacity.clamp(0.0, 1.0) as f32 } else { 1.0 };
                 layer.blend = blend_mode(folder.blend_mode, &folder.name, &mut building.warnings)?;
                 if let Some(meta) = meta_map.get(&folder.filename) {
                     layer.locked = meta.locked;
@@ -533,7 +534,7 @@ fn kra_layer(
 
     let mut layer = plain_layer(building.id(), source.name.clone(), LayerKind::Paint, parent);
     layer.visible = source.own_visible;
-    layer.opacity = source.own_opacity as f32;
+    layer.opacity = if source.own_opacity.is_finite() { source.own_opacity.clamp(0.0, 1.0) as f32 } else { 1.0 };
     layer.blend = blend_mode(source.blend_mode, &source.name, &mut building.warnings)?;
     layer.locked = meta.locked;
     layer.collapsed = meta.collapsed;
@@ -582,23 +583,20 @@ fn plain_layer(id: LayerId, name: String, kind: LayerKind, parent: Option<LayerI
 
 /// Whether the image paints anything at all: some pixel is not fully transparent.
 fn has_coverage(image: &Image) -> bool {
-    image.data.chunks_exact(4).any(|px| px.get(3).is_some_and(|alpha| *alpha != 0))
+    image.data.as_chunks::<4>().0.iter().any(|&[.., alpha]| alpha != 0)
 }
 
 /// A transparency mask's coverage as an opaque grey layer on the canvas: every channel the
 /// coverage, alpha 255, shifted by `offset` (`maindoc.xml`'s mask `x`, `y`) and clipped to it.
 fn coverage(image: &Image, offset: (i64, i64), width: u32, height: u32) -> Vec<u8> {
     let mut out = vec![0_u8; width as usize * height as usize * 4];
-    for dst in out.chunks_exact_mut(4) {
-        if let Some(alpha) = dst.get_mut(3) {
-            *alpha = 255;
-        }
+    for [.., alpha] in out.as_chunks_mut::<4>().0 {
+        *alpha = 255;
     }
     if image.width == 0 || image.height == 0 {
         return out;
     }
-    for (index, px) in image.data.chunks_exact(4).enumerate() {
-        let Some(alpha) = px.get(3).copied() else { continue };
+    for (index, &[.., alpha]) in image.data.as_chunks::<4>().0.iter().enumerate() {
         let x = offset.0 + (index % image.width as usize) as i64;
         let y = offset.1 + (index / image.width as usize) as i64;
         if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
@@ -618,8 +616,7 @@ fn mask_pixels(image: &Image, offset_x: i64, offset_y: i64, width: u32, height: 
     if image.width == 0 || image.height == 0 {
         return out;
     }
-    for (index, px) in image.data.chunks_exact(4).enumerate() {
-        let Some(alpha) = px.get(3).copied() else { continue };
+    for (index, &[.., alpha]) in image.data.as_chunks::<4>().0.iter().enumerate() {
         let x = offset_x + (index % image.width as usize) as i64;
         let y = offset_y + (index / image.width as usize) as i64;
         if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
@@ -633,12 +630,7 @@ fn mask_pixels(image: &Image, offset_x: i64, offset_y: i64, width: u32, height: 
 }
 
 /// The layer as the engine keeps it, bar its pixels.
-fn native_layer(
-    id: LayerId,
-    source: &ClipLayer,
-    parent: Option<LayerId>,
-    warnings: &mut Vec<ImportWarning>,
-) -> Layer {
+fn native_layer(id: LayerId, source: &ClipLayer, parent: Option<LayerId>, warnings: &mut Vec<ImportWarning>) -> Layer {
     let mut layer = plain_layer(id, source.name.clone(), LayerKind::Paint, parent);
     layer.visible = source.is_visible();
     layer.opacity = source.alpha();
@@ -686,12 +678,7 @@ fn clip_isolation_matters(file: &ClipFile, group: &ClipLayer) -> bool {
 
 /// A CSP group as the engine's: pass-through composites as normal; partial opacity on pass-through
 /// is reported and approximated as an isolated Normal group.
-fn clip_group(
-    source: &ClipLayer,
-    id: LayerId,
-    parent: Option<LayerId>,
-    warnings: &mut Vec<ImportWarning>,
-) -> Layer {
+fn clip_group(source: &ClipLayer, id: LayerId, parent: Option<LayerId>, warnings: &mut Vec<ImportWarning>) -> Layer {
     let blend = if source.composite == blend::MODE_PASS_THROUGH {
         if source.alpha() < 1.0 {
             warnings.push(ImportWarning::GroupPassThroughApproximated { layer: source.name.clone() });
@@ -772,8 +759,7 @@ fn place(image: &Image, offset: (i32, i32), width: u32, height: u32) -> Vec<u8> 
     if image.width == 0 || image.height == 0 {
         return out;
     }
-    for (index, px) in image.data.chunks_exact(4).enumerate() {
-        let Ok([r, g, b, a]) = <[u8; 4]>::try_from(px) else { continue };
+    for (index, &[r, g, b, a]) in image.data.as_chunks::<4>().0.iter().enumerate() {
         let x = i64::from(offset.0) + (index % image.width as usize) as i64;
         let y = i64::from(offset.1) + (index / image.width as usize) as i64;
         if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
@@ -800,8 +786,7 @@ fn paper_color(
         return Ok(white);
     };
     let mut found: Option<[u8; 3]> = None;
-    for px in surface.image.data.chunks_exact(4) {
-        let Ok([r, g, b, a]) = <[u8; 4]>::try_from(px) else { continue };
+    for &[r, g, b, a] in surface.image.data.as_chunks::<4>().0 {
         if a == 0 {
             continue;
         }

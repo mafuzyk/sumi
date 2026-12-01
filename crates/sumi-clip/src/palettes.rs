@@ -56,9 +56,7 @@ pub fn import_palettes(path: &Path) -> Result<Vec<ImportedPalette>, PaletteImpor
         "cls" => vec![load_cls(path).map_err(|e| PaletteImportError::Unreadable(e.to_string()))?],
         "pcs" => load_pcs(path).map_err(|e| PaletteImportError::Unreadable(e.to_string()))?,
         other => {
-            return Err(PaletteImportError::Unsupported(format!(
-                "unsupported CSP palette extension {other:?}"
-            )));
+            return Err(PaletteImportError::Unsupported(format!("unsupported CSP palette extension {other:?}")));
         }
     };
     convert_sets(sets)
@@ -66,7 +64,10 @@ pub fn import_palettes(path: &Path) -> Result<Vec<ImportedPalette>, PaletteImpor
 
 /// Imports CSP colour sets already loaded into `bytes`, using `file_name` (when available) or file
 /// magic bytes to detect `.cls` vs `.pcs`.
-pub fn import_palettes_bytes(bytes: &[u8], file_name: Option<&str>) -> Result<Vec<ImportedPalette>, PaletteImportError> {
+pub fn import_palettes_bytes(
+    bytes: &[u8],
+    file_name: Option<&str>,
+) -> Result<Vec<ImportedPalette>, PaletteImportError> {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if len > MAX_PALETTE_BYTES {
         return Err(PaletteImportError::Unreadable(format!(
@@ -148,12 +149,36 @@ mod tests {
     fn synthetic_pcs() -> Vec<u8> {
         let mut buf = vec![0_u8; 1024];
         let spans: &[(usize, &[u8])] = &[
-            (0x00, &[83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0, 2, 0, 1, 1, 0, 64, 32, 32, 0, 0, 0, 2, 0, 0, 0, 2]),
+            (
+                0x00,
+                &[
+                    83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0, 2, 0, 1, 1, 0, 64, 32, 32,
+                    0, 0, 0, 2, 0, 0, 0, 2,
+                ],
+            ),
             (0x2b, &[1, 0, 0, 0, 4]),
             (0x3b, &[1]),
             (0x5f, &[2, 0, 46, 153, 177, 13, 0, 0, 0, 1, 1, 113, 0, 1, 113]),
-            (0x171, &[129, 12, 1, 7, 23, 29, 29, 1, 129, 107, 116, 97, 98, 108, 101, 99, 111, 108, 111, 114, 115, 101, 116, 99, 111, 108, 111, 114, 115, 101, 116, 2, 67, 82, 69, 65, 84, 69, 32, 84, 65, 66, 76, 69, 32, 99, 111, 108, 111, 114, 115, 101, 116, 32, 40, 95, 80, 87, 95, 73, 68, 32, 73, 78, 84, 69, 71, 69, 82, 32, 80, 82, 73, 77, 65, 82, 89, 32, 75, 69, 89, 44, 32, 99, 111, 108, 111, 114, 115, 101, 116, 105, 110, 100, 101, 120, 32, 73, 78, 84, 69, 71, 69, 82, 44, 32, 99, 111, 108, 111, 114, 115, 101, 116, 110, 97, 109, 101, 32, 84, 69, 88, 84, 44, 32, 99, 111, 108, 111, 114, 115, 101, 116, 100, 97, 116, 97, 32, 66, 76, 79, 66, 41, 13, 0, 0, 0, 1, 1, 195, 0, 1, 195]),
-            (0x3c3, &[59, 1, 5, 0, 8, 27, 106, 73, 110, 107, 32, 83, 101, 116, 0, 0, 0, 2, 0, 0, 0, 6, 83, 104, 97, 100, 111, 119, 16, 16, 16, 16, 32, 32, 32, 32, 48, 48, 48, 48, 0, 0, 0, 0, 3, 83, 107, 121, 170, 170, 170, 170, 187, 187, 187, 187, 204, 204, 204, 204]),
+            (
+                0x171,
+                &[
+                    129, 12, 1, 7, 23, 29, 29, 1, 129, 107, 116, 97, 98, 108, 101, 99, 111, 108, 111, 114, 115, 101,
+                    116, 99, 111, 108, 111, 114, 115, 101, 116, 2, 67, 82, 69, 65, 84, 69, 32, 84, 65, 66, 76, 69, 32,
+                    99, 111, 108, 111, 114, 115, 101, 116, 32, 40, 95, 80, 87, 95, 73, 68, 32, 73, 78, 84, 69, 71, 69,
+                    82, 32, 80, 82, 73, 77, 65, 82, 89, 32, 75, 69, 89, 44, 32, 99, 111, 108, 111, 114, 115, 101, 116,
+                    105, 110, 100, 101, 120, 32, 73, 78, 84, 69, 71, 69, 82, 44, 32, 99, 111, 108, 111, 114, 115, 101,
+                    116, 110, 97, 109, 101, 32, 84, 69, 88, 84, 44, 32, 99, 111, 108, 111, 114, 115, 101, 116, 100, 97,
+                    116, 97, 32, 66, 76, 79, 66, 41, 13, 0, 0, 0, 1, 1, 195, 0, 1, 195,
+                ],
+            ),
+            (
+                0x3c3,
+                &[
+                    59, 1, 5, 0, 8, 27, 106, 73, 110, 107, 32, 83, 101, 116, 0, 0, 0, 2, 0, 0, 0, 6, 83, 104, 97, 100,
+                    111, 119, 16, 16, 16, 16, 32, 32, 32, 32, 48, 48, 48, 48, 0, 0, 0, 0, 3, 83, 107, 121, 170, 170,
+                    170, 170, 187, 187, 187, 187, 204, 204, 204, 204,
+                ],
+            ),
         ];
         for (start, slice) in spans {
             buf[*start..*start + slice.len()].copy_from_slice(slice);
@@ -165,10 +190,7 @@ mod tests {
     fn imports_cls_bytes_and_path() {
         let bytes = synthetic_cls("Sketch", &[[0x12, 0x34, 0x56, 0xFF], [0xFE, 0xDC, 0xBA, 0xFF]]);
         let from_bytes = import_palettes_bytes(&bytes, Some("sketch.cls")).expect("cls bytes");
-        assert_eq!(
-            from_bytes,
-            vec![ImportedPalette { name: "Sketch".to_owned(), colors: vec![0x123456, 0xFEDCBA] }]
-        );
+        assert_eq!(from_bytes, vec![ImportedPalette { name: "Sketch".to_owned(), colors: vec![0x123456, 0xFEDCBA] }]);
         // Magic detection without extension
         let by_magic = import_palettes_bytes(&bytes, None).expect("cls magic");
         assert_eq!(by_magic, from_bytes);
@@ -183,10 +205,7 @@ mod tests {
     fn imports_pcs_bytes_and_path() {
         let bytes = synthetic_pcs();
         let from_bytes = import_palettes_bytes(&bytes, Some("default.pcs")).expect("pcs bytes");
-        assert_eq!(
-            from_bytes,
-            vec![ImportedPalette { name: "Ink Set".to_owned(), colors: vec![0x102030, 0xAABBCC] }]
-        );
+        assert_eq!(from_bytes, vec![ImportedPalette { name: "Ink Set".to_owned(), colors: vec![0x102030, 0xAABBCC] }]);
         let by_magic = import_palettes_bytes(&bytes, None).expect("pcs magic");
         assert_eq!(by_magic, from_bytes);
 

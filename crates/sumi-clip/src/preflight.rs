@@ -461,10 +461,8 @@ impl Walk<'_> {
             "paintlayer" | "grouplayer" | "shapelayer" | "clonelayer" => filename,
             other => node.attribute("generatorname").unwrap_or(other),
         };
-        let identity = Identity {
-            name: node.attribute("name").unwrap_or(default_name).to_owned(),
-            filename: filename.to_owned(),
-        };
+        let identity =
+            Identity { name: node.attribute("name").unwrap_or(default_name).to_owned(), filename: filename.to_owned() };
         self.claim_filename(filename, &identity)?;
         let Some(uuid) = node.attribute("uuid").filter(|uuid| !uuid.trim().is_empty()) else {
             return Err(unreadable(
@@ -565,9 +563,7 @@ impl Walk<'_> {
                 // A pass-through group has no blend or opacity of its own; approximate non-normal
                 // blends or partial opacity rather than failing the import.
                 if blend != "normal" || opacity < 1.0 {
-                    self.warnings.push(ImportWarning::GroupPassThroughApproximated {
-                        layer: identity.name.clone(),
-                    });
+                    self.warnings.push(ImportWarning::GroupPassThroughApproximated { layer: identity.name.clone() });
                 }
             }
             // `0` is an isolated group, and so is a missing attribute: Krita only writes the
@@ -622,16 +618,12 @@ impl Walk<'_> {
                         self.room()?;
                     }
                     "transformmask" => {
-                        self.warnings.push(ImportWarning::StateNotRead {
-                            layer: identity.name.clone(),
-                            what: "transform mask",
-                        });
+                        self.warnings
+                            .push(ImportWarning::StateNotRead { layer: identity.name.clone(), what: "transform mask" });
                     }
                     "filtermask" => {
-                        self.warnings.push(ImportWarning::StateNotRead {
-                            layer: identity.name.clone(),
-                            what: "filter mask",
-                        });
+                        self.warnings
+                            .push(ImportWarning::StateNotRead { layer: identity.name.clone(), what: "filter mask" });
                     }
                     _other => {
                         self.warnings.push(ImportWarning::StateNotRead {
@@ -994,10 +986,11 @@ fn check_image_entries(
     height: u32,
 ) -> Result<(), ImportError> {
     let most = image_bound(width, height);
+    let max_edge = canvas_edge_most();
     for entry in ["mergedimage.png", "preview.png"] {
         // An entry the archive cannot even open is one the reader skips as absent (`.ok()`), so it
         // allocates nothing from it; only an entry it can open is worth sizing.
-        let Ok(file) = archive.by_name(entry) else { continue };
+        let Ok(mut file) = archive.by_name(entry) else { continue };
         let declared = file.size();
         if declared > most {
             return Err(unreadable(
@@ -1006,6 +999,46 @@ fn check_image_entries(
                     "the image {entry:?} declares {declared} bytes uncompressed, more than the {most} a \
                      {width} by {height} canvas and its chunks hold"
                 ),
+            ));
+        }
+        // Inspect the PNG IHDR dimensions and bound actual streamed bytes so spoofed central
+        // directory sizes or tiny high-dimension PNG bombs cannot trigger multi-GiB allocations.
+        let mut head = [0u8; 24];
+        let mut read = 0usize;
+        while read < head.len() {
+            match file.read(head.get_mut(read..).unwrap_or_default()) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(error) => {
+                    return Err(unreadable(path, format!("reading the image {entry:?}: {error}")));
+                }
+            }
+        }
+        if read == 24
+            && head.get(..8) == Some(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..])
+            && head.get(12..16) == Some(b"IHDR".as_slice())
+            && let (Some(w_bytes), Some(h_bytes)) = (
+                head.get(16..20).and_then(|b| <[u8; 4]>::try_from(b).ok()),
+                head.get(20..24).and_then(|b| <[u8; 4]>::try_from(b).ok()),
+            )
+        {
+            let pw = u32::from_be_bytes(w_bytes);
+            let ph = u32::from_be_bytes(h_bytes);
+            if pw == 0 || ph == 0 || pw > max_edge || ph > max_edge {
+                return Err(unreadable(
+                    path,
+                    format!("the image {entry:?} is {pw}×{ph} pixels, outside the supported 1..={max_edge} range"),
+                ));
+            }
+        }
+        let mut sink = std::io::sink();
+        let rest_limit = most.saturating_sub(read as u64);
+        let rest = std::io::copy(&mut (&mut file).take(rest_limit.saturating_add(1)), &mut sink)
+            .map_err(|error| unreadable(path, format!("reading the image {entry:?}: {error}")))?;
+        if rest > rest_limit {
+            return Err(unreadable(
+                path,
+                format!("the image {entry:?} expands past the {most}-byte limit for a {width}×{height} canvas"),
             ));
         }
     }
