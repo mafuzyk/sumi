@@ -69,6 +69,43 @@ fn page_sizes(listing: &str) -> Vec<(f32, f32)> {
     sizes
 }
 
+/// Initializes WinRT (MTA) for the duration of a PDF render so COM/WinRT teardown happens cleanly
+/// before process exit instead of racing with DLL unload.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+struct WinRtGuard {
+    uninit: bool,
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl WinRtGuard {
+    fn new() -> Self {
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+        // S_OK and S_FALSE both require a matching RoUninitialize; RPC_E_CHANGED_MODE does not.
+        let uninit = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        Self { uninit }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl Drop for WinRtGuard {
+    fn drop(&mut self) {
+        if self.uninit {
+            // Unload Windows.Data.Pdf.dll (and its internal D2D/D3D11 device) before process exit:
+            // on AMD Radeon drivers (`atidxx64.dll`), tearing that device down under the Windows
+            // loader lock during `ExitProcess` crashes with STATUS_ACCESS_VIOLATION (0xc0000005).
+            // SAFETY: all WinRT objects created in this scope were already dropped; balanced with
+            // the successful `RoInitialize` in `WinRtGuard::new`.
+            unsafe {
+                windows::Win32::System::Com::CoFreeUnusedLibrariesEx(0, Some(0));
+                windows::Win32::System::WinRT::RoUninitialize();
+            }
+        }
+    }
+}
+
 /// Draws the PDF at `path` into the folder `pages` as `page-N.png` (N from 1), each on white,
 /// fitted into the middle of the first page's size at [`DPI`] (its longer side within 4096):
 /// the number of pages and that size. None are drawn if a canvas that size holds fewer layers.
@@ -80,41 +117,45 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
     use windows::UI::Color;
     use windows::core::HSTRING;
 
-    // the system wants a whole path, with backslashes
-    let whole = std::path::absolute(path)?.to_string_lossy().replace('/', "\\");
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(whole))?.join()?;
-    let pdf = PdfDocument::LoadFromFileAsync(&file)?.join()?;
-    let count = pdf.PageCount()?;
-    // a page's size in points (the system gives it at 96 to the inch, a PDF's at 72)
-    let points = |page: &PdfPage| -> windows::core::Result<(f32, f32)> {
-        let size = page.Size()?;
-        Ok((size.Width * 0.75, size.Height * 0.75))
-    };
-    let (w, h) = canvas_size(points(&pdf.GetPage(0)?)?);
-    // more pages than a canvas this size holds as layers: none drawn, as none will be taken
-    if count > sumi_core::layers_for(w, h) {
-        return Ok((count, w, h));
+    let _winrt = WinRtGuard::new();
+    // Scope all WinRT objects so they release before `WinRtGuard::drop` calls `RoUninitialize`.
+    {
+        // the system wants a whole path, with backslashes
+        let whole = std::path::absolute(path)?.to_string_lossy().replace('/', "\\");
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(whole))?.join()?;
+        let pdf = PdfDocument::LoadFromFileAsync(&file)?.join()?;
+        let count = pdf.PageCount()?;
+        // a page's size in points (the system gives it at 96 to the inch, a PDF's at 72)
+        let points = |page: &PdfPage| -> windows::core::Result<(f32, f32)> {
+            let size = page.Size()?;
+            Ok((size.Width * 0.75, size.Height * 0.75))
+        };
+        let (w, h) = canvas_size(points(&pdf.GetPage(0)?)?);
+        // more pages than a canvas this size holds as layers: none drawn, as none will be taken
+        if count > sumi_core::layers_for(w, h) {
+            return Ok((count, w, h));
+        }
+        for i in 0..count {
+            let page = pdf.GetPage(i)?;
+            let (dw, dh) = fitted(points(&page)?, w, h);
+            let options = PdfPageRenderOptions::new()?;
+            options.SetDestinationWidth(dw)?;
+            options.SetDestinationHeight(dh)?;
+            options.SetBackgroundColor(Color { A: 255, R: 255, G: 255, B: 255 })?;
+            let stream = InMemoryRandomAccessStream::new()?;
+            page.RenderWithOptionsToStreamAsync(&stream, &options)?.join()?;
+            let size = u32::try_from(stream.Size()?)?;
+            let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+            reader.LoadAsync(size)?.join()?;
+            let mut png = vec![0u8; size as usize];
+            reader.ReadBytes(&mut png)?;
+            // in the middle of the canvas, on white (the system draws at the screen's scale, 1.4
+            // times as many pixels at 140%: brought to the size asked for)
+            let drawn = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8();
+            save_on_white(drawn, (dw, dh), w, h, &pages.join(format!("page-{}.png", i + 1)))?;
+        }
+        Ok((count, w, h))
     }
-    for i in 0..count {
-        let page = pdf.GetPage(i)?;
-        let (dw, dh) = fitted(points(&page)?, w, h);
-        let options = PdfPageRenderOptions::new()?;
-        options.SetDestinationWidth(dw)?;
-        options.SetDestinationHeight(dh)?;
-        options.SetBackgroundColor(Color { A: 255, R: 255, G: 255, B: 255 })?;
-        let stream = InMemoryRandomAccessStream::new()?;
-        page.RenderWithOptionsToStreamAsync(&stream, &options)?.join()?;
-        let size = u32::try_from(stream.Size()?)?;
-        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-        reader.LoadAsync(size)?.join()?;
-        let mut png = vec![0u8; size as usize];
-        reader.ReadBytes(&mut png)?;
-        // in the middle of the canvas, on white (the system draws at the screen's scale, 1.4
-        // times as many pixels at 140%: brought to the size asked for)
-        let drawn = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8();
-        save_on_white(drawn, (dw, dh), w, h, &pages.join(format!("page-{}.png", i + 1)))?;
-    }
-    Ok((count, w, h))
 }
 
 /// As Windows' does, by a Mac's own PDF renderer (Core Graphics).
@@ -222,13 +263,16 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
         }
         Ok(out)
     };
-    let info = run(Command::new("pdfinfo").arg(path))?;
+    let info = run(Command::new("pdfinfo").arg("--").arg(path))?;
     let count: u32 = String::from_utf8_lossy(&info.stdout)
         .lines()
         .find_map(|l| l.strip_prefix("Pages:").and_then(|n| n.trim().parse().ok()))
         .ok_or("no pages")?;
-    let listing = run(Command::new("pdfinfo").args(["-f", "1", "-l", &count.to_string()]).arg(path))?;
+    let listing = run(Command::new("pdfinfo").args(["-f", "1", "-l", &count.to_string(), "--"]).arg(path))?;
     let sizes = page_sizes(&String::from_utf8_lossy(&listing.stdout));
+    if sizes.len() != count as usize {
+        return Err(format!("pdfinfo reported {count} pages but listed {} sizes", sizes.len()).into());
+    }
     let &first = sizes.first().ok_or("no pages")?;
     let (w, h) = canvas_size(first);
     // more pages than a canvas this size holds as layers: none drawn, as none will be taken
@@ -240,7 +284,7 @@ pub fn draw_pages(path: &Path, pages: &Path) -> Result<(u32, u32, u32), Box<dyn 
         let drawn = pages.join(format!("drawn-{n}"));
         run(Command::new("pdftoppm")
             .args(["-f", &n, "-l", &n, "-singlefile", "-png"])
-            .args(["-scale-to-x", &dw.to_string(), "-scale-to-y", &dh.to_string()])
+            .args(["-scale-to-x", &dw.to_string(), "-scale-to-y", &dh.to_string(), "--"])
             .arg(path)
             .arg(&drawn))?;
         let png = drawn.with_extension("png");
@@ -272,7 +316,7 @@ mod sizing_tests {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn a_pdf_s_pages_are_drawn_on_white_at_its_size() {
@@ -286,7 +330,15 @@ mod tests {
         std::fs::create_dir_all(&pages).unwrap();
         let file = dir.join("two.pdf");
         std::fs::write(&file, bytes).unwrap();
-        let (count, w, h) = super::draw_pages(&file, &pages).unwrap();
+        let drawn = super::draw_pages(&file, &pages);
+        if let Err(error) = &drawn
+            && error.to_string() == super::NO_POPPLER
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: {error}");
+            return;
+        }
+        let (count, w, h) = drawn.unwrap();
         // 2 inches at 300 dpi
         assert_eq!((count, w, h), (2, 600, 600));
         let middle =
