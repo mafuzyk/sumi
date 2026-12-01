@@ -364,7 +364,6 @@ fn dot_across(pen: bool) -> f64 {
 
 /// A colour being dragged out, as it is drawn: made as the drag starts, told where the pointer
 /// goes, asked for its outline each frame.
-
 pub struct ColourBlob {
     spring: Mutex<Spring>,
 }

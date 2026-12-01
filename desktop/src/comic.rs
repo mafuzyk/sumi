@@ -164,10 +164,8 @@ impl ComicPanel {
 
                 // Header drag area & close button
                 let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_HEIGHT));
-                let close_rect = Rect::from_center_size(
-                    pos2(header_rect.right() - 20.0, header_rect.center().y),
-                    vec2(24.0, 24.0),
-                );
+                let close_rect =
+                    Rect::from_center_size(pos2(header_rect.right() - 20.0, header_rect.center().y), vec2(24.0, 24.0));
                 let drag_rect = Rect::from_min_max(header_rect.min, pos2(close_rect.left() - 4.0, header_rect.max.y));
                 let drag_resp = ui.interact(drag_rect, Id::unique("comic panel drag"), Sense::drag());
                 if drag_resp.dragged()
@@ -188,15 +186,7 @@ impl ComicPanel {
                 if close_resp.hovered() {
                     ui.painter().circle_filled(close_rect.center(), 11.0, argb(TRACK));
                 }
-                text(
-                    ui.painter(),
-                    close_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "×",
-                    16.0,
-                    Weight::Medium,
-                    argb(MUTED),
-                );
+                text(ui.painter(), close_rect.center(), Align2::CENTER_CENTER, "×", 16.0, Weight::Medium, argb(MUTED));
                 if close_resp.clicked() {
                     self.open = false;
                 }
@@ -309,22 +299,48 @@ impl ComicPanel {
                                     self.tail = !self.tail;
                                 }
                             });
-                            ui.add(egui::Slider::new(&mut self.stroke_width, 0.0..=16.0).text("Line").fixed_decimals(1));
-                            ui.add(egui::Slider::new(&mut self.width_pct, 12.0..=90.0).text("Width %").fixed_decimals(0));
-                            ui.add(egui::Slider::new(&mut self.height_pct, 10.0..=80.0).text("Height %").fixed_decimals(0));
-                            ui.add(egui::Slider::new(&mut self.center_x_pct, 10.0..=90.0).text("Pos X %").fixed_decimals(0));
-                            ui.add(egui::Slider::new(&mut self.center_y_pct, 10.0..=90.0).text("Pos Y %").fixed_decimals(0));
+                            ui.add(
+                                egui::Slider::new(&mut self.stroke_width, 0.0..=16.0).text("Line").fixed_decimals(1),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.width_pct, 12.0..=90.0).text("Width %").fixed_decimals(0),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.height_pct, 10.0..=80.0).text("Height %").fixed_decimals(0),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.center_x_pct, 10.0..=90.0)
+                                    .text("Pos X %")
+                                    .fixed_decimals(0),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.center_y_pct, 10.0..=90.0)
+                                    .text("Pos Y %")
+                                    .fixed_decimals(0),
+                            );
                             if self.tail {
-                                ui.add(egui::Slider::new(&mut self.tail_x_pct, 5.0..=95.0).text("Tail X %").fixed_decimals(0));
-                                ui.add(egui::Slider::new(&mut self.tail_y_pct, 5.0..=95.0).text("Tail Y %").fixed_decimals(0));
+                                ui.add(
+                                    egui::Slider::new(&mut self.tail_x_pct, 5.0..=95.0)
+                                        .text("Tail X %")
+                                        .fixed_decimals(0),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.tail_y_pct, 5.0..=95.0)
+                                        .text("Tail Y %")
+                                        .fixed_decimals(0),
+                                );
                             }
                         }
                         ComicTab::Panels => {
                             ui.add(egui::Slider::new(&mut self.rows, 1..=6).text("Rows"));
                             ui.add(egui::Slider::new(&mut self.cols, 1..=6).text("Columns"));
                             ui.add(egui::Slider::new(&mut self.gutter, 0.0..=80.0).text("Gutter px").fixed_decimals(0));
-                            ui.add(egui::Slider::new(&mut self.thickness, 1.0..=24.0).text("Border px").fixed_decimals(1));
-                            ui.add(egui::Slider::new(&mut self.margin_pct, 0.0..=20.0).text("Margin %").fixed_decimals(0));
+                            ui.add(
+                                egui::Slider::new(&mut self.thickness, 1.0..=24.0).text("Border px").fixed_decimals(1),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.margin_pct, 0.0..=20.0).text("Margin %").fixed_decimals(0),
+                            );
                             ui.colored_label(argb(MUTED), "Draws borders within active selection or canvas margin.");
                         }
                         ComicTab::Tone => {
@@ -336,67 +352,69 @@ impl ComicPanel {
                                     self.use_ink_color = true;
                                 }
                             });
-                            ui.add(egui::Slider::new(&mut self.angle_deg, 0.0..=90.0).text("Angle °").fixed_decimals(0));
+                            ui.add(
+                                egui::Slider::new(&mut self.angle_deg, 0.0..=90.0).text("Angle °").fixed_decimals(0),
+                            );
                             ui.add(egui::Slider::new(&mut self.spacing, 3.0..=32.0).text("Spacing").fixed_decimals(1));
-                            ui.add(egui::Slider::new(&mut self.dot_ratio, 0.1..=0.9).text("Dot size").fixed_decimals(2));
+                            ui.add(
+                                egui::Slider::new(&mut self.dot_ratio, 0.1..=0.9).text("Dot size").fixed_decimals(2),
+                            );
                             ui.add(egui::Slider::new(&mut self.tone, 16..=255).text("Opacity"));
                             ui.colored_label(argb(MUTED), "Restricts tone pattern to active selection if any.");
                         }
                     }
                 });
 
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                match self.tab {
-                    ComicTab::Balloon => {
-                        if action_button(ui, "Add Balloon", can_draw, inner.width())
-                            && let Some(id) = layer_id
-                        {
-                            let bw = cw * (self.width_pct / 100.0);
-                            let bh = ch * (self.height_pct / 100.0);
-                            let bx = cw * (self.center_x_pct / 100.0) - bw * 0.5;
-                            let by = ch * (self.center_y_pct / 100.0) - bh * 0.5;
-                            let spec = ComicBalloonSpec {
-                                shape: self.shape,
-                                bounds: [bx, by, bw, bh],
-                                tail: self.tail.then_some([cw * (self.tail_x_pct / 100.0), ch * (self.tail_y_pct / 100.0)]),
-                                fill: if self.fill_white { [255, 255, 255, 255] } else { [0, 0, 0, 0] },
-                                stroke_color: ink_rgba,
-                                stroke_width: self.stroke_width,
-                            };
-                            _ = session.apply_comic_balloon(id, spec);
-                        }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| match self.tab {
+                ComicTab::Balloon => {
+                    if action_button(ui, "Add Balloon", can_draw, inner.width())
+                        && let Some(id) = layer_id
+                    {
+                        let bw = cw * (self.width_pct / 100.0);
+                        let bh = ch * (self.height_pct / 100.0);
+                        let bx = cw * (self.center_x_pct / 100.0) - bw * 0.5;
+                        let by = ch * (self.center_y_pct / 100.0) - bh * 0.5;
+                        let spec = ComicBalloonSpec {
+                            shape: self.shape,
+                            bounds: [bx, by, bw, bh],
+                            tail: self.tail.then_some([cw * (self.tail_x_pct / 100.0), ch * (self.tail_y_pct / 100.0)]),
+                            fill: if self.fill_white { [255, 255, 255, 255] } else { [0, 0, 0, 0] },
+                            stroke_color: ink_rgba,
+                            stroke_width: self.stroke_width,
+                        };
+                        _ = session.apply_comic_balloon(id, spec);
                     }
-                    ComicTab::Panels => {
-                        if action_button(ui, "Draw Panel Grid", can_draw, inner.width())
-                            && let Some(id) = layer_id
-                        {
-                            let mx = cw * (self.margin_pct / 100.0);
-                            let my = ch * (self.margin_pct / 100.0);
-                            let spec = ComicFrameSpec {
-                                bounds: [mx, my, (cw - mx * 2.0).max(8.0), (ch - my * 2.0).max(8.0)],
-                                rows: self.rows,
-                                cols: self.cols,
-                                gutter: self.gutter,
-                                thickness: self.thickness,
-                                color: ink_rgba,
-                            };
-                            _ = session.apply_comic_frames(id, spec);
-                        }
+                }
+                ComicTab::Panels => {
+                    if action_button(ui, "Draw Panel Grid", can_draw, inner.width())
+                        && let Some(id) = layer_id
+                    {
+                        let mx = cw * (self.margin_pct / 100.0);
+                        let my = ch * (self.margin_pct / 100.0);
+                        let spec = ComicFrameSpec {
+                            bounds: [mx, my, (cw - mx * 2.0).max(8.0), (ch - my * 2.0).max(8.0)],
+                            rows: self.rows,
+                            cols: self.cols,
+                            gutter: self.gutter,
+                            thickness: self.thickness,
+                            color: ink_rgba,
+                        };
+                        _ = session.apply_comic_frames(id, spec);
                     }
-                    ComicTab::Tone => {
-                        if action_button(ui, "Apply Screentone", can_draw, inner.width())
-                            && let Some(id) = layer_id
-                        {
-                            let spec = ComicScreentoneSpec {
-                                bounds: [0.0, 0.0, cw, ch],
-                                angle_deg: self.angle_deg,
-                                spacing: self.spacing,
-                                dot_ratio: self.dot_ratio,
-                                tone: self.tone,
-                                color: if self.use_ink_color { ink_rgba } else { [0, 0, 0, 255] },
-                            };
-                            _ = session.apply_comic_screentone(id, spec);
-                        }
+                }
+                ComicTab::Tone => {
+                    if action_button(ui, "Apply Screentone", can_draw, inner.width())
+                        && let Some(id) = layer_id
+                    {
+                        let spec = ComicScreentoneSpec {
+                            bounds: [0.0, 0.0, cw, ch],
+                            angle_deg: self.angle_deg,
+                            spacing: self.spacing,
+                            dot_ratio: self.dot_ratio,
+                            tone: self.tone,
+                            color: if self.use_ink_color { ink_rgba } else { [0, 0, 0, 255] },
+                        };
+                        _ = session.apply_comic_screentone(id, spec);
                     }
                 }
             });

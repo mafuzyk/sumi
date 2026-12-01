@@ -805,11 +805,8 @@ impl Library {
                 );
                 let total_slots = 1 + library.len();
                 let current_slot = if recent { 0 } else { shown + 1 };
-                let set_title = if recent {
-                    "Recent"
-                } else {
-                    library.get(shown).map_or("Brushes", |s| s.name.as_str())
-                };
+                let set_title =
+                    if recent { "Recent" } else { library.get(shown).map_or("Brushes", |s| s.name.as_str()) };
                 for (r, arrow, step, tag) in [
                     (prev_rect, "\u{2039}", total_slots.saturating_sub(1), "dock prev set"),
                     (next_rect, "\u{203A}", 1, "dock next set"),
@@ -829,8 +826,14 @@ impl Library {
                         }
                     }
                 }
-                let set_name_galley =
-                    one_line(ui, set_title, 12.5, Weight::SemiBold, argb(PANEL_TITLE), set_label_rect.width().max(12.0));
+                let set_name_galley = one_line(
+                    ui,
+                    set_title,
+                    12.5,
+                    Weight::SemiBold,
+                    argb(PANEL_TITLE),
+                    set_label_rect.width().max(12.0),
+                );
                 painter.galley(
                     Align2::CENTER_CENTER.anchor_size(set_label_rect.center(), set_name_galley.size()).min,
                     set_name_galley,
@@ -885,7 +888,8 @@ impl Library {
                 }
 
                 // Scrollable brush cards list
-                let list_area = Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), area.bottom() - 2.0));
+                let list_area =
+                    Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), area.bottom() - 2.0));
                 ui.scope_builder(UiBuilder::new().max_rect(list_area), |ui| {
                     ScrollArea::vertical()
                         .id_salt(("dock brushes", if recent { usize::MAX } else { shown }))
@@ -898,10 +902,7 @@ impl Library {
                                     .filter_map(|r| library.get(r.set as usize)?.brushes.get(r.index as usize))
                                     .collect()
                             } else {
-                                library
-                                    .get(shown)
-                                    .map(|set| set.brushes.iter().collect())
-                                    .unwrap_or_default()
+                                library.get(shown).map(|set| set.brushes.iter().collect()).unwrap_or_default()
                             };
                             for b in listed {
                                 let row_w = ui.available_width();
@@ -928,8 +929,7 @@ impl Library {
                                         one_line(ui, &b.name, 12.5, Weight::SemiBold, ink, cell.width() - 18.0);
                                     let name_at = pos2(cell.left() + 9.0, cell.top() + 7.0);
                                     if shaded {
-                                        let pill =
-                                            Rect::from_min_size(name_at, galley.size()).expand2(vec2(5.0, 1.5));
+                                        let pill = Rect::from_min_size(name_at, galley.size()).expand2(vec2(5.0, 1.5));
                                         cell_painter.rect_filled(pill, pill.height() / 2.0, argb(NAME_PILL));
                                     }
                                     cell_painter.galley(name_at, galley, ink);

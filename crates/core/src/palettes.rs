@@ -20,7 +20,6 @@ impl From<&Palette> for PaletteInfo {
 }
 
 /// The palettes and which one is the default.
-
 pub struct Palettes {
     file: Option<PathBuf>,
     kept: Mutex<(Vec<Palette>, usize)>,
@@ -144,11 +143,8 @@ impl Palettes {
                 let chunks: Vec<&[u32]> = set.colors.chunks(palette::SLOTS).collect();
                 let total = chunks.len();
                 for (idx, chunk) in chunks.into_iter().enumerate() {
-                    let name = if total == 1 {
-                        set.name.clone()
-                    } else {
-                        format!("{} ({}/{})", set.name, idx + 1, total)
-                    };
+                    let name =
+                        if total == 1 { set.name.clone() } else { format!("{} ({}/{})", set.name, idx + 1, total) };
                     list.push(Palette::new(name, chunk.iter().copied().map(Some)));
                 }
             }

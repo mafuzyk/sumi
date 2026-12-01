@@ -70,6 +70,7 @@ pub fn layers_dock_below(window: Rect, top_inset: f32, wanted: bool, right_hande
 /// Where the Layers dock goes: against the right edge when the side bar is on the left
 /// (`!right_handed`), else the left; from under the top bar to the window's bottom. None when it
 /// is off or the window is too narrow, where the popover takes its place.
+#[cfg(test)]
 pub fn layers_dock(window: Rect, wanted: bool, right_handed: bool) -> Option<Rect> {
     layers_dock_below(window, pc::BAR_HEIGHT, wanted, right_handed)
 }

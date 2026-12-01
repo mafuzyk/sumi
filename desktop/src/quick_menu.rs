@@ -836,7 +836,7 @@ mod tests {
     #[test]
     fn the_ring_opens_from_zero_to_one_and_closes_sooner() {
         assert_eq!(EASE_OUT, [0.23, 1.0, 0.32, 1.0], "the ring no longer follows the menus' ease-out");
-        assert!(CLOSE_SECS < OPEN_SECS, "closing should finish faster than opening");
+        const { assert!(CLOSE_SECS < OPEN_SECS) };
         let mut ring = ring();
         ring.open = true;
         ring.from = 0.0;

@@ -1059,8 +1059,7 @@ mod tests {
         session.resize_window(800, 600);
         session.show_in(800, 600);
         session.fit_view();
-        let mut input = Input::default();
-        input.polyline = true;
+        let mut input = Input { polyline: true, ..Input::default() };
         send(&mut input, &session, &pen(9300, TouchPhase::Started, 450.0, 100.0));
         send(&mut input, &session, &pen(9300, TouchPhase::Moved, 550.0, 200.0));
         send(&mut input, &session, &pen(9300, TouchPhase::Ended, 550.0, 200.0));

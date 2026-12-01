@@ -138,10 +138,7 @@ pub(crate) fn base64url_encode(data: &[u8]) -> String {
 
 /// Decodes unpadded or padded URL-safe Base64.
 pub(crate) fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = text
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
-        .collect();
+    let cleaned: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').collect();
     if cleaned.len() % 4 == 1 {
         return Err("invalid base64 length".to_owned());
     }
@@ -255,11 +252,8 @@ impl SumiBrushRecipe {
         }
         let clean_author = self.author.trim();
         if !clean_author.is_empty() {
-            brush.author = Some(sumi_engine::brush::Author {
-                name: clean_author.to_owned(),
-                picture: None,
-                signature: None,
-            });
+            brush.author =
+                Some(sumi_engine::brush::Author { name: clean_author.to_owned(), picture: None, signature: None });
         }
         for (k, &v) in &self.settings {
             if v.is_finite() {
@@ -347,14 +341,9 @@ mod tests {
 
     #[test]
     fn base64url_round_trips_arbitrary_bytes() {
-        for payload in [
-            b"".as_slice(),
-            b"a",
-            b"ab",
-            b"abc",
-            b"sumi-brush:v1:hello-world!",
-            &[0, 1, 2, 254, 255, 128, 64, 33],
-        ] {
+        for payload in
+            [b"".as_slice(), b"a", b"ab", b"abc", b"sumi-brush:v1:hello-world!", &[0, 1, 2, 254, 255, 128, 64, 33]]
+        {
             let enc = base64url_encode(payload);
             let dec = base64url_decode(&enc).expect("valid base64url");
             assert_eq!(dec.as_slice(), payload);

@@ -229,7 +229,7 @@ impl Picker {
             // actual dialog above it, not underneath its input-capturing layer.
             .area(Modal::default_area(Id::unique(id)).order(egui::Order::Tooltip))
             .show(ctx, |ui| {
-                ui.set_min_width(ctx.content_rect().width().min(640.0).max(240.0));
+                ui.set_min_width(ctx.content_rect().width().clamp(240.0, 640.0));
                 ui.heading(match self.kind {
                     Kind::Import => "Open or import artwork",
                     Kind::Artwork => "Open artwork",
@@ -292,13 +292,11 @@ impl Picker {
                         .take(2049)
                         .cloned()
                         .collect();
-                    let mut visible = 0;
-                    for entry in matching {
+                    for (visible, entry) in matching.into_iter().enumerate() {
                         if visible == 2048 {
                             ui.label("More files: narrow the Search to find them.");
                             break;
                         }
-                        visible += 1;
                         if entry.directory {
                             if ui.button(format!("📁 {}", entry.name)).clicked() {
                                 self.enter(entry.path);

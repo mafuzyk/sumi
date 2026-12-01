@@ -94,7 +94,6 @@ fn write(list: &[GradientInfo]) -> String {
 }
 
 /// The gradient library.
-
 pub struct Gradients {
     file: Option<PathBuf>,
     kept: Mutex<Vec<GradientInfo>>,

@@ -14,13 +14,16 @@ use crate::menu::{self, Menu};
 use crate::panel;
 
 /// The section's height: its header, the picture and the row of controls under them.
+#[cfg(test)]
 const HEIGHT: f32 = 240.0;
 /// The least the Layers keep under the Navigator: their dock header, the current layer's strip
 /// and the gap under it, their footer, and three rows, as `layers.rs` lays them out at the dock's
 /// width (56, 42 points and 54-point rows with their 1-point gaps; the header is the dock's).
+#[cfg(test)]
 const LEAST_LAYERS: f32 = panel::DOCK_HEADER_HEIGHT + 56.0 + 6.0 + 42.0 + 3.0 * (54.0 + 1.0);
 /// The least the dock may be for the Navigator and a usable Layers to share it: shorter docks
 /// leave it all to the Layers.
+#[cfg(test)]
 const LEAST_DOCK: f32 = HEIGHT + LEAST_LAYERS;
 /// How large the canvas's picture is read: its longer side, pixels.
 const PICTURE_SIDE: u32 = 320;
@@ -118,6 +121,7 @@ impl Navigator {
 
     /// Splits the dock into the Navigator's section on top and the Layers' below it; none when
     /// the dock is too short for both, where the Layers keep all of it.
+    #[cfg(test)]
     pub fn split(dock: Rect) -> Option<(Rect, Rect)> {
         if dock.height() < LEAST_DOCK {
             return None;
@@ -129,6 +133,7 @@ impl Navigator {
 
     /// Splits the dock as [`Navigator::split`] does, but only while there is a page to show at a
     /// glance: a 3D scene (a model not shown flat) has none, so the Layers keep the whole dock.
+    #[cfg(test)]
     pub fn shown(dock: Rect, model_scene: bool) -> Option<(Rect, Rect)> {
         if model_scene { None } else { Self::split(dock) }
     }

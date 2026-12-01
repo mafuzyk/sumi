@@ -78,10 +78,7 @@ pub fn rect(window: Rect, top_inset: f32, right_handed: bool) -> Option<Rect> {
         return None;
     }
     let left = if right_handed { window.right() - TOOL_RAIL_WIDTH } else { window.left() };
-    let area = Rect::from_min_max(
-        pos2(left, window.top() + top_inset),
-        pos2(left + TOOL_RAIL_WIDTH, window.bottom()),
-    );
+    let area = Rect::from_min_max(pos2(left, window.top() + top_inset), pos2(left + TOOL_RAIL_WIDTH, window.bottom()));
     (area.height() >= 240.0).then_some(area)
 }
 
@@ -298,7 +295,11 @@ pub fn show(
                     Badge::FillDot => {
                         let c = pos2(visual.right() - 7.0, visual.bottom() - 7.0);
                         painter.circle_filled(c, 5.5, argb(BADGE_BG));
-                        painter.circle_filled(c, 3.5, if slot.active { argb(pc::ACCENT_INK) } else { argb(pc::ACTIVE) });
+                        painter.circle_filled(
+                            c,
+                            3.5,
+                            if slot.active { argb(pc::ACCENT_INK) } else { argb(pc::ACTIVE) },
+                        );
                     }
                     Badge::Minus => {
                         let c = pos2(visual.right() - 7.0, visual.bottom() - 7.0);

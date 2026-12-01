@@ -645,7 +645,7 @@ fn picked_picture(title: &str) -> Option<Vec<u8>> {
 }
 
 fn picture_from_path(path: &std::path::Path) -> Option<Vec<u8>> {
-    let picture = std::fs::read(&path).ok().and_then(|bytes| image::load_from_memory(&bytes).ok());
+    let picture = std::fs::read(path).ok().and_then(|bytes| image::load_from_memory(&bytes).ok());
     let Some(picture) = picture else {
         crate::files::tell("Can't import it", "This picture can't be opened.");
         return None;

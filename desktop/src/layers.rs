@@ -1371,7 +1371,7 @@ impl Layers {
         channel: u32,
         path: &std::path::Path,
     ) {
-        let Ok(picture) = image::open(&path) else {
+        let Ok(picture) = image::open(path) else {
             self.notice = Some(("This picture can't be opened.".to_owned(), true));
             return;
         };

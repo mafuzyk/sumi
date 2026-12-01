@@ -42,7 +42,6 @@ struct Drag {
 
 /// A colour being dragged out: made as the drag starts, told each move, asked when it comes to
 /// rest.
-
 pub struct ColourDrag {
     drag: Mutex<Drag>,
 }

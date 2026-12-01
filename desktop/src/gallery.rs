@@ -1522,16 +1522,8 @@ impl Gallery {
         let entry = self.recoveries.first()?.clone();
         let painter = ui.painter();
         painter.rect_filled(rect, 6.0, argb(START_CARD_FILL));
-        painter.rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(1.0, argb(START_ACCENT)),
-            egui::StrokeKind::Inside,
-        );
-        let label = format!(
-            "Recovered draft: {}  (click Open to inspect safely)",
-            entry.identity.name
-        );
+        painter.rect_stroke(rect, 6.0, Stroke::new(1.0, argb(START_ACCENT)), egui::StrokeKind::Inside);
+        let label = format!("Recovered draft: {}  (click Open to inspect safely)", entry.identity.name);
         text(
             painter,
             pos2(rect.left() + 14.0, rect.center().y),
@@ -2105,8 +2097,7 @@ impl Gallery {
                 match e {
                     GalleryEntry::Artwork { artwork } => artwork.name.to_lowercase().contains(&q),
                     GalleryEntry::Stack { name, artworks, .. } => {
-                        name.to_lowercase().contains(&q)
-                            || artworks.iter().any(|a| a.name.to_lowercase().contains(&q))
+                        name.to_lowercase().contains(&q) || artworks.iter().any(|a| a.name.to_lowercase().contains(&q))
                     }
                 }
             })
@@ -2125,9 +2116,9 @@ impl Gallery {
                     let area = |e: &GalleryEntry| -> u64 {
                         match e {
                             GalleryEntry::Artwork { artwork } => u64::from(artwork.width) * u64::from(artwork.height),
-                            GalleryEntry::Stack { artworks, .. } => artworks
-                                .first()
-                                .map_or(0, |top| u64::from(top.width) * u64::from(top.height)),
+                            GalleryEntry::Stack { artworks, .. } => {
+                                artworks.first().map_or(0, |top| u64::from(top.width) * u64::from(top.height))
+                            }
                         }
                     };
                     area(b).cmp(&area(a))
@@ -2185,19 +2176,14 @@ impl Gallery {
         let mut chosen_idx: Option<usize> = None;
         let mut dismiss = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-        egui::Area::new(Id::unique("gallery context menu"))
-            .fixed_pos(screen.min)
-            .order(Order::Foreground)
-            .show(ctx, |ui| {
+        egui::Area::new(Id::unique("gallery context menu")).fixed_pos(screen.min).order(Order::Foreground).show(
+            ctx,
+            |ui| {
                 let bg_click = ui.allocate_rect(screen, Sense::click()).clicked();
                 dismiss |= bg_click;
                 ui.interact(rect, ui.scope_id().with("ctx card"), Sense::click());
-                let shadow = egui::epaint::Shadow {
-                    offset: [0, 4],
-                    blur: 20,
-                    spread: 0,
-                    color: argb(panel::POPOVER_SHADOW),
-                };
+                let shadow =
+                    egui::epaint::Shadow { offset: [0, 4], blur: 20, spread: 0, color: argb(panel::POPOVER_SHADOW) };
                 ui.painter().add(shadow.as_shape(rect, 12.0));
                 ui.painter().rect_filled(rect, 12.0, argb(POPOVER));
                 ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, argb(CAPSULE_EDGE)), egui::StrokeKind::Inside);
@@ -2225,15 +2211,14 @@ impl Gallery {
                     }
                     y += row_h;
                 }
-            });
+            },
+        );
 
         if dismiss && chosen_idx.is_none() {
             self.context_menu = None;
             return None;
         }
-        let Some(idx) = chosen_idx else {
-            return None;
-        };
+        let idx = chosen_idx?;
         self.context_menu = None;
         if idx >= items.len() {
             return None;
@@ -2390,19 +2375,12 @@ impl Gallery {
                 out.response.request_focus();
             }
             if has_q {
-                let clr = Rect::from_center_size(pos2(search_rect.right() - 13.0, search_rect.center().y), vec2(18.0, 18.0));
+                let clr =
+                    Rect::from_center_size(pos2(search_rect.right() - 13.0, search_rect.center().y), vec2(18.0, 18.0));
                 let clr_resp = ui
                     .interact(clr, ui.scope_id().with("gallery search clear"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                text(
-                    ui.painter(),
-                    clr.center(),
-                    Align2::CENTER_CENTER,
-                    "\u{00d7}",
-                    14.0,
-                    Weight::SemiBold,
-                    argb(SIZE),
-                );
+                text(ui.painter(), clr.center(), Align2::CENTER_CENTER, "\u{00d7}", 14.0, Weight::SemiBold, argb(SIZE));
                 if clr_resp.clicked() {
                     self.search_query.clear();
                 }
@@ -4275,8 +4253,8 @@ mod tests {
             ..RawInput::default()
         };
         // settle whatever a first frame asks for on its own
-        let _ = ctx.run_ui(raw(), |_| {}).textures_delta.clear();
-        let _ = ctx.run_ui(raw(), |_| {}).textures_delta.clear();
+        ctx.run_ui(raw(), |_| {}).textures_delta.clear();
+        ctx.run_ui(raw(), |_| {}).textures_delta.clear();
         // the gallery asks inside its frame, as show() does
         let mut output = ctx.run_ui(raw(), |ui| gallery.ensure_time_lapses(ui.ctx()));
         let delay = output
@@ -4373,7 +4351,7 @@ mod tests {
                 time: Some(time),
                 ..RawInput::default()
             };
-            let _ = ctx.run_ui(raw, |ui| _ = player.show(ui.ctx(), &mut look)).textures_delta.clear();
+            ctx.run_ui(raw, |ui| _ = player.show(ui.ctx(), &mut look)).textures_delta.clear();
             if player.showing() {
                 break;
             }
@@ -4405,10 +4383,8 @@ mod tests {
                 height: h,
             },
         };
-        let mut gallery = Gallery::with_store(
-            sumi_core::ArtworkStore::open(root.to_string_lossy().into_owned()),
-            Vec::new(),
-        );
+        let mut gallery =
+            Gallery::with_store(sumi_core::ArtworkStore::open(root.to_string_lossy().into_owned()), Vec::new());
         gallery.entries = vec![
             entry_with(&b, "Zeta Sketch", 800, 600),
             entry_with(&a, "Alpha Cover", 2000, 3000),
@@ -4419,9 +4395,9 @@ mod tests {
         let by_name: Vec<String> = gallery
             .filtered_entries()
             .into_iter()
-            .filter_map(|e| match e {
-                GalleryEntry::Artwork { artwork } => Some(artwork.name),
-                GalleryEntry::Stack { name, .. } => Some(name),
+            .map(|e| match e {
+                GalleryEntry::Artwork { artwork } => artwork.name,
+                GalleryEntry::Stack { name, .. } => name,
             })
             .collect();
         assert_eq!(by_name, vec!["Alpha Cover", "Manga Page", "Zeta Sketch"]);
@@ -4430,9 +4406,9 @@ mod tests {
         let by_size: Vec<String> = gallery
             .filtered_entries()
             .into_iter()
-            .filter_map(|e| match e {
-                GalleryEntry::Artwork { artwork } => Some(artwork.name),
-                GalleryEntry::Stack { name, .. } => Some(name),
+            .map(|e| match e {
+                GalleryEntry::Artwork { artwork } => artwork.name,
+                GalleryEntry::Stack { name, .. } => name,
             })
             .collect();
         assert_eq!(by_size, vec!["Alpha Cover", "Manga Page", "Zeta Sketch"]);
@@ -4491,11 +4467,7 @@ mod tests {
         run_show(&mut gallery, Vec::new(), &mut time);
         let open_row = cell_pt + vec2(40.0, 22.0);
         let mut asked = None;
-        for ev in [
-            vec![Event::PointerMoved(open_row)],
-            vec![primary(open_row, true)],
-            vec![primary(open_row, false)],
-        ] {
+        for ev in [vec![Event::PointerMoved(open_row)], vec![primary(open_row, true)], vec![primary(open_row, false)]] {
             asked = run_show(&mut gallery, ev, &mut time).or(asked);
         }
         assert!(matches!(asked, Some(Asked::Open(d)) if d == dir), "clicking Open dispatches Asked::Open");

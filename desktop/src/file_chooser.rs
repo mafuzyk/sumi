@@ -12,11 +12,12 @@ use egui::Context;
 use crate::gallery_file_picker::{Choice, Picker, Selection};
 
 pub type Response = Receiver<Option<Vec<PathBuf>>>;
+type Callback = Box<dyn FnOnce(Option<Vec<PathBuf>>)>;
 
 struct Request {
     picker: Picker,
     response: Option<Sender<Option<Vec<PathBuf>>>>,
-    callback: Option<Box<dyn FnOnce(Option<Vec<PathBuf>>)>>,
+    callback: Option<Callback>,
 }
 
 #[derive(Default)]

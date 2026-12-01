@@ -134,6 +134,7 @@ fn recoloured(v: u32) -> u32 {
     recolour_with_mineral(v, ACCENT_GIVEN.load(Ordering::Relaxed), mineral)
 }
 
+#[cfg(test)]
 fn recolour(v: u32, given: u32) -> u32 {
     recolour_with_mineral(v, given, 0)
 }
@@ -142,11 +143,7 @@ fn recolour(v: u32, given: u32) -> u32 {
 /// interface's active keys.
 fn recolour_with_mineral(v: u32, given: u32, mineral: u32) -> u32 {
     let chosen = if given != 0 { given } else { mineral };
-    if chosen != 0 && ACCENT_KEYS.contains(&(v & 0xFF_FFFF)) {
-        (v & 0xFF00_0000) | (chosen & 0xFF_FFFF)
-    } else {
-        v
-    }
+    if chosen != 0 && ACCENT_KEYS.contains(&(v & 0xFF_FFFF)) { (v & 0xFF00_0000) | (chosen & 0xFF_FFFF) } else { v }
 }
 
 /// A colour the interface shows as the first (0xAARRGGBB) while dark, the second while light.
@@ -918,9 +915,9 @@ pub fn dim_step_due(frame: u64, last_stepped: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHROME_DIM, MineralAccent, Shade, argb, chrome_dim_target, dim_needs_repaint, dim_step_due, highlight,
-        light, mineral_accent, pc, receded, recolour, recoloured, set_accent, set_light, set_mineral_accent,
-        settle_dim, spring,
+        CHROME_DIM, MineralAccent, Shade, argb, chrome_dim_target, dim_needs_repaint, dim_step_due, highlight, light,
+        mineral_accent, pc, receded, recolour, recoloured, set_accent, set_light, set_mineral_accent, settle_dim,
+        spring,
     };
     use crate::menu;
     use egui::Color32;

@@ -352,6 +352,7 @@ const FIT_FILL_HOVER: Themed = crate::panel::DOCK_EDGE;
 
 /// Where the status bar sits along the bottom of `screen`, keeping clear of `dock` when shown, or
 /// none when the remaining strip is too narrow.
+#[cfg(test)]
 pub fn status_bar_rect(screen: Rect, dock: Option<Rect>) -> Option<Rect> {
     match dock {
         Some(d) if d.center().x <= screen.center().x => status_bar_rect_between(screen, Some(d), None),
@@ -370,6 +371,7 @@ pub fn status_bar_rect_between(screen: Rect, left_dock: Option<Rect>, right_dock
 }
 
 /// Whether the status bar shows for a window `window_width` points wide with `dock`.
+#[cfg(test)]
 pub fn status_bar_fits(window_width: f32, dock: Option<Rect>) -> bool {
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(window_width.max(0.0), STATUS_BAR_HEIGHT));
     status_bar_rect(screen, dock).is_some()
@@ -407,10 +409,8 @@ pub fn tab_bar(ctx: &egui::Context, tabs: &[TabItem]) -> Option<TabEvent> {
         return None;
     }
     let screen = ctx.content_rect();
-    let rect = Rect::from_min_size(
-        pos2(screen.left(), screen.top() + pc::BAR_HEIGHT),
-        vec2(screen.width(), TAB_BAR_HEIGHT),
-    );
+    let rect =
+        Rect::from_min_size(pos2(screen.left(), screen.top() + pc::BAR_HEIGHT), vec2(screen.width(), TAB_BAR_HEIGHT));
     let dim = crate::panel::chrome_dim(ctx);
     let mut event = None;
     egui::Area::new(egui::Id::unique("sumi tab bar"))
@@ -567,8 +567,7 @@ pub fn status_bar_with(
             let count = layers.iter().filter(|l| l.kind != sumi_core::LayerType::Mask).count();
             let current_name = layers.iter().find(|l| l.current).map_or("Layer", |l| l.name.as_str());
             let unsaved_mark = if unsaved { " \u{2022}" } else { "" };
-            let recovery_suffix =
-                recovery_note.map(|note| format!("   \u{00b7}   {note}")).unwrap_or_default();
+            let recovery_suffix = recovery_note.map(|note| format!("   \u{00b7}   {note}")).unwrap_or_default();
             let left_summary = format!(
                 "{}{}   {} \u{d7} {} px   {:.0} dpi   \u{00b7}   {} {} ({}){}",
                 session.name(),
@@ -594,7 +593,8 @@ pub fn status_bar_with(
             let zoom_pct = (info.zoom * 100.0).round().clamp(1.0, 6400.0) as i32;
             let zoom_text = format!("{zoom_pct}%");
             let zoom_w = (text_width(painter, &zoom_text, 12.0, Weight::SemiBold) + 12.0).max(40.0);
-            let zoom_btn = Rect::from_min_size(pos2(rect.right() - 12.0 - zoom_w, rect.center().y - 9.5), vec2(zoom_w, 19.0));
+            let zoom_btn =
+                Rect::from_min_size(pos2(rect.right() - 12.0 - zoom_w, rect.center().y - 9.5), vec2(zoom_w, 19.0));
             let zoom_resp = ui
                 .interact(zoom_btn, ui.scope_id().with("status zoom toggle"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -703,11 +703,7 @@ pub fn side_bar_rect_inset(window: Rect, right: bool, edge_inset: f32) -> Rect {
     let (top, track_height) = pc::side_bar_fit(window.height());
     // shorter tracks bring what is under each up with them
     let shorter = pc::SLIDER_HEIGHT - track_height;
-    let left = if right {
-        window.right() - edge_inset - pc::SIDE_BAR_WIDTH
-    } else {
-        window.left() + edge_inset
-    };
+    let left = if right { window.right() - edge_inset - pc::SIDE_BAR_WIDTH } else { window.left() + edge_inset };
     Rect::from_min_size(pos2(left, window.top() + top), vec2(pc::SIDE_BAR_WIDTH, pc::SIDE_BAR_HEIGHT - shorter * 2.0))
 }
 

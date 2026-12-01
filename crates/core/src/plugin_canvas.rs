@@ -344,7 +344,6 @@ impl PluginBadge {
 }
 
 /// A plugin's artwork open: the copy of its code that keeps it, and its size.
-
 pub struct PluginCanvas {
     pub(crate) id: String,
     width: u32,
@@ -743,7 +742,7 @@ mod tests {
     #[test]
     fn a_draw_list_at_the_part_cap_reads_and_one_past_is_none() {
         let mut list = vec![1, 0, 0, f(0.0), 0]; // one path, no parts yet
-        list.extend(std::iter::repeat(5).take(MOST_PARTS)); // MOST_PARTS close parts
+        list.extend(std::iter::repeat_n(5, MOST_PARTS)); // MOST_PARTS close parts
         assert!(read_draw_list(&words(&list)).is_some(), "at the cap reads");
         list.push(5);
         assert!(read_draw_list(&words(&list)).is_none(), "one past the cap is refused");
@@ -755,7 +754,7 @@ mod tests {
         // helper here.
         let path = |parts, width| DrawPath { fill: 0, stroke: 0, width, flags: 0, parts };
         let full = path(vec![Part::Move(0.0, 0.0), Part::Line(16384.0, 16384.0)], 0.0);
-        let full_work = raster_work(&[full.clone()], 16384, 16384);
+        let full_work = raster_work(std::slice::from_ref(&full), 16384, 16384);
         assert_eq!(full_work, 16384 * 16384, "a fill of the whole canvas");
         assert!(full_work <= MOST_WORK, "a legitimate 16k canvas fits the budget");
         assert!(raster_work(&vec![full; 40], 16384, 16384) > MOST_WORK, "a flood of full-canvas fills is refused");
@@ -763,7 +762,7 @@ mod tests {
         let off = path(vec![Part::Move(20000.0, 20000.0)], 0.0);
         assert_eq!(raster_work(&[off], 16384, 16384), 0);
         let small = path(vec![Part::Move(10.0, 10.0), Part::Line(20.0, 20.0)], 0.0);
-        let one = raster_work(&[small.clone()], 16384, 16384);
+        let one = raster_work(std::slice::from_ref(&small), 16384, 16384);
         assert_eq!(one, 14 * 14, "a small stroke grown by a pixel of smoothing");
         assert_eq!(raster_work(&vec![small; 1000], 16384, 16384), 1000 * one, "many small strokes add up");
     }
@@ -777,6 +776,6 @@ mod tests {
             PluginCanvas::open("test".to_owned(), Arc::clone(&hooks), running, 64, 64, data)
         };
         assert!(open(Some(&vec![0; MOST_DATA + 1])).is_err(), "data past the cap is refused");
-        assert!(open(Some(&vec![0; 8])).is_ok(), "normal data opens");
+        assert!(open(Some(&[0; 8])).is_ok(), "normal data opens");
     }
 }

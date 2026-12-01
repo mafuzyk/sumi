@@ -108,10 +108,8 @@ impl Pour {
     /// Remembered as shown.
     fn pour_region(&mut self, width: u32, threshold: f32, same_flood: bool) -> Option<([u32; 4], Vec<u8>)> {
         let mask = self.flood.as_ref().map(|flood| {
-            let mut mask = self
-                .closed
-                .clone()
-                .unwrap_or_else(|| flood.mask_closed(threshold, self.options.close_gap_px));
+            let mut mask =
+                self.closed.clone().unwrap_or_else(|| flood.mask_closed(threshold, self.options.close_gap_px));
             // poured into what is see-through, it goes on under the line it stopped at
             if flood.colour[3] == 0 {
                 fill::under_edges(&mut mask, self.elsewhere.as_deref().unwrap_or(&self.before));

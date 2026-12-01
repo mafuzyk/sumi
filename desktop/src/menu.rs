@@ -357,8 +357,8 @@ mod tests {
 
     #[test]
     fn presence_starts_near_full_size_and_closes_faster_than_it_opens() {
-        assert!(START_SCALE >= 0.90, "expected START_SCALE >= 0.90, got {START_SCALE}");
-        assert!(CLOSE_TIME < OPEN_TIME, "closing should finish faster than opening");
+        const { assert!(START_SCALE >= 0.90) };
+        const { assert!(CLOSE_TIME < OPEN_TIME) };
 
         let (alpha0, scale0) = presence_at(true, 0.0).expect("open starts visible");
         assert!(alpha0 <= 0.01);

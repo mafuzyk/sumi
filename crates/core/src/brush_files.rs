@@ -126,8 +126,7 @@ impl CanvasSession {
 
 /// Other apps' brush files, by the endings of their names: Photoshop's, GIMP's brushes, pipes and
 /// generated brushes, Krita's presets and bundles, Clip Studio's sub tools, and Sumi recipes.
-pub const OTHER_BRUSH_EXTENSIONS: [&str; 9] =
-    ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg", "sumibrush"];
+pub const OTHER_BRUSH_EXTENSIONS: [&str; 9] = ["abr", "gbr", "gih", "vbr", "kpp", "bundle", "sut", "sutg", "sumibrush"];
 
 /// Whether `bytes` are a zip holding brushes (a brush's archive, or a set's list), whatever the
 /// file is called: a brush or set file sent on as a plain zip.
@@ -273,7 +272,6 @@ impl CanvasSession {
 
 /// Brushes read from a file for an app's interface (Android's) to add on its own thread once
 /// nothing there holds a library place (see [`ReadBrushes`]); the first add takes them.
-
 pub struct BrushesRead(std::sync::Mutex<Option<ReadBrushes>>);
 
 /// The brushes in a file the user chose, called `file_name` (if known), read as

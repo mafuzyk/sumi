@@ -2186,7 +2186,7 @@ fn a_gradient_alpha_lock_keeps_alpha_and_blends_premultiplied() {
     s.set_brush_opacity(0.75);
     assert!(s.gradient_fill(0.0, 8.0, 16.0, 8.0));
     let after = layer_rgba(&s, layer);
-    for (before, after) in before.chunks_exact(4).zip(after.chunks_exact(4)) {
+    for (before, after) in before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0) {
         assert_eq!(before[3], after[3], "alpha lock keeps every alpha byte");
     }
     let p = [after[i], after[i + 1], after[i + 2], after[i + 3]];
@@ -2252,7 +2252,7 @@ fn a_gradient_on_a_mask_uses_its_brightness_and_keeps_alpha() {
     assert_eq!(at(0), 8);
     assert_eq!(at(8), 135);
     assert_eq!(at(15), 247);
-    for px in after.chunks_exact(4) {
+    for px in after.as_chunks::<4>().0 {
         assert_eq!(px[3], 255, "a mask stays opaque");
         assert_eq!((px[0], px[1], px[2]), (px[0], px[0], px[0]), "a mask is grey");
     }
@@ -2606,7 +2606,7 @@ fn a_small_lasso_closes_when_it_returns_exactly_to_its_start() {
     s.touch_move(1, vec![at(40.0, 60.0, 30.0)]);
     s.touch_up(1, vec![at(40.0, 40.0, 40.0)]);
     assert_eq!(pixel(&s, 50, 50), [255, 0, 0, 255], "the closed enclosure is filled");
-    assert!(s.has_selection() == false, "a lasso fill still makes no selection");
+    assert!(!s.has_selection(), "a lasso fill still makes no selection");
 }
 
 #[test]
@@ -2628,7 +2628,7 @@ fn alpha_locked_lasso_fill_keeps_premultiplied_colours_inside_their_alpha() {
     let boxed = [(0.0, 0.0), (64.0, 0.0), (64.0, 64.0), (0.0, 64.0)];
     assert!(s.lasso_paint(&boxed, false));
     let after = layer_rgba(&s, layer);
-    for (before, after) in before.chunks_exact(4).zip(after.chunks_exact(4)) {
+    for (before, after) in before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0) {
         assert_eq!(before[3], after[3], "alpha lock keeps alpha: {before:?} -> {after:?}");
         assert!(
             after[0] <= after[3] && after[1] <= after[3] && after[2] <= after[3],

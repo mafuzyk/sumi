@@ -398,12 +398,7 @@ impl ColourDrop {
                     // 1) Threshold pill (minus / drag label / plus)
                     let thresh_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(124.0, 24.0));
                     painter.rect_filled(thresh_pill, 12.0, argb(PILL_FILL));
-                    painter.rect_stroke(
-                        thresh_pill,
-                        12.0,
-                        Stroke::new(1.0, argb(PILL_EDGE)),
-                        egui::StrokeKind::Inside,
-                    );
+                    painter.rect_stroke(thresh_pill, 12.0, Stroke::new(1.0, argb(PILL_EDGE)), egui::StrokeKind::Inside);
                     let t_minus = Rect::from_min_size(thresh_pill.min, vec2(22.0, 24.0));
                     let t_mid = Rect::from_min_size(pos2(t_minus.right(), thresh_pill.top()), vec2(80.0, 24.0));
                     let t_plus = Rect::from_min_size(pos2(t_mid.right(), thresh_pill.top()), vec2(22.0, 24.0));
@@ -453,12 +448,7 @@ impl ColourDrop {
                     // 2) Expand / Shrink area pill (-2..+8 px)
                     let exp_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(122.0, 24.0));
                     painter.rect_filled(exp_pill, 12.0, argb(PILL_FILL));
-                    painter.rect_stroke(
-                        exp_pill,
-                        12.0,
-                        Stroke::new(1.0, argb(PILL_EDGE)),
-                        egui::StrokeKind::Inside,
-                    );
+                    painter.rect_stroke(exp_pill, 12.0, Stroke::new(1.0, argb(PILL_EDGE)), egui::StrokeKind::Inside);
                     let e_minus = Rect::from_min_size(exp_pill.min, vec2(22.0, 24.0));
                     let e_mid = Rect::from_min_size(pos2(e_minus.right(), exp_pill.top()), vec2(78.0, 24.0));
                     let e_plus = Rect::from_min_size(pos2(e_mid.right(), exp_pill.top()), vec2(22.0, 24.0));
@@ -500,11 +490,8 @@ impl ColourDrop {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    let gap_label = if gap_on {
-                        format!("Gap: {}px", self.options.close_gap_px)
-                    } else {
-                        "Gap: Off".to_owned()
-                    };
+                    let gap_label =
+                        if gap_on { format!("Gap: {}px", self.options.close_gap_px) } else { "Gap: Off".to_owned() };
                     text(
                         &painter,
                         gap_pill.center(),
@@ -649,7 +636,8 @@ impl ColourDrop {
 /// side bar, or the dock's opaque body.
 fn over_bar(ctx: &egui::Context, p: Pos2) -> bool {
     p.y <= pc::BAR_HEIGHT
-        || ctx.data(|d| d.get_temp::<Option<Rect>>(Id::unique("colour drop band rect")).flatten())
+        || ctx
+            .data(|d| d.get_temp::<Option<Rect>>(Id::unique("colour drop band rect")).flatten())
             .is_some_and(|band| band.contains(p))
         || crate::panel::side_bar_shown_at(ctx).is_some_and(|bar| bar.contains(p))
         || crate::tool_rail::shown_at(ctx).is_some_and(|rail| rail.contains(p))

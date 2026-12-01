@@ -874,7 +874,6 @@ impl State {
 
 /// The studio's About page: who made the brush ("" for Sumi's own) with their picture and
 /// signature (PNG) if it has them, and when its reset point was made (seconds since 1970).
-
 pub struct StudioAbout {
     pub author: String,
     pub picture: Option<Vec<u8>>,

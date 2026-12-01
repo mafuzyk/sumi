@@ -903,13 +903,12 @@ impl Selection {
             if let Some(&first) = points.first() {
                 painter.circle_filled(first, 5.5, argb(START_DOT));
             }
-            if let (Some(&last), Some(cursor)) = (points.last(), ctx.pointer_latest_pos()) {
-                if ctx.content_rect().contains(cursor)
-                    && cursor.y >= bar_top
-                    && ctx.layer_id_at(cursor).is_none_or(|l| l.order == Order::Background)
-                {
-                    painter.line_segment([last, cursor], Stroke::new(1.0, argb(DASH)));
-                }
+            if let (Some(&last), Some(cursor)) = (points.last(), ctx.pointer_latest_pos())
+                && ctx.content_rect().contains(cursor)
+                && cursor.y >= bar_top
+                && ctx.layer_id_at(cursor).is_none_or(|l| l.order == Order::Background)
+            {
+                painter.line_segment([last, cursor], Stroke::new(1.0, argb(DASH)));
             }
         }
         if let Some((at, threshold)) = self.sliding {
@@ -952,6 +951,65 @@ fn polyline_document(session: &CanvasSession, at: Pos2, ppp: f32) -> Option<Pos2
     let point = pos2((d * sx - c * sy) / det, (a * sy - b * sx) / det);
     let info = session.info();
     Some(pos2(point.x.clamp(0.0, info.width as f32), point.y.clamp(0.0, info.height as f32)))
+}
+
+/// A path drawn as the selection's outline: thin dark dashes over light ones.
+fn dashed(painter: &egui::Painter, points: &[Pos2]) {
+    painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH_GAP)), &[5.0], &[5.0], 5.0));
+    painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH)), &[5.0], &[5.0], 0.0));
+}
+
+fn lasso_preview_key(points: &[Pos2]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    points.len().hash(&mut h);
+    for p in points {
+        ((p.x * 2.0).round() as i32).hash(&mut h);
+        ((p.y * 2.0).round() as i32).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Rasterizes a closed freehand polygon (`FillRule::EvenOdd`) bounded to `screen` as a premultiplied
+/// white alpha mask so any ink colour & opacity can tint it cheaply in [`egui`].
+fn rasterize_lasso_mask(points: &[Pos2], screen: Rect) -> Option<(Rect, egui::ColorImage)> {
+    let first = *points.first()?;
+    if points.len() < 3 {
+        return None;
+    }
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x;
+    let mut max_y = first.y;
+    for &p in points {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let bounds =
+        Rect::from_min_max(pos2(min_x.floor(), min_y.floor()), pos2(max_x.ceil(), max_y.ceil())).intersect(screen);
+    if bounds.width() < 2.0 || bounds.height() < 2.0 {
+        return None;
+    }
+    let max_side = 1024.0_f32;
+    let scale = (max_side / bounds.width().max(bounds.height())).min(1.0);
+    let pw = (bounds.width() * scale).ceil().max(2.0) as u32;
+    let ph = (bounds.height() * scale).ceil().max(2.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    let mut pb = resvg::tiny_skia::PathBuilder::new();
+    pb.move_to((first.x - bounds.left()) * scale, (first.y - bounds.top()) * scale);
+    for &p in points.iter().skip(1) {
+        pb.line_to((p.x - bounds.left()) * scale, (p.y - bounds.top()) * scale);
+    }
+    pb.close();
+    let path = pb.finish()?;
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    paint.anti_alias = true;
+    pixmap.fill_path(&path, &paint, resvg::tiny_skia::FillRule::EvenOdd, resvg::tiny_skia::Transform::identity(), None);
+    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data());
+    Some((bounds, img))
 }
 
 #[cfg(test)]
@@ -1678,8 +1736,7 @@ mod tests {
 
     #[test]
     fn polyline_repeated_point_within_half_a_pixel_is_ignored() {
-        let mut selection = Selection::default();
-        selection.polyline_armed = true;
+        let mut selection = Selection { polyline_armed: true, ..Selection::default() };
         selection.add_polyline_point(pos2(20.0, 20.0));
         selection.add_polyline_point(pos2(20.2, 20.2));
         assert_eq!(selection.polyline.len(), 1, "a repeated point must not add a vertex");
@@ -1869,69 +1926,4 @@ mod tests {
         output.textures_delta.clear();
         assert!(!has_toolbar_text, "direct Lasso Fill must not show the Selection toolbar");
     }
-}
-
-/// A path drawn as the selection's outline: thin dark dashes over light ones.
-fn dashed(painter: &egui::Painter, points: &[Pos2]) {
-    painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH_GAP)), &[5.0], &[5.0], 5.0));
-    painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH)), &[5.0], &[5.0], 0.0));
-}
-
-fn lasso_preview_key(points: &[Pos2]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    points.len().hash(&mut h);
-    for p in points {
-        ((p.x * 2.0).round() as i32).hash(&mut h);
-        ((p.y * 2.0).round() as i32).hash(&mut h);
-    }
-    h.finish()
-}
-
-/// Rasterizes a closed freehand polygon (`FillRule::EvenOdd`) bounded to `screen` as a premultiplied
-/// white alpha mask so any ink colour & opacity can tint it cheaply in [`egui`].
-fn rasterize_lasso_mask(points: &[Pos2], screen: Rect) -> Option<(Rect, egui::ColorImage)> {
-    let first = *points.first()?;
-    if points.len() < 3 {
-        return None;
-    }
-    let mut min_x = first.x;
-    let mut min_y = first.y;
-    let mut max_x = first.x;
-    let mut max_y = first.y;
-    for &p in points {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
-    let bounds = Rect::from_min_max(pos2(min_x.floor(), min_y.floor()), pos2(max_x.ceil(), max_y.ceil()))
-        .intersect(screen);
-    if bounds.width() < 2.0 || bounds.height() < 2.0 {
-        return None;
-    }
-    let max_side = 1024.0_f32;
-    let scale = (max_side / bounds.width().max(bounds.height())).min(1.0);
-    let pw = (bounds.width() * scale).ceil().max(2.0) as u32;
-    let ph = (bounds.height() * scale).ceil().max(2.0) as u32;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
-    let mut pb = resvg::tiny_skia::PathBuilder::new();
-    pb.move_to((first.x - bounds.left()) * scale, (first.y - bounds.top()) * scale);
-    for &p in points.iter().skip(1) {
-        pb.line_to((p.x - bounds.left()) * scale, (p.y - bounds.top()) * scale);
-    }
-    pb.close();
-    let path = pb.finish()?;
-    let mut paint = resvg::tiny_skia::Paint::default();
-    paint.set_color_rgba8(255, 255, 255, 255);
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        resvg::tiny_skia::FillRule::EvenOdd,
-        resvg::tiny_skia::Transform::identity(),
-        None,
-    );
-    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data());
-    Some((bounds, img))
 }

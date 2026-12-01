@@ -296,7 +296,6 @@ struct State {
 }
 
 /// The gesture settings: the app holds one, made from what it kept, and keeps what changes.
-
 pub struct GestureSettings {
     state: Mutex<State>,
 }

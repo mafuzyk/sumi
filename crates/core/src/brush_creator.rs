@@ -58,13 +58,7 @@ pub struct ProceduralTipSpec {
 
 impl Default for ProceduralTipSpec {
     fn default() -> Self {
-        Self {
-            kind: ProceduralTipKind::HardRound,
-            hardness: 0.9,
-            aspect: 0.36,
-            inner_hole: 0.64,
-            count: 14,
-        }
+        Self { kind: ProceduralTipKind::HardRound, hardness: 0.9, aspect: 0.36, inner_hole: 0.64, count: 14 }
     }
 }
 
@@ -253,21 +247,31 @@ pub fn archetype_tip_spec(a: BrushArchetype) -> ProceduralTipSpec {
         BrushArchetype::DigitalPixel => {
             ProceduralTipSpec { kind: ProceduralTipKind::SquarePixel, hardness: 1.0, aspect: 1.0, ..Default::default() }
         }
-        BrushArchetype::FeltMarker => {
-            ProceduralTipSpec { kind: ProceduralTipKind::FlatCalligraphy, hardness: 0.92, aspect: 0.36, ..Default::default() }
-        }
+        BrushArchetype::FeltMarker => ProceduralTipSpec {
+            kind: ProceduralTipKind::FlatCalligraphy,
+            hardness: 0.92,
+            aspect: 0.36,
+            ..Default::default()
+        },
         BrushArchetype::AirbrushSoft => {
             ProceduralTipSpec { kind: ProceduralTipKind::SoftAirbrush, hardness: 0.25, ..Default::default() }
         }
         BrushArchetype::WatercolorMix => {
             ProceduralTipSpec { kind: ProceduralTipKind::SoftAirbrush, hardness: 0.58, ..Default::default() }
         }
-        BrushArchetype::OutlineHollow => {
-            ProceduralTipSpec { kind: ProceduralTipKind::HollowRing, hardness: 0.96, inner_hole: 0.68, ..Default::default() }
-        }
-        BrushArchetype::ScatterSparkle => {
-            ProceduralTipSpec { kind: ProceduralTipKind::StarSparkle, hardness: 0.94, inner_hole: 0.34, count: 4, ..Default::default() }
-        }
+        BrushArchetype::OutlineHollow => ProceduralTipSpec {
+            kind: ProceduralTipKind::HollowRing,
+            hardness: 0.96,
+            inner_hole: 0.68,
+            ..Default::default()
+        },
+        BrushArchetype::ScatterSparkle => ProceduralTipSpec {
+            kind: ProceduralTipKind::StarSparkle,
+            hardness: 0.94,
+            inner_hole: 0.34,
+            count: 4,
+            ..Default::default()
+        },
     }
 }
 
@@ -334,12 +338,9 @@ pub fn archetype_settings(a: BrushArchetype) -> Vec<(&'static str, f32)> {
             ("pressure_size", 0.22),
             ("pressure_opacity", 0.15),
         ]),
-        BrushArchetype::AirbrushSoft => cfg.extend([
-            ("spacing", 0.18),
-            ("flow", 0.24),
-            ("pressure_opacity", 0.75),
-            ("pressure_size", 0.15),
-        ]),
+        BrushArchetype::AirbrushSoft => {
+            cfg.extend([("spacing", 0.18), ("flow", 0.24), ("pressure_opacity", 0.75), ("pressure_size", 0.15)])
+        }
         BrushArchetype::WatercolorMix => cfg.extend([
             ("spacing", 0.18),
             ("flow", 0.68),
@@ -350,11 +351,7 @@ pub fn archetype_settings(a: BrushArchetype) -> Vec<(&'static str, f32)> {
             ("pressure_size", 0.45),
             ("pressure_opacity", 0.4),
         ]),
-        BrushArchetype::OutlineHollow => cfg.extend([
-            ("spacing", 0.08),
-            ("streamline", 0.22),
-            ("pressure_size", 0.55),
-        ]),
+        BrushArchetype::OutlineHollow => cfg.extend([("spacing", 0.08), ("streamline", 0.22), ("pressure_size", 0.55)]),
         BrushArchetype::ScatterSparkle => cfg.extend([
             ("spacing", 0.58),
             ("scatter", 0.62),
@@ -403,10 +400,7 @@ mod tests {
     #[test]
     fn procedural_tips_generate_expected_shapes() {
         for &kind in &ALL_PROCEDURAL_TIPS {
-            let tip = generate_procedural_tip(
-                ProceduralTipSpec { kind, ..ProceduralTipSpec::default() },
-                64,
-            );
+            let tip = generate_procedural_tip(ProceduralTipSpec { kind, ..ProceduralTipSpec::default() }, 64);
             assert_eq!(tip.len(), 64 * 64);
             // Corner must be empty so stamps don't clip to square bounds.
             assert_eq!(tip[0], 0, "{kind:?} corner must be zero");

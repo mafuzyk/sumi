@@ -100,32 +100,15 @@ fn bounds_to_irect(bounds: [f32; 4], pad: f32, tail: Option<[f32; 2]>) -> IRect 
         max_y = max_y.max(ty + p + 2.0);
     }
 
-    IRect::new(
-        min_x.floor() as i32,
-        min_y.floor() as i32,
-        max_x.ceil() as i32,
-        max_y.ceil() as i32,
-    )
+    IRect::new(min_x.floor() as i32, min_y.floor() as i32, max_x.ceil() as i32, max_y.ceil() as i32)
 }
 
 /// Composites a straight-RGBA comic raster `overlay` onto `dst` (premultiplied RGBA8), respecting
 /// optional selection mask `taken` and `alpha_lock`.
-fn composite_straight_onto_premul(
-    dst: &mut [u8],
-    overlay: &[u8],
-    taken: Option<&[u8]>,
-    alpha_lock: bool,
-) {
-    for (i, (d, s)) in dst
-        .chunks_exact_mut(4)
-        .zip(overlay.chunks_exact(4))
-        .enumerate()
+fn composite_straight_onto_premul(dst: &mut [u8], overlay: &[u8], taken: Option<&[u8]>, alpha_lock: bool) {
+    for (i, (d, &[sr_u8, sg_u8, sb_u8, sa_u8])) in
+        dst.as_chunks_mut::<4>().0.iter_mut().zip(overlay.as_chunks::<4>().0).enumerate()
     {
-        let (Some(&sr_u8), Some(&sg_u8), Some(&sb_u8), Some(&sa_u8)) =
-            (s.first(), s.get(1), s.get(2), s.get(3))
-        else {
-            continue;
-        };
         if sa_u8 == 0 {
             continue;
         }
@@ -135,9 +118,7 @@ fn composite_straight_onto_premul(
         }
         let sa = (f32::from(sa_u8) / 255.0) * k;
         let inv = 1.0 - sa;
-        let (Some(&dr_u8), Some(&dg_u8), Some(&db_u8), Some(&da_u8)) =
-            (d.first(), d.get(1), d.get(2), d.get(3))
-        else {
+        let (Some(&dr_u8), Some(&dg_u8), Some(&db_u8), Some(&da_u8)) = (d.first(), d.get(1), d.get(2), d.get(3)) else {
             continue;
         };
 
@@ -168,13 +149,7 @@ fn composite_straight_onto_premul(
     }
 }
 
-fn apply_comic_op<F>(
-    st: &mut State,
-    id: LayerId,
-    step_name: &str,
-    area: IRect,
-    render: F,
-) -> bool
+fn apply_comic_op<F>(st: &mut State, id: LayerId, step_name: &str, area: IRect, render: F) -> bool
 where
     F: FnOnce(&mut ComicImage, f32, f32),
 {
@@ -189,10 +164,7 @@ where
     let selected = mask.as_ref().map_or(Some(canvas_rect), mask_rect);
     let painted = if layer.alpha_lock { st.painted_box(id) } else { Some(canvas_rect) };
 
-    let Some(rect) = selected
-        .zip(painted)
-        .map(|(a, b)| a.intersect(b).intersect(area))
-        .filter(|r| !r.is_empty())
+    let Some(rect) = selected.zip(painted).map(|(a, b)| a.intersect(b).intersect(area)).filter(|r| !r.is_empty())
     else {
         return false;
     };
@@ -232,12 +204,9 @@ impl CanvasSession {
                     sanitize_dim(spec.bounds[2]),
                     sanitize_dim(spec.bounds[3]),
                 ),
-                tail: spec
-                    .tail
-                    .map(|[tx, ty]| (sanitize_coord(tx) + dx, sanitize_coord(ty) + dy)),
+                tail: spec.tail.map(|[tx, ty]| (sanitize_coord(tx) + dx, sanitize_coord(ty) + dy)),
                 fill: spec.fill,
-                stroke: (spec.stroke_width > 0.0)
-                    .then_some((spec.stroke_color, sanitize_dim(spec.stroke_width))),
+                stroke: (spec.stroke_width > 0.0).then_some((spec.stroke_color, sanitize_dim(spec.stroke_width))),
             };
             comic::draw_balloon(img, &balloon);
         });

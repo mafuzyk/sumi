@@ -1193,8 +1193,7 @@ impl Studio {
                         if self.second && !SECOND_PAGES.contains(&page.name) {
                             continue;
                         }
-                        let (row, response) =
-                            ui.allocate_exact_size(vec2(list_rect.width(), 44.0), Sense::click());
+                        let (row, response) = ui.allocate_exact_size(vec2(list_rect.width(), 44.0), Sense::click());
                         let on = self.tab == i;
                         if on {
                             ui.painter().rect_filled(row, 22, argb(pc::ACCENT));
@@ -2317,11 +2316,8 @@ fn creator_param_slider(
     id: &str,
 ) -> bool {
     let line = Rect::from_min_size(pos2(row.left() + 10.0, row.top() + 2.0), vec2(row.width() - 13.5, 28.0));
-    let shown = if integer {
-        format!("{}", value.round() as i32)
-    } else {
-        format!("{}%", (*value * 100.0).round() as i32)
-    };
+    let shown =
+        if integer { format!("{}", value.round() as i32) } else { format!("{}%", (*value * 100.0).round() as i32) };
     let ink = argb(LABEL);
     let galley = ui.painter().layout_no_wrap(shown, Weight::Regular.font(15.0), ink);
     let pill_w = (galley.size().x + 22.0).max(64.0);
@@ -2329,10 +2325,7 @@ fn creator_param_slider(
     ui.painter().rect_filled(pill, 14, argb(PILL));
     ui.painter().galley(pill.center() - galley.size() / 2.0, galley, ink);
     text(ui.painter(), pos2(line.left(), line.center().y), Align2::LEFT_CENTER, label, 16.0, Weight::Regular, ink);
-    let bar = Rect::from_min_max(
-        pos2(row.left() + 10.0, row.top() + 33.5),
-        pos2(row.right() - 10.5, row.top() + 53.5),
-    );
+    let bar = Rect::from_min_max(pos2(row.left() + 10.0, row.top() + 33.5), pos2(row.right() - 10.5, row.top() + 53.5));
     let y = bar.center().y;
     let span = (max - min).max(1e-4);
     let t = ((*value - min) / span).clamp(0.0, 1.0);

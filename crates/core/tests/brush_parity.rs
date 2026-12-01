@@ -1,6 +1,5 @@
 // Integration tests run beside the app, not in it: the workspace's no-panic lints are for shipped code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
 //! The stock brushes: the sets and key brushes are there, each draws a stroke of
 //! its own, and the pressure, grain and wet controls do what their names say.
 
