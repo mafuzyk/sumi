@@ -308,7 +308,6 @@ fn main() {
         screen: None,
         tabs: Vec::new(),
         active_tab: None,
-        next_tab_id: 1,
         recovery_write: None,
         session: None,
         artwork: None,
@@ -353,6 +352,12 @@ struct OpenTab {
     has_recovery: bool,
 }
 
+impl OpenTab {
+    fn is_saved(&self, edits: u64) -> bool {
+        edits == self.saved_edits || (self.path.is_none() && self.session.edits_saved() == Some(edits))
+    }
+}
+
 struct App {
     /// Wakes the loop from other threads (the pen's, on Wayland).
     wake: winit::event_loop::EventLoopProxy<()>,
@@ -387,7 +392,6 @@ struct App {
     /// Open document tabs kept alive in memory, and index of the currently active tab.
     tabs: Vec<OpenTab>,
     active_tab: Option<usize>,
-    next_tab_id: u64,
     /// Active background crash-recovery snapshot write: `(tab_id, edits, thread)`.
     recovery_write: Option<(u64, u64, std::thread::JoinHandle<std::io::Result<std::path::PathBuf>>)>,
     /// The artwork open and its folder in the gallery; none while the gallery shows.
@@ -962,10 +966,10 @@ impl App {
             self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
         }
         let edits = session.edits();
-        let saved = edits == self.ui.saved_edits || session.edits_saved() == Some(edits);
+        self.sync_active_tab_from_ui();
+        let mut saved = edits == self.ui.saved_edits;
         if let Some(active) = self.active_tab.and_then(|i| self.tabs.get_mut(i)) {
-            active.path = self.ui.path.clone();
-            active.saved_edits = self.ui.saved_edits;
+            saved = active.is_saved(edits);
             if saved && active.has_recovery {
                 autosave::remove_recovery(active.id);
                 active.has_recovery = false;
@@ -1007,11 +1011,10 @@ impl App {
         if let Some(choice) = editor_file_choice
             && let Some((picker, folder)) = self.file_picker.take()
             && let gallery_file_picker::Choice::Files(paths) = choice
+            && picker.kind() == gallery_file_picker::Kind::Artwork
         {
-            if picker.kind() == gallery_file_picker::Kind::Artwork {
-                log::info!("editor Open selected {} file(s)", paths.len());
-                self.queue_open_artworks(paths, folder);
-            }
+            log::info!("editor Open selected {} file(s)", paths.len());
+            self.queue_open_artworks(paths, folder);
         }
     }
 
@@ -1295,6 +1298,7 @@ impl App {
         if let Some(prev) = self.session.as_ref() {
             prev.set_tracking(false);
             self.ui.closing(prev);
+            prev.trim_memory();
         }
         // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
         if session.plugin_kind().is_some() && !session.open_plugin_artwork(self.ui.plugins_shared()) {
@@ -1302,8 +1306,7 @@ impl App {
         }
         // kept saved as it changes, as the tablet's
         Arc::clone(&session).start_autosave(dir.clone());
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        let id = autosave::next_session_id();
         let edits = session.edits();
         self.tabs.push(OpenTab {
             id,
@@ -1336,15 +1339,11 @@ impl App {
             .tabs
             .iter()
             .enumerate()
-            .map(|(i, tab)| {
-                let edits = tab.session.edits();
-                let saved = edits == tab.saved_edits || tab.session.edits_saved() == Some(edits);
-                crate::chrome::TabItem {
-                    id: tab.id,
-                    title: tab.session.name(),
-                    unsaved: !saved,
-                    active: self.active_tab == Some(i),
-                }
+            .map(|(i, tab)| crate::chrome::TabItem {
+                id: tab.id,
+                title: tab.session.name(),
+                unsaved: !tab.is_saved(tab.session.edits()),
+                active: self.active_tab == Some(i),
             })
             .collect();
     }
@@ -1360,6 +1359,7 @@ impl App {
         if let Some(prev) = self.session.clone() {
             prev.set_tracking(false);
             self.ui.closing(&prev);
+            prev.trim_memory();
         }
         let Some(tab) = self.tabs.get(index) else { return };
         let session = Arc::clone(&tab.session);
@@ -1401,26 +1401,47 @@ impl App {
         self.gallery.refresh_recoveries(&active_ids);
     }
 
-    fn tick_recovery(&mut self, session: &Arc<CanvasSession>, edits: u64) {
-        if let Some((tab_id, snap_edits, handle)) = self.recovery_write.take_if(|(_, _, h)| h.is_finished()) {
-            match handle.join() {
-                Ok(Ok(_path)) => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.last_recovery_edits = snap_edits;
-                        tab.last_recovery_at = Instant::now();
-                        tab.has_recovery = true;
-                    }
+    fn finish_recovery(&mut self) {
+        let Some((tab_id, snap_edits, handle)) = self.recovery_write.take() else { return };
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == tab_id);
+        let result = handle.join();
+        if let Some(tab) = tab {
+            tab.last_recovery_at = Instant::now();
+            if matches!(&result, Ok(Ok(_))) {
+                tab.last_recovery_edits = snap_edits;
+                tab.has_recovery = !tab.is_saved(tab.session.edits());
+                if !tab.has_recovery {
+                    autosave::remove_recovery(tab.id);
                 }
-                Ok(Err(err)) => log::warn!("crash recovery snapshot failed: {err}"),
-                Err(_) => log::warn!("crash recovery snapshot thread panicked"),
             }
         }
-        if self.recovery_write.is_some() || !self.ui.crash_recovery_enabled() || self.opening.is_some() {
+        match result {
+            Ok(Err(err)) => log::warn!("crash recovery snapshot failed: {err}"),
+            Err(_) => log::warn!("crash recovery snapshot thread panicked"),
+            Ok(Ok(_)) => {}
+        }
+    }
+
+    fn tick_recovery(&mut self, session: &Arc<CanvasSession>, edits: u64) {
+        if let Some((_, _, worker)) = &self.recovery_write {
+            if worker.is_finished() {
+                self.finish_recovery();
+            } else {
+                let soon = Instant::now() + Duration::from_millis(250);
+                self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
+                return;
+            }
+        }
+        if !self.ui.crash_recovery_enabled() || self.opening.is_some() || !session.is_idle() {
             return;
         }
         let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) else { return };
-        let saved = edits == tab.saved_edits || session.edits_saved() == Some(edits);
-        if saved || edits == tab.last_recovery_edits || tab.last_recovery_at.elapsed() < Duration::from_secs(90) {
+        if tab.is_saved(edits) || edits == tab.last_recovery_edits {
+            return;
+        }
+        let due = tab.last_recovery_at + Duration::from_secs(90);
+        if Instant::now() < due {
+            self.again = Some(self.again.map_or(due, |next| next.min(due)));
             return;
         }
         let identity = autosave::RecoveryIdentity {
@@ -1433,11 +1454,12 @@ impl App {
         };
         let sess = Arc::clone(session);
         let tab_id = tab.id;
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
+        let seed =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let handle = std::thread::spawn(move || autosave::write_recovery_from_session(&identity, &sess, seed));
         self.recovery_write = Some((tab_id, edits, handle));
+        let soon = Instant::now() + Duration::from_millis(250);
+        self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
     }
 
     /// Tap Assistance: for its first moments a lone finger's touch stays where it landed (its
@@ -1759,10 +1781,8 @@ impl App {
 
     fn close_tab(&mut self, id: u64) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
-        if self.recovery_write.as_ref().is_some_and(|(rid, _, _)| *rid == id)
-            && let Some((_, _, h)) = self.recovery_write.take()
-        {
-            let _ = h.join();
+        if self.recovery_write.as_ref().is_some_and(|(rid, _, _)| *rid == id) {
+            self.finish_recovery();
         }
         let is_active = self.active_tab == Some(idx);
         if is_active {
@@ -1774,9 +1794,7 @@ impl App {
         }
         let Some(tab) = self.tabs.get(idx) else { return };
         tab.session.stop_autosave();
-        if let Some((_, made)) = self.opening.take()
-            && is_active
-        {
+        if is_active && let Some((_, made)) = self.opening.take() {
             let _ = made.join();
         }
         files::keep_brushes(&tab.session);
@@ -1791,6 +1809,7 @@ impl App {
             return;
         }
         autosave::remove_recovery(tab.id);
+        tab.session.release_canvas();
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.active_tab = None;
@@ -1802,19 +1821,24 @@ impl App {
             if let Some(screen) = &self.screen {
                 screen.window.request_redraw();
             }
-        } else {
+        } else if is_active {
             let next = idx.min(self.tabs.len() - 1);
             self.active_tab = None;
             self.session = None;
             self.switch_to_tab(next);
+        } else {
+            if let Some(active) = self.active_tab.as_mut()
+                && idx < *active
+            {
+                *active -= 1;
+            }
+            self.sync_ui_tabs();
         }
     }
 
     fn close_all_tabs(&mut self) -> bool {
         self.sync_active_tab_from_ui();
-        if let Some((_, _, h)) = self.recovery_write.take() {
-            let _ = h.join();
-        }
+        self.finish_recovery();
         if let Some((_, made)) = self.opening.take() {
             let _ = made.join();
         }
@@ -1838,6 +1862,7 @@ impl App {
                 return false;
             }
             autosave::remove_recovery(tab.id);
+            tab.session.release_canvas();
         }
         true
     }
@@ -1856,11 +1881,16 @@ impl App {
         let edits = session.edits();
         match session.save(dir) {
             Ok(()) => {
-                self.ui.saved_edits = edits;
-                if let Some(active) = self.active_tab.and_then(|i| self.tabs.get_mut(i)) {
-                    active.saved_edits = edits;
-                    autosave::remove_recovery(active.id);
-                    active.has_recovery = false;
+                // Only clear dirty/recovery when no external `.sumi` path is attached; external
+                // saves clear those once `files::save_at` succeeds in `poll_saves`.
+                let external = self.active_tab.and_then(|i| self.tabs.get(i)).is_some_and(|t| t.path.is_some());
+                if !external {
+                    self.ui.saved_edits = edits;
+                    if let Some(active) = self.active_tab.and_then(|i| self.tabs.get_mut(i)) {
+                        active.saved_edits = edits;
+                        autosave::remove_recovery(active.id);
+                        active.has_recovery = false;
+                    }
                 }
                 true
             }
@@ -1881,18 +1911,23 @@ impl App {
         let opened = match action {
             Action::Gallery => {
                 self.sync_active_tab_from_ui();
-                session.set_tracking(false);
-                self.ui.closing(session);
+                self.finish_recovery();
                 if self.keep_artwork() {
+                    session.set_tracking(false);
+                    self.ui.closing(session);
                     // Pause background autosave across all tabs while the Gallery is shown so
                     // Gallery deletes/stacks/moves on disk never race with autosave threads.
+                    // Ensure newly created/imported tabs with no artwork.json on disk are written
+                    // too so `reconcile_open_tabs` never mistakes them for deleted artworks.
                     for tab in &self.tabs {
                         tab.session.stop_autosave();
                         let edits = tab.session.edits();
-                        let saved = edits == tab.saved_edits || tab.session.edits_saved() == Some(edits);
-                        if !saved {
-                            let _ = tab.session.save(tab.artwork_dir.clone());
+                        let on_disk = std::path::Path::new(&tab.artwork_dir).join("artwork.json").is_file();
+                        let saved = on_disk && (edits == tab.saved_edits || tab.session.edits_saved() == Some(edits));
+                        if !saved && let Err(e) = tab.session.save(tab.artwork_dir.clone()) {
+                            files::tell("Can't keep an open tab", &e.to_string());
                         }
+                        tab.session.trim_memory();
                     }
                     // the gallery zooms out of the artwork's picture
                     if let (Some(dir), Some(screen)) = (&self.artwork, &self.screen)
@@ -1973,6 +2008,9 @@ impl App {
                 None
             }
             Action::SaveAs => {
+                if self.ui.saving_for(session) {
+                    return;
+                }
                 if cfg!(target_os = "linux") && self.destination.is_none() && !file_chooser::busy() {
                     let name = files::export_suggested_name(session.name(), files::Format::Sumi);
                     self.destination = Some(AwaitingDestination {
@@ -2098,6 +2136,7 @@ fn reconcile_open_tabs(
             return true;
         }
         tab.session.stop_autosave();
+        tab.session.release_canvas();
         removed.push(tab.id);
         false
     });
@@ -2112,6 +2151,37 @@ fn frame_gap(window: &Window) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gallery_autosave_keeps_an_external_document_dirty() {
+        let id = super::autosave::next_session_id();
+        let dir = std::env::temp_dir().join(format!("sumi-external-tab-{id:016x}"));
+        let session = sumi_core::CanvasSession::new(32, 32);
+        let saved_edits = session.edits();
+        session.add_layer();
+        let edits = session.edits();
+        assert_ne!(edits, saved_edits);
+        let artwork_dir = dir.to_string_lossy().into_owned();
+        session.save(artwork_dir.clone()).unwrap();
+        assert_eq!(session.edits_saved(), Some(edits));
+        let mut tab = super::OpenTab {
+            id,
+            session,
+            artwork_dir,
+            path: Some(dir.join("external.sumi")),
+            saved_edits,
+            last_recovery_edits: saved_edits,
+            last_recovery_at: std::time::Instant::now(),
+            has_recovery: true,
+        };
+        assert!(!tab.is_saved(edits));
+        tab.path = None;
+        assert!(tab.is_saved(edits));
+        tab.path = Some(dir.join("external.sumi"));
+        tab.saved_edits = edits;
+        assert!(tab.is_saved(edits));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn an_import_queue_survives_a_failed_open() {
         use std::collections::VecDeque;
@@ -2140,11 +2210,7 @@ mod tests {
             last_recovery_at: Instant::now(),
             has_recovery: false,
         };
-        let mut tabs = vec![
-            make_tab(1, "/root/art-a"),
-            make_tab(2, "/root/art-b"),
-            make_tab(3, "/root/art-deleted"),
-        ];
+        let mut tabs = vec![make_tab(1, "/root/art-a"), make_tab(2, "/root/art-b"), make_tab(3, "/root/art-deleted")];
         let entries = vec![
             sumi_core::GalleryEntry::Artwork {
                 artwork: sumi_core::GalleryArtwork {
@@ -2203,7 +2269,7 @@ mod tests {
         // center of the enso circle is opaque white tile
         assert_eq!(px(128, 128), [255, 255, 255, 255]);
         // dark enso ink stroke pixels are present on the opaque tile
-        let ink = rgba.chunks_exact(4).filter(|p| p[3] == 255 && p[0] < 32 && p[1] < 32 && p[2] < 32).count();
+        let ink = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255 && p[0] < 32 && p[1] < 32 && p[2] < 32).count();
         assert!(ink > 1000, "expected dark enso brush stroke pixels, found {ink}");
     }
 }
