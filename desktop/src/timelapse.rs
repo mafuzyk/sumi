@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Rect, Sense, TextureHandle, pos2, vec2};
@@ -50,11 +50,14 @@ pub struct TimeLapseUi {
     lapse: Option<(String, Arc<TimeLapse>)>,
     /// The edits last recorded, and a frame being recorded (a change meanwhile is recorded after).
     recorded: Option<u64>,
-    recording: Option<Receiver<()>>,
+    recording: Option<Recording>,
     replay: Option<TimeLapsePlayer>,
     export_picker: bool,
-    /// Recording turned off with something recorded: whether to delete it.
+    /// Recording turned off with something recorded: whether to delete it, and which artwork
+    /// folder opened that prompt so switching tabs can never purge a different artwork.
     purge: Alert,
+    purge_dir: Option<String>,
+    purging: Vec<(String, Arc<TimeLapse>, std::thread::JoinHandle<()>)>,
     /// The video being made, to save once made, as its card shows it; made, it waits for the card
     /// to go before it is saved.
     exporting: Option<(Receiver<Result<PathBuf, String>>, crate::export_card::Exporting)>,
@@ -64,21 +67,58 @@ pub struct TimeLapseUi {
     made: Option<PathBuf>,
 }
 
+struct Recording {
+    dir: String,
+    lapse: Arc<TimeLapse>,
+    done: Receiver<()>,
+}
+
+impl Drop for TimeLapseUi {
+    fn drop(&mut self) {
+        for (_, _, worker) in self.purging.drain(..) {
+            let _ = worker.join();
+        }
+        if let Some(path) = self.made.take() {
+            crate::video::discard(&path);
+        }
+    }
+}
+
 impl TimeLapseUi {
+    /// Whether a time-lapse modal or export card is currently blocking canvas shortcuts.
+    pub fn blocking(&self) -> bool {
+        self.export_picker || self.card.busy() || self.exporting.is_some() || self.purge_dir.is_some()
+    }
+
     /// The artwork in folder `dir` (none: not kept in the gallery) is open, its edits now `edits`.
     pub fn open(&mut self, dir: Option<&str>, edits: u64) {
+        // Dismiss any tab-scoped purge prompt or export picker when switching artworks.
+        self.purge = Alert::default();
+        self.purge_dir = None;
+        self.export_picker = false;
         // the artwork left: the frames it recorded made into one more video (on the GPU where it
         // can be), off the window's thread, their pictures then gone, as the artwork file
         // keeps a time-lapse
         if let Some((left, _)) = self.lapse.take() {
             package_later(left);
         }
-        self.lapse = dir.map(|d| (d.to_owned(), TimeLapse::new(d.to_owned())));
+        self.lapse = dir.map(|d| {
+            let lapse = self
+                .purging
+                .iter()
+                .rev()
+                .find(|(target, _, _)| target == d)
+                .map(|(_, lapse, _)| Arc::clone(lapse))
+                .or_else(|| self.recording.as_ref().filter(|r| r.dir == d).map(|r| Arc::clone(&r.lapse)))
+                .unwrap_or_else(|| TimeLapse::new(d.to_owned()));
+            (d.to_owned(), lapse)
+        });
         // the pictures its videos hold too go, as the artwork file keeps a time-lapse: only as video
         if let Some((dir, lapse)) = &self.lapse {
-            let (packaging, lapse) = (Packaging::start(dir), Arc::clone(lapse));
+            let (packaging, lapse, lock) = (Packaging::start(dir), Arc::clone(lapse), artwork_lock(dir));
             std::thread::spawn(move || {
                 let _packaging = packaging;
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let gone = drop_pictures(&lapse);
                 if gone > 0 {
                     log::info!("the time-lapse's videos hold {gone} frames: their pictures went");
@@ -107,9 +147,10 @@ impl TimeLapseUi {
     /// The switch goes at once; turned off with something recorded, whether to delete that is
     /// asked.
     pub fn set_recording(&mut self, on: bool) {
-        let Some((_, t)) = &self.lapse else { return };
+        let Some((dir, t)) = &self.lapse else { return };
         t.set_recording(on);
         if !on && t.count() > 0 {
+            self.purge_dir = Some(dir.clone());
             self.purge.ask(Asking {
                 title: "Purge Video?".into(),
                 message: "The video recorded so far will be deleted.
@@ -127,15 +168,22 @@ It can't be brought back."
 
     /// Something has been recorded (Replay and Export need it).
     pub fn recorded(&self) -> bool {
-        self.lapse.as_ref().is_some_and(|(_, t)| t.count() > 0)
+        self.lapse.as_ref().is_some_and(|(dir, t)| !self.is_purging(dir) && t.count() > 0)
+    }
+
+    fn is_purging(&self, dir: &str) -> bool {
+        self.purging.iter().any(|(target, _, worker)| target == dir && !worker.is_finished())
     }
 
     /// The artwork changed since the last frame (and nothing is pressed on it): a picture of it
     /// is recorded off the window's thread, one at a time while changes come.
     pub fn record(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, idle: bool) {
-        let Some((_, lapse)) = &self.lapse else { return };
-        if let Some(rx) = &self.recording {
-            match rx.try_recv() {
+        let Some((dir, lapse)) = &self.lapse else { return };
+        if self.is_purging(dir) {
+            return;
+        }
+        if let Some(recording) = &self.recording {
+            match recording.done.try_recv() {
                 Err(TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(50));
                     return;
@@ -149,6 +197,7 @@ It can't be brought back."
         }
         self.recorded = Some(edits);
         let (tx, rx) = channel();
+        self.recording = Some(Recording { dir: dir.clone(), lapse: Arc::clone(lapse), done: rx });
         let (session, lapse) = (Arc::clone(session), Arc::clone(lapse));
         std::thread::spawn(move || {
             // frames as large as the video they make, private layers left out
@@ -162,7 +211,6 @@ It can't be brought back."
             }
             let _ = tx.send(());
         });
-        self.recording = Some(rx);
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
@@ -268,7 +316,15 @@ It can't be brought back."
                         String::new()
                     };
                     let label_y = if est.is_empty() { cell.center().y } else { cell.center().y - 7.0 };
-                    text(ui.painter(), pos2(cell.center().x, label_y), Align2::CENTER_CENTER, label, 13.0, Weight::Medium, fg);
+                    text(
+                        ui.painter(),
+                        pos2(cell.center().x, label_y),
+                        Align2::CENTER_CENTER,
+                        label,
+                        13.0,
+                        Weight::Medium,
+                        fg,
+                    );
                     if !est.is_empty() {
                         text(
                             ui.painter(),
@@ -295,7 +351,15 @@ It can't be brought back."
                 if cancel_resp.hovered() {
                     ui.painter().rect_filled(cancel, 8.0, argb(panel::DOCK_HEADER_FILL));
                 }
-                text(ui.painter(), cancel.center(), Align2::CENTER_CENTER, "Cancel", 13.0, Weight::Medium, argb(EMPTY_INK));
+                text(
+                    ui.painter(),
+                    cancel.center(),
+                    Align2::CENTER_CENTER,
+                    "Cancel",
+                    13.0,
+                    Weight::Medium,
+                    argb(EMPTY_INK),
+                );
                 if cancel_resp.clicked() {
                     close = true;
                 }
@@ -313,17 +377,37 @@ It can't be brought back."
     /// The replay while it shows, the export picker, and a video being made (named after the
     /// artwork's `name`); returns a message to show, if any.
     pub fn show(&mut self, ctx: &egui::Context, look: &mut Look, name: &str) -> Option<&'static str> {
+        self.purging.retain(|(_, _, worker)| !worker.is_finished());
         if let Some(replay) = self.replay.as_mut()
             && replay.show(ctx, look)
         {
             self.replay = None;
         }
         // Purge deletes what was recorded; Don't Purge, or a tap beside it, keeps it
-        if self.purge.show(ctx, look) == Some(Answer::Action)
-            && let Some((_, t)) = &self.lapse
-        {
-            t.purge();
-            self.recorded = None;
+        if let Some(answer) = self.purge.show(ctx, look) {
+            let target_dir = self.purge_dir.take();
+            if answer == Answer::Action
+                && let Some((dir, t)) = &self.lapse
+                && target_dir.as_deref() == Some(dir.as_str())
+            {
+                let (lapse, lock, packaging) = (Arc::clone(t), artwork_lock(dir), Packaging::start(dir));
+                let recording = self.recording.take_if(|recording| recording.dir == *dir);
+                let ctx = ctx.clone();
+                let worker = std::thread::spawn(move || {
+                    {
+                        let _packaging = packaging;
+                        if let Some(recording) = recording {
+                            let _ = recording.done.recv();
+                        }
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        lapse.purge();
+                    }
+                    ctx.request_repaint();
+                });
+                self.purging.push((dir.clone(), Arc::clone(t), worker));
+                self.replay = None;
+                self.recorded = None;
+            }
         }
         let mut said = None;
         if let Some(mode) = self.show_export_picker(ctx, look) {
@@ -335,8 +419,12 @@ It can't be brought back."
                     let cancelled = exporting.cancelled();
                     self.exporting = None;
                     match made {
-                        Ok(path) if !cancelled => self.made = Some(path),
-                        Ok(_) => {}
+                        Ok(path) if !cancelled => {
+                            if let Some(old) = self.made.replace(path) {
+                                crate::video::discard(&old);
+                            }
+                        }
+                        Ok(path) => crate::video::discard(&path),
                         Err(e) if !cancelled => {
                             log::warn!("exporting the time-lapse: {e}");
                             said = Some(if e == crate::video::NO_FFMPEG {
@@ -348,14 +436,22 @@ It can't be brought back."
                         Err(_) => {}
                     }
                 }
-                Err(_) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let cancelled = exporting.cancelled();
+                    exporting.ended(false);
+                    self.exporting = None;
+                    if !cancelled {
+                        said = Some("The time-lapse video couldn't be made.");
+                    }
+                }
             }
         }
         // saved once its card has gone, as the tablet shares it
         if self.card.show(ctx, look) == Some(crate::export_card::Ended::Made)
             && let Some(path) = self.made.take()
         {
-            save_as(&path);
+            save_as(path);
         }
         said
     }
@@ -367,7 +463,7 @@ It can't be brought back."
         if lapse.count() == 0 {
             return Some("There is no time-lapse to export yet.");
         }
-        if self.card.busy() {
+        if self.card.busy() || self.exporting.is_some() {
             return None;
         }
         let (tx, rx) = channel();
@@ -383,6 +479,20 @@ It can't be brought back."
         // a path of its own: another export, or another video of this artwork, can't overwrite it
         let out = crate::video::export_temp_path(&name, "mp4");
         std::thread::spawn(move || {
+            struct EndGuard<'a> {
+                told: &'a crate::export_card::Exporting,
+                out: &'a std::path::Path,
+                finished: bool,
+            }
+            impl Drop for EndGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.finished {
+                        crate::video::discard(self.out);
+                        self.told.ended(false);
+                    }
+                }
+            }
+            let mut guard = EndGuard { told: &told, out: &out, finished: false };
             let made = (|| {
                 let picks = mode.picks(lapse.count());
                 let frames = read_in_order(
@@ -410,6 +520,7 @@ It can't be brought back."
                     settings.hevc,
                     time_lapse_bits_per_pixel(settings),
                     picks.len(),
+                    Some(told.encoder_cancellation_flag()),
                     |n, w, h| {
                         // cancelled, the frames stop (and the video is not made)
                         if told.cancelled() {
@@ -441,6 +552,7 @@ It can't be brought back."
                     Err(e)
                 }
             };
+            guard.finished = true;
             told.ended(made.is_ok() && !told.cancelled());
             let _ = tx.send(made);
         });
@@ -505,7 +617,7 @@ pub(crate) fn package_later(dir: String) {
     let packaging = Packaging::start(&dir);
     std::thread::spawn(move || {
         let _packaging = packaging;
-        let _ = for_package(&dir);
+        with_package(Some(&dir), |_| ());
     });
 }
 
@@ -522,10 +634,27 @@ pub(crate) fn recorded(artwork: &str) -> Recorded {
     if has { Recorded::Yes } else { Recorded::No }
 }
 
-/// The time-lapse of the artwork in folder `dir` as a package keeps it, its frames made into
-/// videos first (only those since the last share, when the videos made then still hold).
-pub fn for_package(dir: &str) -> sumi_core::PackageTimeLapse {
+/// Per-artwork mutex serializing segment packaging, picture cleanup, and package extraction so
+/// concurrent tab switches and saves never race on the same `<artwork>/timelapse/` directory.
+fn artwork_lock(artwork: &str) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<std::collections::HashMap<String, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = map.get(artwork).and_then(Weak::upgrade) {
+        return lock;
+    }
+    map.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(artwork.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+/// Makes any new segments and keeps their paths stable until the package writer has read them.
+pub fn with_package<R>(dir: Option<&str>, write: impl FnOnce(Option<sumi_core::PackageTimeLapse>) -> R) -> R {
+    let Some(dir) = dir else { return write(None) };
     let _packaging = Packaging::start(dir);
+    let lock = artwork_lock(dir);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let lapse = TimeLapse::new(dir.to_owned());
     let mut plan = lapse.segment_plan();
     while let Some(p) = plan {
@@ -539,7 +668,7 @@ pub fn for_package(dir: &str) -> sumi_core::PackageTimeLapse {
     }
     // the pictures now in a video go, as the artwork file keeps a time-lapse: only as video
     drop_pictures(&lapse);
-    lapse.for_package()
+    write(Some(lapse.for_package()))
 }
 
 /// The pictures its videos hold too gone, once this system has read those videos: videos go
@@ -871,6 +1000,7 @@ fn make_segment(lapse: &TimeLapse, plan: &sumi_core::SegmentPlan) -> Result<(u32
         settings.hevc,
         time_lapse_bits_per_pixel(settings),
         plan.frames.len(),
+        None,
         |n, w, h| Some(on_white(&lapse.frame(*plan.frames.get(n)?)?, w, h)),
     )?;
     if plan.append && size != (plan.width, plan.height) {
@@ -882,7 +1012,19 @@ fn make_segment(lapse: &TimeLapse, plan: &sumi_core::SegmentPlan) -> Result<(u32
 /// The time-lapse of the package at `package` taken into the artwork folder `dir`: its settings,
 /// and its videos' frames (the videos kept to go back into a package when they all came in).
 pub fn take_package(package: &std::path::Path, dir: &str) {
-    let temp = std::env::temp_dir().join(format!("sumi-segments-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let lock = artwork_lock(dir);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = std::env::temp_dir().join(format!("sumi-segments-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    struct CleanTemp(PathBuf);
+    impl Drop for CleanTemp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanTemp(temp.clone());
     let taken =
         sumi_core::package_time_lapse(package.to_string_lossy().into_owned(), temp.to_string_lossy().into_owned());
     let t = match taken {
@@ -896,7 +1038,6 @@ pub fn take_package(package: &std::path::Path, dir: &str) {
     let lapse = TimeLapse::new(dir.to_owned());
     // as the package keeps it: its videos as they are, nothing decoded
     if lapse.take_clips(t.clone()) {
-        let _ = std::fs::remove_dir_all(&temp);
         return;
     }
     let videos = t.segments.clone();
@@ -913,7 +1054,6 @@ pub fn take_package(package: &std::path::Path, dir: &str) {
         lapse.take_video(path, frames);
     }
     lapse.take_end();
-    let _ = std::fs::remove_dir_all(&temp);
 }
 
 /// `frame` fitted into `w` × `h` on white, as RGBA rows.
@@ -928,11 +1068,12 @@ fn on_white(frame: &sumi_core::ThumbnailImage, w: u32, h: u32) -> Vec<u8> {
     out.into_raw()
 }
 
-/// The video made copied where the person picks.
-fn save_as(made: &std::path::Path) {
-    let name = made.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+/// The video made copied where the person picks, discarding the temporary file on drop unless
+/// saved onto its own path.
+fn save_as(made: PathBuf) {
+    let mut made = crate::video::OwnedExport::new(made);
+    let name = made.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if cfg!(target_os = "linux") {
-        let made = crate::video::OwnedExport::new(made.to_path_buf());
         crate::file_chooser::save_with_result("Export time-lapse video", "mp4", &name, move |selected| {
             if let Some(to) = selected {
                 crate::files::write_meanwhile(false, move || {
@@ -954,8 +1095,9 @@ fn save_as(made: &std::path::Path) {
     else {
         return;
     };
-    if let Err(e) = save_to(made, &to) {
-        crate::files::tell("Can't export", &e.to_string());
+    match save_to(&made.path, &to) {
+        Ok(()) => made.keep_if_saved_here(&to),
+        Err(e) => crate::files::tell("Can't export", &e.to_string()),
     }
 }
 
@@ -1035,7 +1177,7 @@ impl Ahead {
             && !self.reading._stops.0.load(Ordering::Acquire)
             // A 16x reader contains 0,16,32,..., not arbitrary frames between them.
             // A timeline seek to an unrequested frame needs a new window anchored there.
-            && (to - self.from) % stride.max(1) == 0
+            && (to - self.from).is_multiple_of(stride.max(1))
     }
 }
 
@@ -1128,7 +1270,10 @@ impl TimeLapsePlayer {
             return;
         }
         let step = Duration::from_secs_f64(1.0 / f64::from(TIME_LAPSE_FPS));
-        let ticks = elapsed.as_nanos() / step.as_nanos();
+        // Cap absurd wall-clock jumps (e.g. system sleep or multi-second stalls) while preserving
+        // accurate wall-time playback across normal delayed repaints.
+        let capped = elapsed.min(Duration::from_secs(5));
+        let ticks = capped.as_nanos() / step.as_nanos();
         if ticks == 0 {
             return;
         }
@@ -1137,7 +1282,7 @@ impl TimeLapsePlayer {
         self.index = (u128::from(self.index).saturating_add(frames)).min(u128::from(last)) as u32;
         // Preserve the fractional frame period rather than resetting to `now`:
         // resetting made 1x systematically slower whenever a repaint was late.
-        let remainder = Duration::from_nanos((elapsed.as_nanos() % step.as_nanos()) as u64);
+        let remainder = Duration::from_nanos((capped.as_nanos() % step.as_nanos()) as u64);
         let now = Instant::now();
         self.stepped = now.checked_sub(remainder).unwrap_or(now);
         if self.index >= last {
@@ -1639,6 +1784,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sumi-timelapse-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn packaging_serializes_same_artwork_through_the_write() {
+        let dir = scratch("package-lock");
+        let artwork = dir.to_str().unwrap();
+        let lock = artwork_lock(artwork);
+        with_package(Some(artwork), |time_lapse| {
+            assert!(time_lapse.is_some());
+            assert_eq!(recorded(artwork), Recorded::Packaging);
+            assert!(lock.try_lock().is_err(), "the lock must also cover the writer's reads");
+        });
+        assert!(lock.try_lock().is_ok());
+        assert_eq!(recorded(artwork), Recorded::No);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopening_an_artwork_keeps_the_in_flight_recorders_frame_count() {
+        let dir = scratch("reopen-while-recording");
+        let artwork = dir.to_string_lossy().into_owned();
+        let lapse = TimeLapse::new(artwork.clone());
+        let (done, rx) = channel();
+        let mut ui = TimeLapseUi::default();
+        let _ = ui.recording.replace(Recording { dir: artwork.clone(), lapse: Arc::clone(&lapse), done: rx });
+        ui.open(Some(&artwork), 0);
+        let (_, reopened) = ui.lapse.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&lapse, reopened));
+        assert!(lapse.record([30, 60, 90, 255].repeat(4), 2, 2));
+        done.send(()).unwrap();
+        assert_eq!(reopened.count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -2445,7 +2622,7 @@ mod tests {
                 time: Some(time),
                 ..RawInput::default()
             };
-            let _ = ctx.run_ui(raw, |ui| _ = lapse_ui.show(ui.ctx(), &mut look, "Artwork")).textures_delta.clear();
+            ctx.run_ui(raw, |ui| _ = lapse_ui.show(ui.ctx(), &mut look, "Artwork")).textures_delta.clear();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(lapse_ui.replaying(), "the editor's replay is still up");
@@ -2462,7 +2639,7 @@ mod tests {
             events: vec![escape],
             ..RawInput::default()
         };
-        let _ = ctx.run_ui(raw, |ui| _ = lapse_ui.show(ui.ctx(), &mut look, "Artwork")).textures_delta.clear();
+        ctx.run_ui(raw, |ui| _ = lapse_ui.show(ui.ctx(), &mut look, "Artwork")).textures_delta.clear();
         assert!(!lapse_ui.replaying(), "Escape closes the editor's replay too");
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -63,6 +63,11 @@ impl Exporting {
         Arc::clone(&self.reader_stop)
     }
 
+    /// Stops the encoder when the artist cancels the export.
+    pub(crate) fn encoder_cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     /// Cancel the card's work, whether it is encoding or still waiting for its first frame.
     pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
@@ -152,7 +157,8 @@ impl ExportCard {
         let transform =
             TSTransform::from_translation(c) * TSTransform::from_scaling(k) * TSTransform::from_translation(-c);
         ctx.set_transform_layer(LayerId::new(Order::Debug, area), transform);
-        let progress = (run.progress)().clamp(0.0, 1.0);
+        let raw_progress = (run.progress)();
+        let progress = if raw_progress.is_finite() { raw_progress.clamp(0.0, 1.0) } else { 0.0 };
         let check = run.made.map(|m| (m.elapsed().as_secs_f32() / CHECK_DRAW).clamp(0.0, 1.0));
         let mut cancel = false;
         egui::Area::new(area).fixed_pos(screen.min).order(Order::Debug).show(ctx, |ui| {
@@ -216,9 +222,10 @@ impl ExportCard {
 /// The pie's filled part: `done` of a full turn clockwise from the top, as a fan of triangles.
 fn wedge(centre: Pos2, r: f32, done: f32, color: Color32) -> Shape {
     let mut mesh = Mesh::default();
-    if done <= 0.0 {
+    if !done.is_finite() || done <= 0.0 {
         return Shape::Noop;
     }
+    let done = done.clamp(0.0, 1.0);
     let steps = ((done * 96.0).ceil() as u32).max(1);
     mesh.colored_vertex(centre, color);
     for i in 0..=steps {

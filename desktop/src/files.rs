@@ -119,11 +119,23 @@ fn migrate_dir(old: &Path, new: &Path) {
         return;
     }
     if let Err(e) = std::fs::rename(old, new) {
-        // across filesystems (or with a missing parent) a rename cannot work: copy the history
-        // over instead of leaving it behind, saying why either way
+        // across filesystems (or with a missing parent) a rename cannot work: stage into a sibling
+        // temporary folder first so a partial copy failure never permanently abandons legacy data
         log::error!("Could not move the old app folder ({e}); copying it instead");
-        if let Err(e) = copy_dir(old, new) {
+        let staged = new.with_file_name(format!(
+            ".{}-migrating-{}",
+            new.file_name().and_then(|n| n.to_str()).unwrap_or("sumi"),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&staged);
+        if let Err(e) = copy_dir(old, &staged) {
             log::error!("Could not copy the old app folder either: {e}");
+            let _ = std::fs::remove_dir_all(&staged);
+            return;
+        }
+        if let Err(e) = std::fs::rename(&staged, new) {
+            log::error!("Could not publish migrated app folder: {e}");
+            let _ = std::fs::remove_dir_all(&staged);
             return;
         }
         if let Err(e) = std::fs::remove_dir_all(old) {
@@ -782,7 +794,16 @@ pub fn png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
+    let (w, h) = (reader.info().width, reader.info().height);
+    let max_edge = sumi_engine::document::MAX_CANVAS_EDGE;
+    if w == 0 || h == 0 || w > max_edge || h > max_edge {
+        return None;
+    }
+    let size = reader.output_buffer_size()?;
+    if size > (max_edge as usize).saturating_mul(max_edge as usize).saturating_mul(4) {
+        return None;
+    }
+    let mut buf = vec![0; size];
     let frame = reader.next_frame(&mut buf).ok()?;
     let data = buf.get(..frame.buffer_size())?;
     let rgba = match frame.color_type {
@@ -799,7 +820,16 @@ pub fn read_png(path: &Path) -> Result<ThumbnailImage, String> {
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("too large")?];
+    let (w, h) = (reader.info().width, reader.info().height);
+    let max_edge = sumi_engine::document::MAX_CANVAS_EDGE;
+    if w == 0 || h == 0 || w > max_edge || h > max_edge {
+        return Err(format!("PNG dimensions {w}×{h} exceed supported canvas limit ({max_edge})"));
+    }
+    let size = reader.output_buffer_size().ok_or("too large")?;
+    if size > (max_edge as usize).saturating_mul(max_edge as usize).saturating_mul(4) {
+        return Err("PNG buffer size exceeds supported canvas limit".to_owned());
+    }
+    let mut buf = vec![0; size];
     let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let bytes = buf.get(..frame.buffer_size()).ok_or("short image")?;
     let rgba = match frame.color_type {
@@ -841,7 +871,7 @@ pub fn save(session: &Arc<CanvasSession>, ui: &mut Interface, ask: bool) {
             let Some(p) = FileDialog::new()
                 .set_title("Save")
                 .add_filter(ARTWORK_FILTER_LABEL, &["sumi"])
-                .set_file_name(format!("{}.sumi", session.name()))
+                .set_file_name(export_suggested_name(session.name(), Format::Sumi))
                 .save_file()
             else {
                 return;
@@ -863,13 +893,16 @@ const fn format_pdf_layers(format: Format) -> bool {
 /// The actual save after a destination was selected (native or in-window).
 pub fn save_at(session: &Arc<CanvasSession>, ui: &mut Interface, path: PathBuf) {
     let path = with_extension(path, "sumi");
-    let edits = session.edits();
     let artwork_dir = ui.artwork_dir.clone();
     let (saved_session, (done, saved)) = (Arc::clone(session), std::sync::mpsc::channel());
     write_meanwhile(true, move || {
-        let time_lapse = artwork_dir.as_deref().map(crate::timelapse::for_package);
-        let written = saved_session.export_package(path.to_string_lossy().into_owned(), seed(), time_lapse);
-        let _ = done.send(written.map(|()| (path, edits)).map_err(|e| e.to_string()));
+        let written = crate::timelapse::with_package(artwork_dir.as_deref(), |time_lapse| {
+            // Sample the generation after packaging so edits made while it runs count in this save.
+            let edits = saved_session.edits();
+            let written = saved_session.export_package(path.to_string_lossy().into_owned(), seed(), time_lapse);
+            written.map(|()| (path, edits))
+        });
+        let _ = done.send(written.map_err(|e| e.to_string()));
     });
     ui.saving.push((Arc::clone(session), saved));
 }
@@ -944,11 +977,9 @@ pub fn export_to(
         let warnings = match format {
             Format::ModelArtwork => session.export_model_artwork(artwork.unwrap_or_default(), at).map(|()| Vec::new()),
             Format::Sumi | Format::Package => {
-                let time_lapse = artwork
-                    .as_deref()
-                    .filter(|_| format_packages_timelapse(format))
-                    .map(crate::timelapse::for_package);
-                session.export_package(at, seed(), time_lapse).map(|()| Vec::new())
+                let dir = artwork.as_deref().filter(|_| format_packages_timelapse(format));
+                crate::timelapse::with_package(dir, |time_lapse| session.export_package(at, seed(), time_lapse))
+                    .map(|()| Vec::new())
             }
             Format::Psd => session.export_psd(at).map(|()| Vec::new()),
             Format::Pdf | Format::LayersPdf => {
@@ -1368,7 +1399,8 @@ pub fn write_artwork(
     }
     match format {
         Format::Sumi | Format::Package => {
-            s.export_package(path, seed(), Some(crate::timelapse::for_package(&a.dir))).map(|()| Vec::new())
+            crate::timelapse::with_package(Some(&a.dir), |time_lapse| s.export_package(path, seed(), time_lapse))
+                .map(|()| Vec::new())
         }
         Format::Psd => s.export_psd(path).map(|()| Vec::new()),
         Format::Pdf | Format::LayersPdf => {
@@ -1413,12 +1445,15 @@ pub fn drag_picture(dir: &str, side: u32) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `path`, ending in `.extension`.
+/// `path`, ending in `.extension` without stripping dotted stems like `ch1.2`.
 fn with_extension(path: PathBuf, extension: &str) -> PathBuf {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
         path
     } else {
-        path.with_extension(extension)
+        let mut s = path.into_os_string();
+        s.push(".");
+        s.push(extension);
+        PathBuf::from(s)
     }
 }
 
@@ -1743,5 +1778,12 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_extension_preserves_dotted_stems() {
+        assert_eq!(with_extension(PathBuf::from("ch1.2"), "sumi"), PathBuf::from("ch1.2.sumi"));
+        assert_eq!(with_extension(PathBuf::from("ch1.2.SUMI"), "sumi"), PathBuf::from("ch1.2.SUMI"));
+        assert_eq!(with_extension(PathBuf::from("sketch"), "png"), PathBuf::from("sketch.png"));
     }
 }

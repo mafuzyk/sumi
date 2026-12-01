@@ -199,6 +199,7 @@ impl AnimatedExport {
     /// The file made for the settings now, made again (off the window's thread) when they
     /// changed; one at a time, as they write the same file.
     fn make_file(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
+        let wanted = self.settings();
         if let Some((settings, rx, cancel)) = &self.making {
             match rx.try_recv() {
                 Ok(Some((path, bytes))) => self.made = Some((*settings, path, bytes)),
@@ -209,13 +210,15 @@ impl AnimatedExport {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if *settings != wanted {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                     ctx.request_repaint_after(Duration::from_millis(50));
                     return;
                 }
             }
             self.making = None;
         }
-        let wanted = self.settings();
         if self.made.as_ref().is_some_and(|(s, _, _)| *s == wanted) || self.failed == Some(wanted) {
             return;
         }
@@ -243,7 +246,7 @@ impl AnimatedExport {
                     return Err("cancelled".to_owned());
                 }
                 match turntable {
-                    Some((t, size)) => turntable_file(&session, format, &path, t, size, &video_done),
+                    Some((t, size)) => turntable_file(&session, format, &path, t, size, &video_done, &worker_cancel),
                     None => Ok(()),
                 }
             });
@@ -280,6 +283,7 @@ impl AnimatedExport {
                             hevc,
                             4,
                             order.len(),
+                            Some(Arc::clone(&worker_cancel)),
                             |i, w, h| {
                                 if worker_cancel.load(Ordering::Relaxed) {
                                     return None;
@@ -338,7 +342,10 @@ impl AnimatedExport {
                     self.shown = 0;
                     self.reading = None;
                 }
-                Err(_) => ctx.request_repaint_after(Duration::from_millis(50)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.reading = None;
+                }
             }
         }
         if self.reading.is_none() && self.frames_for != Some(wanted) {
@@ -561,14 +568,14 @@ impl AnimatedExport {
         }
         // and as it goes, the file is saved where asked
         if self.card.show(ctx, look) == Some(crate::export_card::Ended::Made)
-            && let Some((settings, path, _)) = &self.made
+            && let Some((settings, _, _)) = &self.made
             && *settings == self.settings()
         {
             if cfg!(target_os = "linux") {
                 // Move ownership of the temporary output out of this panel: Drop
                 // normally discards it. The pending chooser must own it until
                 // the file is saved or the user cancels.
-                let Some((_, path, _)) = self.made.take() else { return None };
+                let (_, path, _) = self.made.take()?;
                 let made = crate::video::OwnedExport::new(path);
                 let name = made.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let format = self.format;
@@ -590,9 +597,14 @@ impl AnimatedExport {
                 );
                 return Some(Ended::Closed);
             }
-            if save_as(path, self.format) {
+            let (settings, path, bytes) = self.made.take()?;
+            let mut owned = crate::video::OwnedExport::new(path);
+            if save_as(&mut owned, self.format) {
                 return Some(Ended::Closed);
             }
+            // User cancelled the save dialog: keep the rendered temp file for another try.
+            let kept = owned.into_path();
+            self.made = Some((settings, kept, bytes));
         }
         None
     }
@@ -774,6 +786,7 @@ fn turntable_file(
     t: Turntable,
     size: usize,
     video_done: &AtomicU32,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let (w, h, _) = TURNTABLE_SIZES.get(size).copied().unwrap_or((1280, 720, "720p"));
     let file = path.to_string_lossy().into_owned();
@@ -783,10 +796,24 @@ fn turntable_file(
         Animated::Mp4 | Animated::Hevc => {
             let count = ((t.seconds * TURNTABLE_FPS).round() as u32).max(1);
             let hevc = format == Animated::Hevc;
-            crate::video::write_mp4(path, w, h, w.max(h), TURNTABLE_FPS, hevc, 4, count as usize, |i, vw, vh| {
-                video_done.store((i as f32 / count as f32).to_bits(), Ordering::Relaxed);
-                session.model_turntable_picture(i as u32, count, t, vw, vh, false).map(|p| p.rgba)
-            })
+            crate::video::write_mp4(
+                path,
+                w,
+                h,
+                w.max(h),
+                TURNTABLE_FPS,
+                hevc,
+                4,
+                count as usize,
+                Some(Arc::clone(cancel)),
+                |i, vw, vh| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    video_done.store((i as f32 / count as f32).to_bits(), Ordering::Relaxed);
+                    session.model_turntable_picture(i as u32, count, t, vw, vh, false).map(|p| p.rgba)
+                },
+            )
             .map(|_| ())
         }
     }
@@ -819,8 +846,8 @@ fn file_size(bytes: u64) -> String {
 }
 
 /// The file made copied where the person picks; true once saved (false if they cancelled).
-fn save_as(made: &std::path::Path, format: Animated) -> bool {
-    let name = made.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+fn save_as(made: &mut crate::video::OwnedExport, format: Animated) -> bool {
+    let name = made.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let Some(to) = rfd::FileDialog::new()
         .set_title(format!("Share as {}", format.title()))
         .set_file_name(name)
@@ -829,8 +856,11 @@ fn save_as(made: &std::path::Path, format: Animated) -> bool {
     else {
         return false;
     };
-    match save_made(made, &to) {
-        Ok(()) => true,
+    match save_made(&made.path, &to) {
+        Ok(()) => {
+            made.keep_if_saved_here(&to);
+            true
+        }
         Err(e) => {
             crate::files::tell("Can't export", &e.to_string());
             false

@@ -4,7 +4,8 @@
 //! system's ffmpeg, the frames piped to it raw (and read back from it the same way).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_core::FrameRate;
 
@@ -78,6 +79,12 @@ impl OwnedExport {
             self.keep = true;
         }
     }
+
+    /// Transfers ownership of the temporary file path out without deleting it on drop.
+    pub(crate) fn into_path(mut self) -> PathBuf {
+        self.keep = true;
+        std::mem::take(&mut self.path)
+    }
 }
 
 impl Drop for OwnedExport {
@@ -121,20 +128,30 @@ mod system {
     use super::FrameRate;
 
     /// Media Foundation, started for as long as it is held.
-    struct Started;
+    struct Started {
+        com_uninit: bool,
+    }
 
     impl Started {
         fn new() -> windows::core::Result<Started> {
-            // this thread may already be in COM in another way: Media Foundation works either way
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            unsafe { MFStartup((MF_SDK_VERSION << 16) | MF_API_VERSION, MFSTARTUP_FULL)? };
-            Ok(Started)
+            // S_OK and S_FALSE both require a matching CoUninitialize; RPC_E_CHANGED_MODE does not.
+            let com_uninit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            if let Err(err) = unsafe { MFStartup((MF_SDK_VERSION << 16) | MF_API_VERSION, MFSTARTUP_FULL) } {
+                if com_uninit {
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                }
+                return Err(err);
+            }
+            Ok(Started { com_uninit })
         }
     }
 
     impl Drop for Started {
         fn drop(&mut self) {
             let _ = unsafe { MFShutdown() };
+            if self.com_uninit {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
         }
     }
 
@@ -723,6 +740,7 @@ pub(crate) fn is_waiting_decoder_for_test(stop: &std::sync::Arc<std::sync::atomi
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn is_active_decoder_for_test(stop: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
     DECODER_COORDINATOR.active.lock().unwrap().as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(&owner.stop, stop))
 }
@@ -839,8 +857,10 @@ pub fn write_mp4(
     hevc: bool,
     bits_per_pixel: u32,
     count: usize,
+    stop: Option<Arc<AtomicBool>>,
     frame: impl Fn(usize, u32, u32) -> Option<Vec<u8>>,
 ) -> Result<(u32, u32), String> {
+    check_export_cancelled(stop.as_deref())?;
     let rate = sumi_core::frame_rate(fps);
     #[cfg(any(windows, target_os = "macos"))]
     {
@@ -861,18 +881,28 @@ pub fn write_mp4(
             return Err("no encoder takes this video".into());
         };
         for i in 0..count {
+            check_export_cancelled(stop.as_deref())?;
             let rgba = frame(i, w, h).ok_or("a frame couldn't be drawn")?;
             let bgrx: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [b, g, r, 255]).collect();
             writer.frame(&bgrx).map_err(|e| e.to_string())?;
         }
+        check_export_cancelled(stop.as_deref())?;
         writer.finish().map_err(|e| e.to_string())?;
         Ok((w, h))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let (w, h) = fit(width, height, max_side, |_, _| true).ok_or("no size fits")?;
-        ffmpeg::write(out, w, h, rate, hevc, bit_rate(w, h, bits_per_pixel), count, frame)?;
+        ffmpeg::write(out, w, h, rate, hevc, bit_rate(w, h, bits_per_pixel), count, stop, frame)?;
         Ok((w, h))
+    }
+}
+
+fn check_export_cancelled(stop: Option<&AtomicBool>) -> Result<(), String> {
+    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        Err("the video export was cancelled".to_owned())
+    } else {
+        Ok(())
     }
 }
 
@@ -882,7 +912,7 @@ pub fn write_mp4(
 mod ffmpeg {
     use std::io::{ErrorKind, Read, Write};
     use std::path::Path;
-    use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -899,8 +929,7 @@ mod ffmpeg {
         if e.kind() == ErrorKind::NotFound { super::NO_FFMPEG.to_owned() } else { e.to_string() }
     }
 
-    /// Keeps a subprocess killable from a separate thread while its stdout is blocked.
-    /// Holding a Child mutex across read_exact or wait would prevent cancellation.
+    /// Keeps a subprocess killable while one of its pipes or its exit is blocked.
     struct CancelableChild {
         child: Arc<Mutex<Child>>,
         finished: Arc<AtomicBool>,
@@ -1005,7 +1034,7 @@ mod ffmpeg {
 
     /// The first of [`encoders`] that makes a video `width` × `height` here (each tried once on a
     /// moment of test picture, what was found kept for the size).
-    fn encoder(hevc: bool, width: u32, height: u32) -> Encoder {
+    fn encoder(hevc: bool, width: u32, height: u32, stop: Option<&Arc<AtomicBool>>) -> Encoder {
         /// The encoder found for a codec (HEVC or not) and size.
         type Found = ((bool, u32, u32), usize);
         static FOUND: std::sync::Mutex<Vec<Found>> = std::sync::Mutex::new(Vec::new());
@@ -1015,6 +1044,9 @@ mod ffmpeg {
         let known = FOUND.lock().ok().and_then(|f| f.iter().find(|(k, _)| *k == key).map(|(_, i)| *i));
         let i = known.unwrap_or_else(|| {
             let works = |(device, codec, filter): &Encoder| {
+                if super::check_export_cancelled(stop.map(Arc::as_ref)).is_err() {
+                    return false;
+                }
                 run("ffmpeg")
                     .args(*device)
                     .args(["-f", "lavfi", "-i", &format!("color=size={width}x{height}:rate=30"), "-frames:v", "2"])
@@ -1022,11 +1054,14 @@ mod ffmpeg {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success())
+                    .spawn()
+                    .ok()
+                    .is_some_and(|child| CancelableChild::new(child, stop.cloned()).wait().is_ok_and(|s| s.success()))
             };
             let i = all.iter().position(works).unwrap_or(software);
-            if let Ok(mut f) = FOUND.lock() {
+            if super::check_export_cancelled(stop.map(Arc::as_ref)).is_ok()
+                && let Ok(mut f) = FOUND.lock()
+            {
                 f.push((key, i));
             }
             i
@@ -1045,13 +1080,15 @@ mod ffmpeg {
         hevc: bool,
         bit_rate: u32,
         count: usize,
+        stop: Option<Arc<AtomicBool>>,
         frame: impl Fn(usize, u32, u32) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
         let _ = std::fs::remove_file(out);
         // on the GPU where it can be
-        let (device, codec, filter) = encoder(hevc, width, height);
+        let (device, codec, filter) = encoder(hevc, width, height, stop.as_ref());
+        super::check_export_cancelled(stop.as_deref())?;
         log::info!("making a {width} x {height} video with {codec}");
-        let mut child = run("ffmpeg")
+        let child = run("ffmpeg")
             .args(device)
             .args(["-nostats", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{width}x{height}"), "-r", &format!("{}/{}", rate.frames, rate.seconds), "-i", "-"])
@@ -1064,28 +1101,42 @@ mod ffmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| missing(&e))?;
+        let result = feed_encoder(child, stop, |input| {
+            for i in 0..count {
+                let rgba = frame(i, width, height).ok_or("a frame couldn't be drawn")?;
+                input.write_all(&rgba).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(out);
+        }
+        result
+    }
+
+    fn feed_encoder(
+        mut child: Child,
+        stop: Option<Arc<AtomicBool>>,
+        feed: impl FnOnce(&mut ChildStdin) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let input = child.stdin.take();
         let stderr_reader = child.stderr.take().map(|mut err| {
-            std::thread::spawn(move || {
-                use std::io::Read;
+            thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = err.read_to_end(&mut buf);
                 buf
             })
         });
-        let fed = (|| {
-            let mut input = child.stdin.take().ok_or("ffmpeg took no input")?;
-            for i in 0..count {
-                let rgba = frame(i, width, height).ok_or("a frame couldn't be drawn")?;
-                input.write_all(&rgba).map_err(|e| e.to_string())?;
-            }
-            Ok::<(), String>(())
-        })();
-        // its input closed (dropped above), it finishes the file
-        let status = child.wait().map_err(|e| e.to_string())?;
+        let process = CancelableChild::new(child, stop.clone());
+        let fed = input.ok_or_else(|| "ffmpeg took no input".to_owned()).and_then(|mut input| feed(&mut input));
+        if fed.is_err() {
+            process.kill();
+        }
+        let status = process.wait();
         let stderr_bytes = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        super::check_export_cancelled(stop.as_deref())?;
         fed?;
-        if !status.success() {
-            let _ = std::fs::remove_file(out);
+        if !status?.success() {
             return Err(format!("ffmpeg: {}", String::from_utf8_lossy(&stderr_bytes).trim()));
         }
         Ok(())
@@ -1162,6 +1213,7 @@ mod ffmpeg {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or("invalid video dimensions")?;
+        let mut stopped_early = false;
         let mut count = 0u32;
         while !cancelled() {
             let mut rgba = vec![0u8; size];
@@ -1172,6 +1224,7 @@ mod ffmpeg {
                     }
                     count += 1;
                     if !each(rgba, width, height, f64::from(count - 1) / fps) {
+                        stopped_early = true;
                         child.kill();
                         break;
                     }
@@ -1180,6 +1233,7 @@ mod ffmpeg {
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
                 Err(e) => {
                     child.kill();
+                    let _ = child.wait();
                     return Err(e.to_string());
                 }
             }
@@ -1188,7 +1242,10 @@ mod ffmpeg {
         if cancelled() {
             child.kill();
         }
-        let _ = child.wait();
+        let status = child.wait();
+        if !cancelled() && !stopped_early && !status.is_ok_and(|s| s.success()) {
+            return Err("ffmpeg failed to decode video stream".to_owned());
+        }
         Ok(count)
     }
 
@@ -1231,12 +1288,47 @@ mod ffmpeg {
             assert!(interrupted, "an incomplete frame should not be delivered as valid");
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn cancelling_an_encoder_interrupts_a_blocked_write() {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, mpsc};
+            use std::time::Duration;
+
+            let child = Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_writer = Arc::clone(&stop);
+            let (started_tx, started_rx) = mpsc::sync_channel(0);
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            let writer = std::thread::spawn(move || {
+                let result = super::feed_encoder(child, Some(stop_for_writer), |input| {
+                    let bytes = vec![0; 4 * 1024 * 1024];
+                    started_tx.send(()).unwrap();
+                    input.write_all(&bytes).map_err(|e| e.to_string())
+                });
+                done_tx.send(result).unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            stop.store(true, Ordering::Release);
+            let result = done_rx.recv_timeout(Duration::from_secs(2)).expect("the encoder should exit promptly");
+            assert_eq!(result.unwrap_err(), "the video export was cancelled");
+            writer.join().unwrap();
+        }
+
         /// The encoder picked for a time-lapse video here (the GPU's where there is one).
         #[test]
         #[ignore = "says which encoder this machine has"]
         fn the_gpus_encoder_is_picked_where_there_is_one() {
             for hevc in [false, true] {
-                eprintln!("{}", super::encoder(hevc, 672, 1102).1);
+                eprintln!("{}", super::encoder(hevc, 672, 1102, None).1);
             }
         }
 
@@ -1248,7 +1340,7 @@ mod ffmpeg {
             let _ = std::fs::create_dir_all(&dir);
             let out = dir.join("slow.mp4");
             let rate = sumi_core::frame_rate(0.1);
-            let made = super::write(&out, 64, 48, rate, false, 1_000_000, 3, |i, w, h| {
+            let made = super::write(&out, 64, 48, rate, false, 1_000_000, 3, None, |i, w, h| {
                 Some([(i * 80) as u8, 90, 200, 255].repeat(w as usize * h as usize))
             });
             match made {
@@ -1274,7 +1366,7 @@ mod ffmpeg {
             // six frames, each a flat colour
             let colour = |i: usize| [(i * 40) as u8, 200 - (i * 30) as u8, 90, 255];
             let rate = sumi_core::frame_rate(6.0);
-            let made = super::write(&out, 64, 48, rate, false, 1_000_000, 6, |i, w, h| {
+            let made = super::write(&out, 64, 48, rate, false, 1_000_000, 6, None, |i, w, h| {
                 Some(colour(i).repeat(w as usize * h as usize))
             });
             match made {
@@ -1300,6 +1392,34 @@ mod ffmpeg {
                     "{i}: {:?}",
                     &rgba[mid..mid + 4]
                 );
+            }
+        }
+
+        #[test]
+        fn cancelling_an_ffmpeg_export_removes_its_output() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let _decoder_test = super::super::decoder_test_guard();
+            let dir = std::env::temp_dir().join(format!("sumi-ffmpeg-cancel-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join("cancelled.mp4");
+            let stop = Arc::new(AtomicBool::new(false));
+            let rate = sumi_core::frame_rate(30.0);
+            let made = super::write(&out, 64, 48, rate, false, 1_000_000, 6, Some(Arc::clone(&stop)), |i, w, h| {
+                if i == 3 {
+                    stop.store(true, Ordering::Release);
+                    return None;
+                }
+                Some([80, 90, 200, 255].repeat(w as usize * h as usize))
+            });
+            assert!(!out.exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+            let error = made.unwrap_err();
+            if error == super::super::NO_FFMPEG {
+                eprintln!("skipped: no ffmpeg");
+            } else {
+                assert_eq!(error, "the video export was cancelled");
             }
         }
     }
@@ -1380,7 +1500,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("padded.mp4");
         let (w, h) = (850u32, 480u32);
-        let made = super::write_mp4(&out, w, h, w, 30.0, false, 4, 3, |_, w, h| {
+        let made = super::write_mp4(&out, w, h, w, 30.0, false, 4, 3, None, |_, w, h| {
             Some(
                 (0..w * h).flat_map(|i| if i % w < w / 2 { [20, 20, 20, 255] } else { [235, 235, 235, 255] }).collect(),
             )
@@ -1414,7 +1534,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sumi-slow-video-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("slow.mp4");
-        let made = super::write_mp4(&out, 64, 48, 64, 0.1, false, 4, 3, |i, w, h| {
+        let made = super::write_mp4(&out, 64, 48, 64, 0.1, false, 4, 3, None, |i, w, h| {
             Some([(i * 80) as u8, 90, 200, 255].repeat(w as usize * h as usize))
         });
         match made {
