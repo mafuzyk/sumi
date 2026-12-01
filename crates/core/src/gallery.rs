@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::project::transaction;
+
 const ARTWORK_FILE: &str = "artwork.json";
 const STACK_FILE: &str = "stack.json";
 /// The folders' order, one name a line, first first.
@@ -119,10 +121,14 @@ fn copy_dir(from: &Path, to: &Path, last: Option<&str>) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
+        let name = entry.file_name();
+        if last.is_some() && transaction::is_internal(&name) {
+            continue;
+        }
+        let target = to.join(&name);
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &target, None)?;
-        } else if last.is_none_or(|last| entry.file_name() != last) {
+        } else if last.is_none_or(|last| name != last) {
             fs::copy(entry.path(), target)?;
         }
     }
@@ -168,6 +174,9 @@ fn saving_now(dir: &Path) -> bool {
 /// short left beside it (`artwork.<n>.tmp`, the newest that reads), the unreadable one kept as
 /// `artwork.json.damaged`. True if it reads now.
 fn mend_artwork(dir: &Path) -> bool {
+    if transaction::pending(dir) {
+        return transaction::before_open(dir).is_ok_and(|_lock| read_artwork(dir).is_some());
+    }
     // a session mid-save would have this folder renamed away from under it: leave it alone until
     // the save has had time to finish, or to be abandoned by a crash
     if saving_now(dir) {
@@ -203,10 +212,13 @@ fn mend_artwork(dir: &Path) -> bool {
     fs::rename(&left, &file).is_ok() && read_artwork(dir).is_some()
 }
 
+static ORDER_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Writes `order` into `at`'s order file, `place` doing the renames so the failure path can be
 /// tested (production passes [`fs::rename`]). The old file is held aside until the new one is in
 /// place, so a write that fails part way leaves the previous order as it was.
 fn write_order_with(at: &Path, order: &[String], place: impl Fn(&Path, &Path) -> std::io::Result<()>) {
+    let _guard = ORDER_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = at.join(ORDER_FILE);
     let next = at.join(format!("{ORDER_FILE}.new"));
     let text: String = order.iter().map(|n| format!("{n}\n")).collect();
@@ -219,6 +231,7 @@ fn write_order_with(at: &Path, order: &[String], place: impl Fn(&Path, &Path) ->
     // The target can refuse to be overwritten (Windows): keep the old one until the new one is
     // safely in place, and put it back if that can't be done.
     let old = at.join(format!("{ORDER_FILE}.old"));
+    let _ = fs::remove_file(&old);
     if place(&file, &old).is_err() {
         let _ = fs::remove_file(&next);
         return;
@@ -244,7 +257,6 @@ fn write_stack_name(dir: &Path, name: &str) {
 }
 
 /// The artworks in the app's own storage.
-
 pub struct ArtworkStore {
     root: PathBuf,
 }
@@ -271,9 +283,12 @@ impl ArtworkStore {
                 GalleryEntry::Stack { .. } => None,
             })
             .collect();
-        // an empty stack goes away
+        // Only delete a stack directory when it contains no subfolders at all; never destroy a
+        // stack holding unwritten, damaged, or mendable artwork directories.
         if artworks.is_empty() {
-            let _ = fs::remove_dir_all(dir);
+            if folders(dir).is_empty() {
+                let _ = fs::remove_dir_all(dir);
+            }
             return None;
         }
         let json: Option<serde_json::Value> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -308,6 +323,7 @@ impl ArtworkStore {
     /// The order of the folders `dirs` in `at` (`read` those read), kept up to date on disk.
     fn order_with(at: &Path, dirs: &[PathBuf], read: &[GalleryEntry]) -> Vec<String> {
         let saved: Vec<String> = fs::read_to_string(at.join(ORDER_FILE))
+            .or_else(|_| fs::read_to_string(at.join(format!("{ORDER_FILE}.old"))))
             .map(|t| t.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
         // a folder being written keeps its place; if new, its folder's time places it
@@ -403,11 +419,22 @@ impl ArtworkStore {
     /// A copy of the artwork in `dir`, under the same name, right after it; returns its folder.
     pub fn duplicate(&self, dir: String) -> String {
         let dir = PathBuf::from(dir);
+        let _lock = match transaction::before_open(&dir) {
+            Ok(lock) => lock,
+            Err(err) => {
+                log::error!("duplicating artwork {}: {err}", dir.display());
+                return String::new();
+            }
+        };
         let at = self.parent_of(&dir);
         let before = self.order(&at);
         let copy = at.join(fresh_name());
         // the artwork's own file last: a copy half made isn't an artwork in the gallery yet
-        let _ = copy_dir(&dir, &copy, Some(ARTWORK_FILE));
+        if let Err(err) = copy_dir(&dir, &copy, Some(ARTWORK_FILE)) {
+            log::error!("duplicating artwork {}: {err}", dir.display());
+            let _ = fs::remove_dir_all(&copy);
+            return String::new();
+        }
         // not worked on yet: as recent as the original
         let when = fs::metadata(dir.join(ARTWORK_FILE)).and_then(|m| m.modified());
         if let (Ok(when), Ok(file)) = (when, fs::File::options().write(true).open(copy.join(ARTWORK_FILE))) {
@@ -451,7 +478,9 @@ impl ArtworkStore {
 
     /// The artwork in `dir` named `name`.
     pub fn rename(&self, dir: String, name: String) {
-        let file = Path::new(&dir).join(ARTWORK_FILE);
+        let dir = Path::new(&dir);
+        let Ok(_lock) = transaction::before_open(dir) else { return };
+        let file = dir.join(ARTWORK_FILE);
         let Some(mut json) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         else {
             return;
@@ -954,6 +983,26 @@ mod tests {
         store.stack(vec![dir(3), dir(1)]);
         assert_eq!(shown(&store, None), names(&["C", "Stack[First,B]", "A"]));
         assert!(store.most_recent().is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_preserves_stack_with_mendable_artwork_until_recovery() {
+        let root = std::env::temp_dir().join(format!("sumi-stack-mendable-{}-{}", std::process::id(), fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let stack_dir = root.join("stack-001");
+        let art_dir = stack_dir.join("art-001");
+        fs::create_dir_all(&art_dir).unwrap();
+        write_stack_name(&stack_dir, "Important Stack");
+        // Simulate a first-save crash: `artwork.json` missing, valid `artwork.1.tmp` present.
+        let tmp = art_dir.join("artwork.1.tmp");
+        fs::write(&tmp, r#"{"version":1,"name":"Unsaved Work","document":{"width":64,"height":64}}"#).unwrap();
+
+        // Calling list() must NOT delete the stack directory containing the unrecovered artwork.
+        let _ = store.list(None);
+        assert!(stack_dir.is_dir(), "stack with mendable artwork must not be deleted by list()");
+        assert!(tmp.is_file(), "staged artwork temp file must remain intact");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

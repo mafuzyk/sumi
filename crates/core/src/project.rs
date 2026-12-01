@@ -5,8 +5,7 @@
 //!   internal store, not for other apps).
 //! - `thumbnail.png`: the picture at up to [`THUMBNAIL_SIDE`] pixels, for the gallery.
 //!
-//! Files are written beside their final name and renamed into place, so an interrupted save
-//! leaves the previous version whole.
+//! A rollback journal keeps the previous files until the full artwork is written.
 
 use std::fs;
 use std::io::BufReader;
@@ -19,6 +18,8 @@ use sumi_engine::geom::Vec2;
 use sumi_engine::view::View;
 
 use crate::{CanvasError, CanvasSession};
+
+pub(crate) mod transaction;
 
 /// The gallery thumbnail's longest side, pixels.
 pub const THUMBNAIL_SIDE: u32 = 512;
@@ -473,6 +474,11 @@ fn write_or_keep_changed(
 }
 
 impl CanvasSession {
+    /// Whether no interactive stroke, transform, adjustment, text edit, or fill is currently active.
+    pub fn is_idle(&self) -> bool {
+        self.shared.lock().idle()
+    }
+
     /// [`CanvasSession::start_autosave`], looking `every` so long, and `again` after that when
     /// something was under way.
     pub(crate) fn keep_saved(self: Arc<Self>, dir: String, every: std::time::Duration, again: std::time::Duration) {
@@ -481,7 +487,9 @@ impl CanvasSession {
             saved.autosave = saved.autosave.wrapping_add(1);
             saved.autosave
         };
-        let mut kept = self.edits();
+        // Baseline against what was actually persisted (or 0 if never saved) so switching tabs
+        // never discards pending unsaved edits from autosave tracking.
+        let mut kept = self.edits_saved().unwrap_or(0);
         let session = Arc::downgrade(&self);
         let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
             let mut wait = every;
@@ -512,11 +520,11 @@ impl CanvasSession {
                 }
                 let mut failure = session.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
-                    Ok(true) => {
-                        kept = now;
+                    Ok(Some(saved_edits)) => {
+                        kept = saved_edits;
                         failure.1 = false;
                     }
-                    Ok(false) => wait = again,
+                    Ok(None) => wait = again,
                     Err(e) => {
                         log::error!("keeping the artwork saved: {e}");
                         if !failure.1 {
@@ -532,12 +540,12 @@ impl CanvasSession {
     }
 
     /// [`CanvasSession::save_if_idle`] with what the last saves wrote (its lock held).
-    fn save_if_idle_with(&self, saved: &mut Saved, dir: &str) -> Result<bool, CanvasError> {
+    fn save_if_idle_with(&self, saved: &mut Saved, dir: &str) -> Result<Option<u64>, CanvasError> {
         let (snapshot, edits) = {
             let mut guard = self.shared.lock_finished();
             let st = &mut *guard;
             if !st.idle() {
-                return Ok(false);
+                return Ok(None);
             }
             // a model saves its colour as the artwork's document
             let known = saved.known(Path::new(dir));
@@ -545,7 +553,7 @@ impl CanvasSession {
         };
         write_or_keep_changed(self, saved, Path::new(dir), snapshot)?;
         self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
-        Ok(true)
+        Ok(Some(edits))
     }
 }
 
@@ -581,19 +589,13 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     if gpu.as_ref().is_some_and(sumi_gpu::Gpu::is_lost) {
         return Err(file_error("reading the layers", "the graphics device was lost"));
     }
-    if saved.dir != dir {
-        saved.dir = dir.to_path_buf();
-        saved.layers.clear();
-        saved.sets.clear();
-        saved.reference_picture = None;
-        saved.layer_data.clear();
-    }
+    let same_dir = saved.dir == dir;
+    let mut staged_sets = if same_dir { saved.sets.clone() } else { std::collections::HashMap::new() };
     let (w, h) = (file.document.width(), file.document.height());
     fs::create_dir_all(dir.join("layers")).map_err(|e| file_error("making the folder", e))?;
-    // Everything new is written beside its place first and only then put in place, the document
-    // last: a save cut short while writing (the slow part) leaves the last one as it was. Written
-    // in place one by one, a save after a crop cut short left layers of the new size beside a
-    // document of the old, which the next open would drop.
+    let _lock = transaction::lock(dir).map_err(|e| file_error("locking the artwork", e))?;
+    transaction::restore(dir).map_err(|e| file_error("recovering the artwork", e))?;
+    // Prepare every new file before publishing, and keep the old layers until the document lands.
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let stage = |result: Result<PathBuf, CanvasError>, to: PathBuf, staged: &mut Vec<(PathBuf, PathBuf)>| {
         result.map(|tmp| staged.push((tmp, to)))
@@ -625,12 +627,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             )?;
         }
         if let Some(model) = model.as_ref() {
-            crate::scene3d::write_model(&mut saved.sets, dir, model)?;
+            crate::scene3d::stage_model(&mut staged_sets, dir, model, &mut staged)?;
         }
         // a model's thumbnail is the model as last shown
         let thumb = dir.join("thumbnail.png");
-        if let Some((pw, ph, rgba)) = model.and_then(|m| m.picture) {
-            let (tw, th, small) = thumbnail(&rgba, pw, ph, THUMBNAIL_SIDE);
+        if let Some((pw, ph, rgba)) = model.as_ref().and_then(|m| m.picture.as_ref()) {
+            let (tw, th, small) = thumbnail(rgba, *pw, *ph, THUMBNAIL_SIDE);
             stage(write_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, &mut staged)?;
         } else if let Some((tw, th, mut small)) =
             composite.map(|rgba| thumbnail(&rgba, w, h, THUMBNAIL_SIDE)).or(unshown)
@@ -645,7 +647,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // the Reference window's picture, unless the folder has it already
         let picture_path = dir.join(crate::reference_window::REFERENCE_PICTURE);
         if let Some(png) = reference_picture.as_deref()
-            && (saved.reference_picture != Some(pixels_hash(png)) || !picture_path.exists())
+            && (!same_dir || saved.reference_picture != Some(pixels_hash(png)) || !picture_path.exists())
         {
             let written = write_beside(&picture_path, |p| {
                 fs::write(p, png).map_err(|e| file_error("writing the reference picture", e))
@@ -655,7 +657,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // plugins' layers' data, each whole, unless its file there has it already
         for (id, data) in &layer_data {
             let path = layer_data_path(dir, *id);
-            if saved.layer_data.get(id) == Some(&pixels_hash(data)) && path.exists() {
+            if same_dir && saved.layer_data.get(id) == Some(&pixels_hash(data)) && path.exists() {
                 continue;
             }
             let written = write_beside(&path, |p| {
@@ -678,16 +680,22 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             &mut staged,
         )
     })();
-    // in place, in the order written (the document last), or, short of that, none of it
-    let placed = written.and_then(|()| {
-        staged.iter().try_for_each(|(tmp, to)| fs::rename(tmp, to).map_err(|e| file_error("saving", e)))
-    });
+    let placed = written.and_then(|()| transaction::commit(dir, &staged).map_err(|e| file_error("saving", e)));
     if let Err(e) = placed {
         for (tmp, _) in &staged {
             let _ = fs::remove_file(tmp);
         }
         return Err(e);
     }
+    if let Some(model) = model.as_ref() {
+        crate::scene3d::clean_model_layers(dir, model);
+    }
+    if !same_dir {
+        saved.dir = dir.to_path_buf();
+        saved.layers.clear();
+        saved.layer_data.clear();
+    }
+    saved.sets = staged_sets;
     for (id, hash, _) in &layers {
         saved.layers.insert(*id, *hash);
     }
@@ -792,6 +800,7 @@ impl CanvasSession {
     /// Opens an artwork saved with [`CanvasSession::save`].
     pub fn open(dir: String) -> Result<Arc<CanvasSession>, CanvasError> {
         let dir = PathBuf::from(dir);
+        let _lock = transaction::before_open(&dir).map_err(|e| file_error("recovering the artwork", e))?;
         let file = read_artwork_file(&dir)?;
         let mut doc = file.document.repaired();
         // plugins' layers' data, as it is (an empty file: none yet). One whose file is gone or can't
@@ -887,7 +896,7 @@ impl CanvasSession {
     /// would end (a stroke, a transform, an adjustment, text being edited...); false if it didn't.
     pub fn save_if_idle(&self, dir: String) -> Result<bool, CanvasError> {
         let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
-        self.save_if_idle_with(&mut saved, &dir)
+        self.save_if_idle_with(&mut saved, &dir).map(|s| s.is_some())
     }
 
     /// A number that changes whenever the artwork does (new steps, undo and redo, layer
@@ -1428,6 +1437,10 @@ pub(crate) fn write_beside(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    if let Err(e) = fs::OpenOptions::new().read(true).write(true).open(&tmp).and_then(|file| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(file_error("flushing saved data", e));
+    }
     Ok(tmp)
 }
 
@@ -1603,6 +1616,10 @@ fn decode_png_into(
     let mut reader = decoder.read_info().map_err(|e| file_error("opening a layer", e))?;
     let (color, depth) = reader.output_color_type();
     let (w, h, interlaced) = (reader.info().width, reader.info().height, reader.info().interlaced);
+    let max_edge = sumi_engine::document::MAX_CANVAS_EDGE;
+    if w == 0 || h == 0 || w > max_edge || h > max_edge {
+        return Err(file_error("opening a layer", format!("unsupported dimensions {w}×{h}")));
+    }
     let sized = w == width && h == height;
     if (!sized && !fit) || color != png::ColorType::Rgba || depth != png::BitDepth::Eight {
         return Err(file_error("opening a layer", format!("{w}×{h} {color:?}")));
@@ -1610,11 +1627,17 @@ fn decode_png_into(
     if !sized {
         log::warn!("a layer of {w}×{h} opened into {width}×{height}, from its top left");
     }
-    let line = width as usize * 4;
-    let mut buf = vec![0; line * height as usize];
+    let line = (width as usize).checked_mul(4).ok_or_else(|| file_error("opening a layer", "dimensions overflow"))?;
+    let total =
+        line.checked_mul(height as usize).ok_or_else(|| file_error("opening a layer", "dimensions overflow"))?;
+    let mut buf = vec![0; total];
     if interlaced {
         // not one of ours: whole or not at all
-        let mut whole = vec![0; w as usize * 4 * h as usize];
+        let src_row =
+            (w as usize).checked_mul(4).ok_or_else(|| file_error("opening a layer", "dimensions overflow"))?;
+        let src_total =
+            src_row.checked_mul(h as usize).ok_or_else(|| file_error("opening a layer", "dimensions overflow"))?;
+        let mut whole = vec![0; src_total];
         reader.next_frame(&mut whole).map_err(|e| file_error("opening a layer", e))?;
         for (row, from) in buf.chunks_mut(line).zip(whole.chunks(w as usize * 4)) {
             for (to, from) in row.iter_mut().zip(from) {
@@ -2234,7 +2257,7 @@ mod atomic_write_tests {
             expected.sort();
             assert_eq!(paths_in(&dir), expected);
         } else {
-            assert_eq!(paths_in(&dir), [target.clone()]);
+            assert_eq!(paths_in(&dir), std::slice::from_ref(&target));
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2248,7 +2271,7 @@ mod atomic_write_tests {
         let target = dir.join(&name);
         write_atomically(&target, |p| write_bytes(p, b"the artwork")).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"the artwork");
-        assert_eq!(paths_in(&dir), [target.clone()]);
+        assert_eq!(paths_in(&dir), std::slice::from_ref(&target));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2275,7 +2298,7 @@ mod atomic_write_tests {
             expected.sort();
             assert_eq!(paths_in(&dir), expected);
         } else {
-            assert_eq!(paths_in(&dir), [target.clone()]);
+            assert_eq!(paths_in(&dir), std::slice::from_ref(&target));
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2288,7 +2311,7 @@ mod atomic_write_tests {
         fs::write(target.join("in the way").join("kept"), b"kept").unwrap();
         assert!(write_atomically(&target, |p| write_bytes(p, b"the artwork")).is_err());
         assert_eq!(fs::read(target.join("in the way").join("kept")).unwrap(), b"kept");
-        assert_eq!(paths_in(&dir), [target.clone()]);
+        assert_eq!(paths_in(&dir), std::slice::from_ref(&target));
         let _ = fs::remove_dir_all(&dir);
     }
 }

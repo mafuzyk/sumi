@@ -26,7 +26,7 @@ use sumi_gpu::{
     wgpu,
 };
 
-use crate::project::{THUMBNAIL_SIDE, file_error, pixels_hash, read_png, write_atomically, write_png};
+use crate::project::{THUMBNAIL_SIDE, file_error, pixels_hash, read_png, write_atomically, write_beside, write_png};
 use crate::{CanvasError, CanvasSession, PenSample, PointerKind, State, ToolKind};
 
 /// How far a one-finger drag turns the model: this many radians across the window's shorter
@@ -593,7 +593,7 @@ const MOST_JOINT_STEPS: usize = 512;
 
 /// The latest stroke of `part` that painted `channel` with canvas step `step`. Step numbers are
 /// reused after undo and redo, so an older stroke can carry the same number: the newest wins.
-fn latest_joint<'a>(steps: &'a [JointStep], part: usize, channel: usize, step: u64) -> Option<&'a JointStep> {
+fn latest_joint(steps: &[JointStep], part: usize, channel: usize, step: u64) -> Option<&JointStep> {
     steps.iter().rev().find(|j| j.part == part && j.steps.get(channel) == Some(&Some(step)))
 }
 
@@ -2560,18 +2560,25 @@ impl State {
     }
 }
 
-/// Writes a model's files into its artwork folder `dir`: the model (once), and the waiting texture
-/// sets' layers that changed since the last save there.
-pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapshot) -> Result<(), CanvasError> {
+/// Stages the model and edited texture sets with the artwork that refers to them.
+pub(crate) fn stage_model(
+    saved: &mut SavedSets,
+    dir: &Path,
+    model: &ModelSnapshot,
+    staged: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), CanvasError> {
     let file = dir.join(format!("model.{}", model.source.extension));
     if !file.exists() {
-        write_atomically(&file, |p| fs::write(p, &model.source.bytes).map_err(|e| file_error("saving the model", e)))?;
+        let tmp =
+            write_beside(&file, |p| fs::write(p, &model.source.bytes).map_err(|e| file_error("saving the model", e)))?;
+        staged.push((tmp, file));
     }
     let mtl = dir.join("model.mtl");
     if let Some(text) = model.source.mtl.as_ref()
         && !mtl.exists()
     {
-        write_atomically(&mtl, |p| fs::write(p, text).map_err(|e| file_error("saving the model", e)))?;
+        let tmp = write_beside(&mtl, |p| fs::write(p, text).map_err(|e| file_error("saving the model", e)))?;
+        staged.push((tmp, mtl));
     }
     let side = model.saved.texture_size;
     // the maps, written once: they don't change
@@ -2579,16 +2586,12 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
         let path = dir.join("maps").join(format!("{part}-{name}.png"));
         if !path.exists() {
             fs::create_dir_all(dir.join("maps")).map_err(|e| file_error("making the folder", e))?;
-            write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
+            let tmp = write_beside(&path, |p| write_png(p, side, side, rgba, &[]))?;
+            staged.push((tmp, path));
         }
     }
-    let colour = model.layers.iter().map(|(part, pixels)| (*part, 0, pixels));
-    let channels = model.channel_layers.iter().map(|(part, k, pixels)| (*part, *k, pixels));
-    for (part, channel, pixels) in colour.chain(channels) {
-        let mut folder = dir.join("sets").join(part.to_string());
-        if channel > 0 {
-            folder = folder.join(format!("c{channel}"));
-        }
+    for (part, channel, pixels) in model_layers(model) {
+        let folder = model_layers_dir(dir, part, channel);
         fs::create_dir_all(&folder).map_err(|e| file_error("making the folder", e))?;
         for (id, rgba) in pixels {
             let hash = pixels_hash(rgba);
@@ -2596,10 +2599,32 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
             if saved.get(&(part, channel, *id)) == Some(&hash) && path.exists() {
                 continue;
             }
-            write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
+            let tmp = write_beside(&path, |p| write_png(p, side, side, rgba, &[]))?;
+            staged.push((tmp, path));
             saved.insert((part, channel, *id), hash);
         }
-        // layer files the set no longer has
+    }
+    saved.retain(|(part, channel, id), _| {
+        model_layers(model).any(|(p, c, pixels)| p == *part && c == *channel && pixels.iter().any(|(i, _)| i == id))
+    });
+    Ok(())
+}
+
+fn model_layers(model: &ModelSnapshot) -> impl Iterator<Item = (usize, usize, &Pixels)> {
+    let colour = model.layers.iter().map(|(part, pixels)| (*part, 0, pixels));
+    let channels = model.channel_layers.iter().map(|(part, channel, pixels)| (*part, *channel, pixels));
+    colour.chain(channels)
+}
+
+fn model_layers_dir(dir: &Path, part: usize, channel: usize) -> PathBuf {
+    let folder = dir.join("sets").join(part.to_string());
+    if channel == 0 { folder } else { folder.join(format!("c{channel}")) }
+}
+
+/// Cleans obsolete textures after the artwork that no longer refers to them is committed.
+pub(crate) fn clean_model_layers(dir: &Path, model: &ModelSnapshot) {
+    for (part, channel, pixels) in model_layers(model) {
+        let folder = model_layers_dir(dir, part, channel);
         if let Ok(entries) = fs::read_dir(&folder) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -2609,15 +2634,6 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
             }
         }
     }
-    saved.retain(|(part, channel, id), _| {
-        let has = |px: &Pixels| px.iter().any(|(i, _)| i == id);
-        if *channel == 0 {
-            model.layers.iter().any(|(p, px)| p == part && has(px))
-        } else {
-            model.channel_layers.iter().any(|(p, k, px)| p == part && k == channel && has(px))
-        }
-    });
-    Ok(())
 }
 
 /// The names of a part's normal and occlusion maps' files in the artwork's `maps` folder
