@@ -1950,23 +1950,31 @@ pub enum ClipOutcome {
 /// Makes the `.clip` or `.kra` document at `path` an artwork named `name` in the folder `dir`: its
 /// layers, groups and masks, in a native copy. The original file is only read.
 pub fn import_clip(path: String, dir: String, name: String) -> ClipOutcome {
-    let imported = match sumi_clip::import(Path::new(&path)) {
-        Ok(imported) => imported,
-        Err(sumi_clip::ImportError::TooLarge { most, .. }) => return ClipOutcome::TooLarge { most },
-        Err(sumi_clip::ImportError::TooManyLayers { most, .. }) => {
-            return ClipOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
+    #[cfg(feature = "clip-import")]
+    {
+        let imported = match sumi_clip::import(Path::new(&path)) {
+            Ok(imported) => imported,
+            Err(sumi_clip::ImportError::TooLarge { most, .. }) => return ClipOutcome::TooLarge { most },
+            Err(sumi_clip::ImportError::TooManyLayers { most, .. }) => {
+                return ClipOutcome::TooManyLayers { most: u32::try_from(most).unwrap_or(u32::MAX) };
+            }
+            Err(sumi_clip::ImportError::Unsupported(why)) => return ClipOutcome::Unsupported(why),
+            Err(e) => return ClipOutcome::Unreadable(e.to_string()),
+        };
+        let name = if name.trim().is_empty() { imported.name } else { name };
+        let warnings = imported.warnings.iter().map(sumi_clip::ImportWarning::message).collect();
+        let session = CanvasSession::with_document(imported.document, name, imported.pixels);
+        if let Err(e) = session.save(dir) {
+            log::error!("saving an imported .clip/.kra: {e}");
+            return ClipOutcome::FailedToSave(e.to_string());
         }
-        Err(sumi_clip::ImportError::Unsupported(why)) => return ClipOutcome::Unsupported(why),
-        Err(e) => return ClipOutcome::Unreadable(e.to_string()),
-    };
-    let name = if name.trim().is_empty() { imported.name } else { name };
-    let warnings = imported.warnings.iter().map(sumi_clip::ImportWarning::message).collect();
-    let session = CanvasSession::with_document(imported.document, name, imported.pixels);
-    if let Err(e) = session.save(dir) {
-        log::error!("saving an imported .clip/.kra: {e}");
-        return ClipOutcome::FailedToSave(e.to_string());
+        ClipOutcome::Imported { warnings }
     }
-    ClipOutcome::Imported { warnings }
+    #[cfg(not(feature = "clip-import"))]
+    {
+        let _ = (path, dir, name);
+        ClipOutcome::Unsupported("CLIP/Krita import is disabled in this build".to_owned())
+    }
 }
 
 /// The picture scaled down (box filter) to fit `side`, straight alpha, for viewing elsewhere.

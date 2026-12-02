@@ -28,15 +28,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin, aarch64-linux-android
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       # `--all` also formats the vendored clip-core path dependency, which must stay byte-identical to upstream.
-      - run: cargo fmt --check -p sumi-engine -p sumi-gpu -p sumi-core -p sumi-clip -p sumi-desktop
+      - run: cargo fmt --check -p sumi-engine -p sumi-gpu -p sumi-core -p sumi-clip -p sumi-android -p sumi-desktop
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # the code only macOS builds (the Mac's pen, Finder, video, PDF and fonts), checked without
       # linking: no Mac needed
       - name: Clippy for macOS
         run: cargo clippy --target aarch64-apple-darwin -p sumi-desktop -- -D warnings
+      # Experimental Android ARM64 foundation check (shared engine, wgpu Vulkan+GLES, core & android bridge)
+      - name: Check experimental Android ARM64 target
+        run: cargo check --target aarch64-linux-android -p sumi-engine -p sumi-gpu -p sumi-android
       # the GPU tests skip themselves: the runner has no GPU
       - run: cargo test --workspace

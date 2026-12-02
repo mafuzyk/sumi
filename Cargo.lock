@@ -3634,6 +3634,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-android"
+version = "0.1.3"
+dependencies = [
+ "log",
+ "sumi-core",
+ "sumi-engine",
+ "sumi-gpu",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sumi-clip"
 version = "0.1.3"
 dependencies = [

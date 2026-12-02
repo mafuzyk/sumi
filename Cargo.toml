@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/gpu", "crates/core", "crates/sumi-clip", "desktop"]
-default-members = ["crates/engine", "crates/gpu", "crates/core", "crates/sumi-clip", "desktop"]
+members = ["crates/engine", "crates/gpu", "crates/core", "crates/sumi-clip", "crates/android", "desktop"]
+default-members = ["crates/engine", "crates/gpu", "crates/core", "crates/sumi-clip", "crates/android", "desktop"]
 # A path dependency that is its own workspace root, kept out of `--workspace`: its tests need
 # `samples/` and sibling crates that are not in this repository.
 exclude = ["crates/clip-core"]

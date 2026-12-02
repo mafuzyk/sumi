@@ -160,7 +160,7 @@ impl Gpu {
             vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]
         } else if cfg!(windows) {
             vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::GL]
-        } else if cfg!(target_os = "linux") {
+        } else if cfg!(any(target_os = "linux", target_os = "android")) {
             vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
         } else {
             vec![wgpu::Backends::PRIMARY]

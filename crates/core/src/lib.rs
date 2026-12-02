@@ -19,6 +19,7 @@ mod colour;
 mod colour_blob;
 mod colour_drag;
 mod colour_models;
+#[cfg(feature = "clip-import")]
 mod comic;
 mod crop;
 mod crop_edit;
@@ -43,6 +44,7 @@ mod modes;
 mod palettes;
 mod pick;
 mod pickers;
+mod platform;
 mod plugin_artwork;
 mod plugin_canvas;
 mod plugin_commands;
@@ -123,6 +125,7 @@ pub use colour_models::{
     colour_model_square_side, colour_model_tracks, colour_models, oklab_of, oklab_of_hsv, oklab_slid, oklab_to_rgb,
     oklab_tracks, oklab_value_slid, oklab_value_tracks,
 };
+#[cfg(feature = "clip-import")]
 pub use comic::{ComicBalloonShape, ComicBalloonSpec, ComicFrameSpec, ComicScreentoneSpec};
 pub use crop_edit::CropShown;
 pub use device::keep_device;
@@ -149,6 +152,10 @@ pub use pick::Pick;
 pub use pickers::{
     disc_picture, disc_to_square, disc_to_square_point, harmony_wheel, p3_hsv_of, p3_hsv_to_rgb, rgb_to_p3_hsv,
     square_to_disc, square_to_disc_point, triangle_picture, triangle_point, triangle_sv,
+};
+pub use platform::{
+    LifecycleAction, LifecycleEvent, MediaBackend, MemoryPressure, MobileMemoryPolicy, PlatformCapabilities,
+    PlatformKind, StorageMode, ThermalState, ViewSnapshot,
 };
 pub use plugin_canvas::{BadgeLine, PluginBadge, PluginCanvas, PluginExport, PluginKind};
 pub use plugin_file::read_plugin_file;
@@ -206,7 +213,7 @@ pub use timelapse::{
 };
 pub use touch::{
     COMPANION_ZOOM_DISTANCE, CompanionMode, Fill, GestureAction, HoverCursor, LassoAction, PenHover, PenPreferred,
-    SelectKind, SelectTouch, SqueezePhase, TouchCommand, TouchSettings, TransformTouch,
+    SelectKind, SelectTouch, SqueezePhase, TouchCommand, TouchMove, TouchSettings, TransformTouch,
 };
 pub use transform::{
     GuideSettings, Interpolation, ScreenBox, TransformAction, TransformBox, TransformHandle, TransformKind, handle_at,

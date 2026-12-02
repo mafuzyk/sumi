@@ -132,24 +132,31 @@ impl Palettes {
             self.change(|list, _| list.push(p));
             return true;
         }
-        let Ok(imported) = sumi_clip::import_palettes_bytes(&bytes, file_name.as_deref()) else {
-            return false;
-        };
-        if imported.is_empty() {
-            return false;
-        }
-        self.change(|list, _| {
-            for set in imported {
-                let chunks: Vec<&[u32]> = set.colors.chunks(palette::SLOTS).collect();
-                let total = chunks.len();
-                for (idx, chunk) in chunks.into_iter().enumerate() {
-                    let name =
-                        if total == 1 { set.name.clone() } else { format!("{} ({}/{})", set.name, idx + 1, total) };
-                    list.push(Palette::new(name, chunk.iter().copied().map(Some)));
-                }
+        #[cfg(feature = "clip-import")]
+        {
+            let Ok(imported) = sumi_clip::import_palettes_bytes(&bytes, file_name.as_deref()) else {
+                return false;
+            };
+            if imported.is_empty() {
+                return false;
             }
-        });
-        true
+            self.change(|list, _| {
+                for set in imported {
+                    let chunks: Vec<&[u32]> = set.colors.chunks(palette::SLOTS).collect();
+                    let total = chunks.len();
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        let name =
+                            if total == 1 { set.name.clone() } else { format!("{} ({}/{})", set.name, idx + 1, total) };
+                        list.push(Palette::new(name, chunk.iter().copied().map(Some)));
+                    }
+                }
+            });
+            true
+        }
+        #[cfg(not(feature = "clip-import"))]
+        {
+            false
+        }
     }
 
     /// Palette `index` as a swatches file, to share.

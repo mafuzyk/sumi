@@ -1,0 +1,28 @@
+[package]
+name = "sumi-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Experimental Android ARM64 runtime bridge for Sumi: shared core, wgpu lifecycle, memory policy, and touch/stylus gesture translation"
+
+[lib]
+name = "sumi_android"
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enable when building with Android NDK C toolchain (aarch64-linux-android-clang) to include
+# .clip / .kra import (bundled sqlite3 + lcms2).
+clip-import = ["sumi-core/clip-import"]
+
+[dependencies]
+sumi-core = { path = "../core", default-features = false }
+sumi-engine = { workspace = true }
+sumi-gpu = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }

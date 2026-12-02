@@ -26,6 +26,10 @@ wgpu = { workspace = true, features = ["gles"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { workspace = true, features = ["gles"] }
 
+# OpenGL ES 3.x fallback on Android devices where Vulkan is broken or unavailable
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { workspace = true, features = ["gles"] }
+
 # Metal on macOS
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }

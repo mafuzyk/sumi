@@ -14,12 +14,18 @@ crate-type = ["lib"]
 [lints]
 workspace = true
 
+[features]
+default = ["clip-import"]
+# CLIP STUDIO PAINT (.clip) and Krita (.kra) import + comic raster helpers (requires C toolchain
+# for bundled sqlite3 & lcms2 when cross-compiling to Android).
+clip-import = ["dep:sumi-clip"]
+
 [dependencies]
 # a plugin's own artwork's draw list, drawn smooth on the CPU
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 sumi-engine = { workspace = true }
 sumi-gpu = { workspace = true }
-sumi-clip = { path = "../sumi-clip" }
+sumi-clip = { path = "../sumi-clip", optional = true }
 log = { workspace = true }
 thiserror = { workspace = true }
 # waits for the GPU to say whether the window's surface took its configuration
