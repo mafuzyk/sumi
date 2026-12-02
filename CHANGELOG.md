@@ -12,14 +12,15 @@ This development cycle combines the internal 0.1.4–0.1.6 milestones with the 0
 
 ### Changed
 
-- Paint, Smudge and Erase live in the main toolbar; additional drawing tools use the Tool Rail or the compact More tools menu. Bucket Fill controls sit below document tabs, with brush controls out of the way while filling.
-- The Studio Dock remembers its tab, size and collapse state. The compact colour picker shows recent colours; brush size and opacity can be entered numerically.
+- When the vertical Tool Rail is shown, Paint, Smudge and Erase live exclusively in the rail alongside Geometric Shapes (`SHAPE_SQUARE` icon), fills, and canvas utilities — removing duplicate top-bar buttons, redundant `Magic Wand`, and redundant `Comic` slots (on narrow windows without the rail, Paint, Smudge, and Erase remain in the top bar while extra tools move to the compact More tools menu). Bucket Fill controls sit below document tabs, with brush controls out of the way while filling.
+- The Studio Dock remembers its tab, size and collapse state, and activating Brushes while docked switches to the dock's Brushes tab instead of opening a duplicate Brush Library popover. The compact colour picker shows recent colours; brush size and opacity can be entered numerically with clear track spacing.
 
 ### Fixed
 
 - Hardened artwork and recovery saves against interruption, and prevented saving an inactive tab to another document's path.
 - Improved cancellation and cleanup for time-lapse export and added coverage for Linux PDF import.
 - Fixed compositor caching, clipping merges, and GPU surface recovery. Hardened document parsing, import and codec limits.
+- Bounded Adjustment, Layer Opacity, Selection threshold, and Geometric Shape context bars strictly inside `canvas_rect` so they never overlap the Tool Rail or Studio Dock, and cleared the floating `SideBar` below active adjustment bars in compact windows.
 
 ## [0.1.3] - 2026-11-29
 
