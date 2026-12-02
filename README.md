@@ -27,7 +27,7 @@
 </div>
 
 > [!NOTE]
-> **`0.1.3` is the current desktop alpha** for Linux and Windows ([`CHANGELOG.md`](CHANGELOG.md)). macOS has source support without published packages yet. Artwork files saved before the Sumi rename (`.procraft`) continue to open via [`crates/core/src/legacy.rs`](crates/core/src/legacy.rs).
+> **`0.1.3` is the latest published desktop alpha** for Linux and Windows. This source tree is preparing **`0.1.7`** ([changelog](CHANGELOG.md)). macOS has source support without published packages. Artwork files saved before the Sumi rename (`.procraft`) continue to open.
 
 ---
 
@@ -47,7 +47,7 @@ Prebuilt installers and portable archives are published on [Releases](https://gi
 - **Windows (`x64` & `arm64`):** `.msi` installer and portable `.zip`
 
 <details>
-<summary>Runtime dependencies, building from source, packaging scripts &amp; 0.1.3 highlights</summary>
+<summary>Runtime dependencies, building from source and packaging scripts</summary>
 
 ### System media & audio tools
 
@@ -60,9 +60,9 @@ Prebuilt installers and portable archives are published on [Releases](https://gi
 Requires Rust >= 1.95 (`edition = 2024`). CLIP STUDIO PAINT / Krita support (`crates/clip-core`) is vendored directly in the tree, so a fresh clone builds without extra checkouts:
 
 ```sh
-cargo build --release -p sumi-desktop   # target/release/sumi
+cargo build --release --locked -p sumi-desktop   # target/release/sumi
 cargo run --release -p sumi-desktop
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
 ### Packaging scripts
@@ -71,10 +71,14 @@ cargo test --workspace
 - **Linux:** `packaging/linux/package.sh` (`nfpm` for `.deb`, `appimagetool` for `.AppImage`)
 - **AUR:** [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)
 
-### What improved in `v0.1.3`
+### Headless verification
 
-- Inkstone/Washi mineral themes, Tool Rail, docked HSV triangle + Brushes + Comic/Manga tools, multi-document tabs, and automatic crash recovery.
-- ibisPaint-style Lasso Fill, Brush Creator with procedural tips and `sumi-brush:v1:` recipes, and CSP/ibis Bucket Fill (`Gap`, `Expand`, `Src`), plus non-blocking export & multi-tab fixes.
+```sh
+cargo test --locked -p sumi-desktop workspace_compact_tools
+cargo test --locked -p sumi-desktop workspace_headless_capture -- --ignored
+```
+
+The capture test renders the editor and a legacy `.sumi` artwork into a wgpu texture without opening a window. It requires a headless GPU adapter; set `SUMI_WORKSPACE_CAPTURES` to an output directory to save PNGs. See the [desktop validation notes](docs/VALIDATION-0.1.7.md) and the [Android foundation ADR](docs/ADR-0.1.7-android.md).
 
 </details>
 
@@ -172,7 +176,7 @@ The workspace enforces `#![deny(unsafe_code)]` (`unsafe_code = "deny"`) alongsid
 
 ## Documentation
 
-- [`CHANGELOG.md`](CHANGELOG.md) — desktop release notes (`0.1.0` – `0.1.3`)
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes and the current development milestone
 - [`docs/plugins.md`](docs/plugins.md) — `.sumi-plugin` specification, filter hooks, and examples in [`plugins/`](plugins/)
 - [`docs/icons/STYLE_GUIDE.md`](docs/icons/STYLE_GUIDE.md) — icon grid and stroke rules
 - [`ATTRIBUTION.md`](ATTRIBUTION.md) — asset authors, test fixtures, and upstream credits

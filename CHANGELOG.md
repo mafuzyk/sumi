@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.7] - Unreleased
+
+This development cycle combines the internal 0.1.4–0.1.6 milestones with the 0.1.7 desktop workspace and the experimental Android foundation.
+
+### Added
+
+- Advanced drawing rulers, a dedicated geometric shape tool, Surrounding Fill and Erase, global colour selection and a Blur Brush.
+- Editable adjustment layers in `.sumi` documents, with masks, clipping and group scope. New filters include Levels, Brightness/Contrast, Grayscale, Mosaic, Drop Shadow with Outer Glow, and manga focus/speed lines.
+- An experimental Android ARM64 Rust runtime for the shared canvas, gestures, stylus input, memory policy and recovery. Device and native surface validation are still pending.
+
+### Changed
+
+- Paint, Smudge and Erase live in the main toolbar; additional drawing tools use the Tool Rail or the compact More tools menu. Bucket Fill controls sit below document tabs, with brush controls out of the way while filling.
+- The Studio Dock remembers its tab, size and collapse state. The compact colour picker shows recent colours; brush size and opacity can be entered numerically.
+
+### Fixed
+
+- Hardened artwork and recovery saves against interruption, and prevented saving an inactive tab to another document's path.
+- Improved cancellation and cleanup for time-lapse export and added coverage for Linux PDF import.
+- Fixed compositor caching, clipping merges, and GPU surface recovery. Hardened document parsing, import and codec limits.
+
 ## [0.1.3] - 2026-11-29
 
 ### Added

@@ -69,7 +69,7 @@ Legenda de decisão:
 | Varinha Mágica (Flood conectado) | Seleção por cor conectada com tolerância e referência | `CanvasSession::select_by_colour` (`ColourFlood`) | nativo | `an_automatic_selection_reads_the_reference_layer_as_colordrop_does` | Alta | Nenhuma | manter |
 | **Seleção Global por Intervalo de Cor** (não-contígua) | Seleciona todos os pixels da camada/referência dentro da tolerância em todo o canvas, sem exigir conectividade | `ColourFlood::mask_global`, `CanvasSession::select_by_colour_mode`, `set_touch_colour_contiguous`, toggle `Contiguous`/`All Colors` em `desktop/src/selection.rs` | nativo (0.1.5) | `engine::selection::tests::colour_flood_global_selects_disconnected_matching_islands`, `core::pour::tests::surrounding_fill_erase_and_global_color_range_work_end_to_end` | Alta | `engine/selection.rs`, `core/selection.rs`, `desktop/selection.rs` | **implementado (0.1.5)** |
 | Inverter, Expandir/Contrair, Feather, Limpar, Salvar/Carregar Seleção | Operações de refino de máscara de seleção com undo | `select_invert`, `select_expand_contract`, `select_feather`, `save_selection` | nativo | `expanding_and_contracting_a_selection_is_one_undo_step_each` | Alta | Nenhuma | manter |
-| Camada de Seleção (pintar/apagar seleção com pincel) | Pintar/editar máscara de seleção diretamente | — | ausente | Verificado em `selection.rs` | Média-Alta | Compositor 0.1.6 | avaliar e projetar em conjunto com **0.1.6** sem duplicar semântica de máscara |
+| Camada de Seleção (pintar/apagar seleção com pincel) | Pintar/editar máscara de seleção diretamente | Máscaras de camada e seleção salva são mecanismos distintos | ausente | `crates/core/src/selection.rs` | Média-Alta | Semântica de seleção e máscaras | Adiada; uma máscara de camada afeta a composição, não a região de edição |
 
 ---
 
@@ -94,9 +94,9 @@ Legenda de decisão:
 | Item (ibisPaint) | Comportamento esperado | Arquivo / API no Sumi | Disponibilidade | Evidência / Teste | Relevância | Dependências | Decisão |
 |---|---|---|---|---|---|---|---|
 | Camadas, Grupos, Máscaras, Clipping, Alpha Lock, 29 Blend Modes | Árvore de camadas completa com modos Glow | `crates/engine/src/document.rs`, `crates/gpu/src/canvas.rs` | nativo | `gpu/tests/layers.rs` (33/33) | Crítica | Nenhuma | manter + auditar na 0.1.6 |
-| Camadas de Ajuste não-destrutivas | Ajustes persistentes editáveis com máscara/clipping/escopo | — (apenas ajustes destrutivos ao confirmar) | ausente | Verificado em `document.rs` e `adjust.rs` | Crítica | Compositor + `.sumi` | **implementar (0.1.6)** |
+| Camadas de Ajuste não-destrutivas | Ajustes persistentes editáveis com máscara/clipping/escopo | `LayerType::Adjustment`, `CanvasSession::set_layer_adjustment` | nativo (0.1.6) | [Auditoria e testes do compositor](AUDIT-0.1.6-COMPOSITOR-FILTERS.md) | Crítica | Compositor + `.sumi` | manter |
 | Filtros existentes (HSB, Color Balance, Curves, Gradient Map, Gaussian/Motion/Perspective Blur, Noise, Sharpen, Bloom, Glitch, Halftone, Chromatic Aberration + plugins `outline`, `extract-lines`, `posterise`, `paper-texture`) | Ajustes em GPU com preview e cancelamento | `crates/core/src/adjust.rs`, `plugin_filter.rs`, `plugins/` | nativo + plugin | `adjust`, `plugin_filter` tests | Alta | Contrato unificado 0.1.6 | manter + unificar na 0.1.6 |
-| Filtros ausentes de alto valor (Levels, Brightness/Contrast, Grayscale, Drop Shadow/Glow, Mosaic, Speed/Focus lines) | Filtros de acabamento e mangá | — | ausente | Verificado em `adjust_menu.rs` | Alta | Contrato de filtros 0.1.6 | **implementar (0.1.6)** |
+| Levels, Brightness/Contrast, Grayscale, Drop Shadow/Outer Glow, Mosaic e Focus Lines | Filtros de acabamento e linhas de foco/velocidade para mangá | `crates/core/src/adjust_menu.rs`, contrato compartilhado de filtros | nativo (0.1.6) | [Catálogo e testes](AUDIT-0.1.6-COMPOSITOR-FILTERS.md) | Alta | Contrato de filtros 0.1.6 | manter |
 
 ---
 

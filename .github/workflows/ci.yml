@@ -16,6 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.99.0"
+  # GPU tests share one adapter, including when Linux uses a software driver.
+  RUST_TEST_THREADS: "1"
 
 jobs:
   rust:
@@ -31,15 +33,33 @@ jobs:
           targets: aarch64-apple-darwin, aarch64-linux-android
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # `--all` also formats the vendored clip-core path dependency, which must stay byte-identical to upstream.
+      - name: Install headless test dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev mesa-vulkan-drivers ffmpeg poppler-utils
+      # Format workspace crates; clip-core is vendored separately.
       - run: cargo fmt --check -p sumi-engine -p sumi-gpu -p sumi-core -p sumi-clip -p sumi-android -p sumi-desktop
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # the code only macOS builds (the Mac's pen, Finder, video, PDF and fonts), checked without
       # linking: no Mac needed
       - name: Clippy for macOS
-        run: cargo clippy --target aarch64-apple-darwin -p sumi-desktop -- -D warnings
+        run: cargo clippy --locked --target aarch64-apple-darwin -p sumi-desktop -- -D warnings
       # Experimental Android ARM64 foundation check (shared engine, wgpu Vulkan+GLES, core & android bridge)
       - name: Check experimental Android ARM64 target
-        run: cargo check --target aarch64-linux-android -p sumi-engine -p sumi-gpu -p sumi-android
-      # the GPU tests skip themselves: the runner has no GPU
-      - run: cargo test --workspace
+        run: cargo check --locked --target aarch64-linux-android -p sumi-engine -p sumi-gpu -p sumi-android
+      - run: cargo test --locked --workspace
+      - name: Render desktop workspace offscreen
+        run: cargo test --locked -p sumi-desktop workspace_headless_capture -- --ignored
+      - run: python3 packaging/linux/test_packaging.py
+
+  windows:
+    name: Windows workspace
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace

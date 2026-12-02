@@ -19,9 +19,10 @@ https://github.com/mafuzyk/sumi/releases. Each build downloads
 
 ## Maintainer steps at each release
 
-1. Bump `pkgver` in `PKGBUILD` to the new version (without the leading `v`) and reset `pkgrel=1`.
-2. Regenerate the metadata from this directory: `makepkg --printsrcinfo > .SRCINFO`.
-3. Commit `PKGBUILD` and `.SRCINFO`, then push to the AUR package repository.
+1. Once the corresponding GitHub release is public, bump `pkgver` in `PKGBUILD` (without the leading `v`) and reset `pkgrel=1`.
+2. Pin the new Linux tarball's SHA-256 from `SHA256SUMS.txt` in `sha256sums` and verify it with `makepkg --verifysource`.
+3. Regenerate the metadata from this directory: `makepkg --printsrcinfo > .SRCINFO`.
+4. Commit `PKGBUILD` and `.SRCINFO`, then push to the AUR package repository.
 
 Optional dependencies mirror the `.deb` package's recommends (see `packaging/linux/nfpm.yaml`):
 ffmpeg, poppler, xdg-desktop-portal and a sound playback tool. Sumi calls `pw-play`/`pw-cat`,
