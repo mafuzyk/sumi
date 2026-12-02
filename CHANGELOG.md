@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.7] - Unreleased
+## [0.1.7] - 2026-12-02
 
 This development cycle combines the internal 0.1.4–0.1.6 milestones with the 0.1.7 desktop workspace and the experimental Android foundation.
 

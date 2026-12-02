@@ -27,7 +27,7 @@
 </div>
 
 > [!NOTE]
-> **`0.1.3` is the latest published desktop alpha** for Linux and Windows. This source tree is preparing **`0.1.7`** ([changelog](CHANGELOG.md)). macOS has source support without published packages. Artwork files saved before the Sumi rename (`.procraft`) continue to open.
+> **`0.1.7` is the latest desktop alpha** for Linux and Windows ([changelog](CHANGELOG.md)). macOS has source support without published packages. Artwork files saved before the Sumi rename (`.procraft`) continue to open.
 
 ---
 
