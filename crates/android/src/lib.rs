@@ -1,12 +1,11 @@
 //! Experimental Android ARM64 foundation runtime for Sumi (`0.1.7` Track A).
 //!
-//! Bridges Android `Activity` lifecycle callbacks, `SurfaceHolder` / `ANativeWindow` surface
-//! events, `ComponentCallbacks2` memory trims, and `MotionEvent` multi-touch/stylus streams into
-//! the shared `sumi-core` session (`CanvasSession`, `touch.rs`, `View::gesture`, `platform.rs`)
-//! without duplicating canvas math, gesture state machines, or rendering code.
+//! Accepts lifecycle events and pointer samples forwarded by a host and routes them to the
+//! shared `sumi-core` session. Native Android event collection and surface presentation are
+//! responsibilities of the host.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use sumi_core::{
     CanvasError, CanvasSession, LifecycleAction, LifecycleEvent, MobileMemoryPolicy, PenSample, PlatformCapabilities,
@@ -93,9 +92,13 @@ pub enum AndroidRuntimeError {
     Io(#[from] std::io::Error),
 }
 
-/// Default palm-contact diameter threshold in density-independent points (dp): a lone finger touch
-/// wider than this while not in a multi-finger gesture is treated as a resting palm.
+/// Finger contacts at least this wide (in dp) are treated as a resting palm.
 const PALM_MAJOR_DP: f32 = 42.0;
+
+struct RecoveryWorker {
+    request: mpsc::SyncSender<()>,
+    results: mpsc::Receiver<Result<bool, AndroidRuntimeError>>,
+}
 
 /// Stateful experimental Android runtime wrapping a shared [`CanvasSession`].
 pub struct AndroidRuntime {
@@ -103,6 +106,8 @@ pub struct AndroidRuntime {
     capabilities: PlatformCapabilities,
     memory_policy: MobileMemoryPolicy,
     recovery_dir: PathBuf,
+    recovery: Option<RecoveryWorker>,
+    recovery_error: Option<AndroidRuntimeError>,
     surface_ready: bool,
     viewport_px: (u32, u32),
     display_scale: f32,
@@ -149,6 +154,8 @@ impl AndroidRuntime {
             capabilities: PlatformCapabilities::android_default(),
             memory_policy,
             recovery_dir,
+            recovery: None,
+            recovery_error: None,
             surface_ready: false,
             viewport_px: (1080, 2400),
             display_scale: scale,
@@ -191,9 +198,9 @@ impl AndroidRuntime {
     }
 
     /// Handles an Android lifecycle callback (`onResume`, `onPause`, `surfaceDestroyed`,
-    /// `surfaceChanged`, `onTrimMemory`, thermal listener, orientation change) and persists an
-    /// emergency recovery snapshot when required.
-    pub fn handle_lifecycle(&mut self, event: LifecycleEvent) -> Result<LifecycleAction, AndroidRuntimeError> {
+    /// `surfaceChanged`, `onTrimMemory`, thermal listener, orientation change). The host can act on
+    /// surface changes immediately; recovery writes run separately and report via [`Self::poll_recovery`].
+    pub fn handle_lifecycle(&mut self, event: LifecycleEvent) -> LifecycleAction {
         match event {
             LifecycleEvent::SurfaceLost => self.surface_ready = false,
             LifecycleEvent::SurfaceRecreated { width, height } => {
@@ -209,10 +216,44 @@ impl AndroidRuntime {
             _ => {}
         }
         let action = self.session.on_lifecycle_event(event, &mut self.memory_policy);
-        if action.needs_recovery_snapshot {
-            self.save_recovery()?;
+        if action.needs_recovery_snapshot
+            && let Err(error) = self.queue_recovery()
+        {
+            self.recovery_error = Some(error);
         }
-        Ok(action)
+        action
+    }
+
+    fn queue_recovery(&mut self) -> Result<(), AndroidRuntimeError> {
+        if let Some(worker) = &self.recovery {
+            match worker.request.try_send(()) {
+                // A queued request will capture the latest edits when the current one ends.
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(())) => {}
+            }
+        }
+        let session = Arc::clone(&self.session);
+        let target = self.recovery_dir.join("active-recovery.sumi");
+        let (request, pending) = mpsc::sync_channel(1);
+        let (report, results) = mpsc::channel();
+        std::thread::Builder::new().name("sumi-android-recovery".into()).spawn(move || {
+            while pending.recv().is_ok() {
+                let result = session.save_if_idle(target.to_string_lossy().into_owned()).map_err(Into::into);
+                if let Err(error) = &result {
+                    log::warn!("Android recovery: {error}");
+                }
+                let _ = report.send(result);
+            }
+        })?;
+        request.try_send(()).map_err(std::io::Error::other)?;
+        self.recovery = Some(RecoveryWorker { request, results });
+        Ok(())
+    }
+
+    /// A completed write (`true`), or `false` if new edits were already under way after resuming.
+    /// When busy, the last successful recovery stays on disk.
+    pub fn poll_recovery(&mut self) -> Option<Result<bool, AndroidRuntimeError>> {
+        self.recovery_error.take().map(Err).or_else(|| self.recovery.as_ref()?.results.try_recv().ok())
     }
 
     /// Saves a crash-safe recovery copy of the active artwork into the app-private recovery
@@ -228,10 +269,13 @@ impl AndroidRuntime {
     /// commands (`Undo`, `Redo`, `ClearLayer`, `Fit`), and returns any UI commands for the Android
     /// chrome layer to act upon.
     pub fn handle_motion(&mut self, event: &AndroidMotionEvent) -> Vec<TouchCommand> {
-        if event.canceled_flag || event.action == AndroidMotionAction::Cancel {
+        if event.action == AndroidMotionAction::Cancel {
             return self.apply_commands(self.session.touch_cancel());
         }
         let palm_px = PALM_MAJOR_DP * self.display_scale;
+        let palm = |p: &AndroidPointer| {
+            p.tool == AndroidToolType::Palm || (p.tool == AndroidToolType::Finger && p.touch_major_px >= palm_px)
+        };
         let commands = match event.action {
             AndroidMotionAction::HoverEnter | AndroidMotionAction::HoverMove => {
                 let stylus_hover =
@@ -241,36 +285,38 @@ impl AndroidRuntime {
             AndroidMotionAction::HoverExit => self.session.set_touch_pen_hovering(false),
             AndroidMotionAction::Down | AndroidMotionAction::PointerDown => {
                 let Some(p) = event.pointers.get(event.action_index) else { return Vec::new() };
-                if p.tool == AndroidToolType::Palm
-                    || (p.tool == AndroidToolType::Finger && event.pointers.len() == 1 && p.touch_major_px >= palm_px)
-                {
+                if event.canceled_flag || palm(p) {
                     return Vec::new();
                 }
-                let id = u64::try_from(p.pointer_id).unwrap_or(0);
+                let Ok(id) = u64::try_from(p.pointer_id) else { return Vec::new() };
                 let kind = to_pointer_kind(p.tool);
                 let sample = to_pen_sample(p, event.event_time_ms);
                 self.session.touch_down(id, kind, vec![sample])
             }
             AndroidMotionAction::Move => {
-                let moves: Vec<TouchMove> = event
-                    .pointers
-                    .iter()
-                    .filter(|p| p.tool != AndroidToolType::Palm)
-                    .map(|p| TouchMove {
-                        id: u64::try_from(p.pointer_id).unwrap_or(0),
-                        samples: vec![to_pen_sample(p, event.event_time_ms)],
-                    })
-                    .collect();
-                if moves.is_empty() { Vec::new() } else { self.session.touch_moves(moves) }
+                let mut commands = Vec::new();
+                let mut moves = Vec::new();
+                for p in &event.pointers {
+                    let Ok(id) = u64::try_from(p.pointer_id) else { continue };
+                    if palm(p) {
+                        commands.extend(self.session.touch_cancel_one(id));
+                    } else {
+                        moves.push(TouchMove { id, samples: vec![to_pen_sample(p, event.event_time_ms)] });
+                    }
+                }
+                if !moves.is_empty() {
+                    commands.extend(self.session.touch_moves(moves));
+                }
+                commands
             }
             AndroidMotionAction::Up | AndroidMotionAction::PointerUp => {
                 let Some(p) = event.pointers.get(event.action_index) else { return Vec::new() };
-                if p.tool == AndroidToolType::Palm {
-                    return Vec::new();
+                let Ok(id) = u64::try_from(p.pointer_id) else { return Vec::new() };
+                if event.canceled_flag || palm(p) {
+                    self.session.touch_cancel_one(id)
+                } else {
+                    self.session.touch_up(id, vec![to_pen_sample(p, event.event_time_ms)])
                 }
-                let id = u64::try_from(p.pointer_id).unwrap_or(0);
-                let sample = to_pen_sample(p, event.event_time_ms);
-                self.session.touch_up(id, vec![sample])
             }
             AndroidMotionAction::Cancel => self.session.touch_cancel(),
         };
@@ -408,9 +454,10 @@ mod tests {
         assert!(rt.status().can_undo, "stylus stroke must record undo step");
 
         // Pause triggers recovery snapshot & memory trim
-        let action = rt.handle_lifecycle(LifecycleEvent::Paused).expect("pause lifecycle");
+        let action = rt.handle_lifecycle(LifecycleEvent::Paused);
         assert!(action.needs_recovery_snapshot);
         assert!(action.trimmed_memory);
+        assert!(wait_recovery(&rt).expect("background recovery save"));
         let recovery_path = dir.join("active-recovery.sumi");
         assert!(recovery_path.exists(), "recovery package written on pause");
 
@@ -606,17 +653,80 @@ mod tests {
             pointers: vec![palm],
         });
         // Surface loss, memory pressure, and recreation
-        let lost = rt.handle_lifecycle(LifecycleEvent::SurfaceLost).expect("surface lost");
+        let lost = rt.handle_lifecycle(LifecycleEvent::SurfaceLost);
         assert!(lost.surface_detached);
         assert!(!rt.status().surface_ready);
-        let trim = rt.handle_lifecycle(LifecycleEvent::MemoryTrim(MemoryPressure::Critical)).expect("trim");
+        assert!(wait_recovery(&rt).expect("surface loss recovery"));
+        let trim = rt.handle_lifecycle(LifecycleEvent::MemoryTrim(MemoryPressure::Critical));
         assert!(trim.trimmed_memory);
-        let recreated = rt
-            .handle_lifecycle(LifecycleEvent::SurfaceRecreated { width: 1080, height: 2400 })
-            .expect("surface recreated");
+        let recreated = rt.handle_lifecycle(LifecycleEvent::SurfaceRecreated { width: 1080, height: 2400 });
         assert!(!recreated.surface_detached);
         assert!(rt.status().surface_ready);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wait_recovery(&rt).expect("memory trim recovery"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn wait_recovery(rt: &AndroidRuntime) -> Result<bool, AndroidRuntimeError> {
+        rt.recovery
+            .as_ref()
+            .expect("recovery worker")
+            .results
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("worker completed")
+    }
+
+    #[test]
+    fn recovery_io_failure_still_delivers_surface_loss() {
+        let dir = temp_dir("recovery-io-failure");
+        let not_a_dir = dir.join("file");
+        std::fs::write(&not_a_dir, b"already occupied").unwrap();
+        let mut rt = AndroidRuntime::new(64, 64, 4096, 2.0, not_a_dir);
+        let action = rt.handle_lifecycle(LifecycleEvent::SurfaceLost);
+        assert!(action.surface_detached);
+        assert!(action.needs_recovery_snapshot);
+        assert!(wait_recovery(&rt).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn palms_never_count_as_the_third_finger() {
+        for late_classification in [false, true] {
+            let dir = temp_dir("multi-pointer-palm");
+            let mut runtime = AndroidRuntime::new(128, 128, 4096, 2.0, dir.clone());
+            let first = ptr(1, AndroidToolType::Finger, 30.0, 40.0, 1.0);
+            let second = ptr(2, AndroidToolType::Finger, 60.0, 40.0, 1.0);
+            let third = ptr(3, AndroidToolType::Finger, 90.0, 40.0, 1.0);
+            let palm = AndroidPointer { touch_major_px: 120.0, ..third };
+            let mut commands = Vec::new();
+            for (action, action_index, event_time_ms, canceled_flag, pointers) in [
+                (AndroidMotionAction::Down, 0, 10.0, false, vec![first]),
+                (AndroidMotionAction::PointerDown, 1, 20.0, false, vec![first, second]),
+                (
+                    AndroidMotionAction::PointerDown,
+                    2,
+                    30.0,
+                    false,
+                    vec![first, second, if late_classification { third } else { palm }],
+                ),
+                (AndroidMotionAction::Move, 0, 40.0, false, vec![first, second, palm]),
+                (AndroidMotionAction::PointerUp, 2, 50.0, !late_classification, vec![first, second, palm]),
+                (AndroidMotionAction::PointerUp, 1, 60.0, false, vec![first, second]),
+                (AndroidMotionAction::Up, 0, 70.0, false, vec![first]),
+            ] {
+                commands.extend(runtime.handle_motion(&AndroidMotionEvent {
+                    action,
+                    action_index,
+                    event_time_ms,
+                    canceled_flag,
+                    pointers,
+                }));
+            }
+            assert!(!commands.contains(&TouchCommand::Redo), "{commands:?}");
+            if !late_classification {
+                assert!(commands.contains(&TouchCommand::Undo), "{commands:?}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

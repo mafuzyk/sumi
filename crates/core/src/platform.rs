@@ -192,7 +192,7 @@ impl CanvasSession {
         if display_scale.is_finite() && display_scale > 0.0 {
             st.display_scale = display_scale.clamp(0.5, 8.0);
         }
-        st.gpu = Some(gpu);
+        st.gpu.get_or_insert(gpu);
         st.ensure_canvas();
         if st.view.is_none() {
             st.view = Some(sumi_engine::view::View::fit((st.doc.width(), st.doc.height()), st.window_size));

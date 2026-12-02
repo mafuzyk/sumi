@@ -1,6 +1,6 @@
 # ADR 0.1.7 — Sumi Android ARM64 Foundation
 
-- **Status**: Accepted (Foundation milestone — experimental target, **NOT** the public Sumi Mobile 0.2.0 release)
+- **Status**: Experimental Rust runtime. The native host and the physical-device gate are still open.
 - **Date**: `2026-12-01`
 - **Target ABI**: `aarch64-linux-android` (`arm64-v8a`)
 - **Minimum Android API**: **API 29 (Android 10)** — scoped storage + Storage Access Framework (SAF), Vulkan 1.1 baseline, `AHardwareBuffer`, modern stylus `MotionEvent` tilt/orientation/hover APIs.
@@ -26,7 +26,7 @@
 
 ## 2. Frontend Architecture Evaluation (0.2.0 Direction)
 
-Three frontend options were evaluated against Sumi's requirements (low-latency canvas presentation, touch/stylus ergonomics, Inkstone/Washi identity, shared Rust core, and maintainability):
+Three frontend options were compared on paper against Sumi's requirements. No comparable, device-tested frontend prototypes are available yet.
 
 | Criterion | Option 1: Pure `egui` (`winit` AndroidActivity) | Option 2: Fully Native Android (Kotlin/Compose) duplicating logic | Option 3: **Hybrid — Native Android Shell (Jetpack Compose) + Direct `wgpu` Canvas `SurfaceView` via Rust `sumi-android`** |
 |---|---|---|---|
@@ -34,7 +34,7 @@ Three frontend options were evaluated against Sumi's requirements (low-latency c
 | **Android OS integration (SAF, share sheet, IME, back, haptics, accessibility)** | Requires manual JNI glue for every OS service anyway | Native | **Native** (SAF, TalkBack, predictive back, keyboard, `MediaCodec`) |
 | **Shared painting/gesture/compositor code** | 100% shared | Low if logic leaks to Kotlin | **100% shared** in `sumi-engine` / `sumi-gpu` / `sumi-core` / `sumi-android` |
 | **Touch ergonomics & adaptive phone/tablet layout** | Desktop-derived widgets require substantial rework for Android touch targets & sheets | Native | **Native** Material/custom Inkstone-Washi Compose sheets & bottom drawers |
-| **Bring-up effort** | Fastest internal debug harness | Highest | Balanced: `sumi-android` runtime crate (`cdylib` + `rlib`) is validated today; Compose UI layer builds cleanly on top in `0.2.0` |
+| **Bring-up effort** | Likely fastest internal debug harness | Highest | Requires Android host, JNI bindings and a lifecycle-aware surface |
 
 ### Decision
 
@@ -50,18 +50,18 @@ Implemented in `crates/core/src/platform.rs` and `crates/android/src/lib.rs`:
   - `8 GiB RAM`: 384 MiB normal / 192 MiB moderate / 96 MiB critical
   - `>= 12 GiB RAM`: 512 MiB normal / 256 MiB moderate / 128 MiB critical
   - Excess layers are automatically compressed/parked by `sumi-gpu::Canvas::set_resident_budget`.
-- **Thermal throttling**: `Nominal`/`Fair` -> 16 ms (60 Hz), `Serious` -> 25 ms (~40 Hz), `Critical` -> 33 ms (30 Hz).
-- **Crash-independent recovery**: `LifecycleEvent::Paused`, `SurfaceLost`, and `MemoryTrim(Critical)` flush active strokes, trim spare GPU buffers/textures, and trigger an atomic recovery snapshot (`active-recovery.sumi`) inside app-private storage so Android LMK background kills never lose unsaved art.
+- **Thermal policy for the host**: `Nominal`/`Fair` -> 16 ms, `Serious` -> 25 ms, `Critical` -> 33 ms. No Android frame scheduler consumes these intervals yet.
+- **Recovery**: Pause, surface loss and critical memory trim queue a background recovery write through the core's transactional artwork writer. `active-recovery.sumi` is an artwork directory within app-private storage. The host receives the lifecycle action immediately and can query the write result separately. A process killed before the write completes can still lose edits since the last successful snapshot.
 
 ## 4. Shared Gesture & Input Validation
 
-`crates/android/src/lib.rs` maps Android `MotionEvent` streams directly to `CanvasSession::touch_*` (`crates/core/src/touch.rs` + `View::gesture`):
+`crates/android/src/lib.rs` maps host-supplied pointer samples to `CanvasSession::touch_*` (`crates/core/src/touch.rs` + `View::gesture`). It expects the host to extract actual `MotionEvent` coordinates, history and tool flags.
 
 - Simultaneous 2-finger pan, zoom, and free rotation (reusing `View::gesture`, zero reimplemented math).
 - 2-finger tap Undo and 3-finger tap Redo (+ rapid hold repeat).
 - Active stylus pressure (`0..1`), tilt (`0..PI/2`), orientation, hover tracking, and eraser end (`TOOL_TYPE_ERASER`).
 - Finger painting toggle (`set_finger_paint(bool)`), leaving fingers free for gestures when disabled.
-- Two-layer palm rejection: Android `FLAG_CANCELED` + `touch_major_px >= 42dp` filter in `sumi-android`, combined with `sumi-core::Touch`'s pen-hover / `PEN_GONE_S` temporal palm rejection.
+- Two-layer palm rejection: `FLAG_CANCELED` lifts only the affected pointer; the runtime also filters finger contacts at or above 42 dp at down, move and up. The core adds its pen-hover / `PEN_GONE_S` temporal palm rejection.
 - **No fabricated pressure**: Capacitive finger touches explicitly pass neutral `pressure = 1.0` without simulating fake hardware pressure.
 
 ## 5. Reproducible Build & Verification Commands
@@ -74,10 +74,10 @@ rustup target add aarch64-linux-android
 cargo check --target aarch64-linux-android -p sumi-engine -p sumi-gpu -p sumi-android
 cargo check --target aarch64-linux-android -p sumi-core --no-default-features
 
-# 3. Full cdylib link with Android NDK (API 29+):
+# 3. Experimental Rust library link with Android NDK (API 29+). This produces a library, not an APK:
 # export CC_aarch64_linux_android=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android29-clang
 # export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
-# cargo build --release --target aarch64-linux-android -p sumi-android --features clip-import
+# cargo build --release --locked --target aarch64-linux-android -p sumi-android
 
 # 4. Run shared Android runtime, gesture, lifecycle, and recovery tests on host GPU
 cargo test -p sumi-android
@@ -91,5 +91,5 @@ cargo test -p sumi-core platform::tests
   - `cargo test -p sumi-android` & `cargo test -p sumi-core platform::tests` (document creation/reopen/recovery, stylus drawing, simultaneous 2-finger pan/zoom/rotate, 2/3-finger undo/redo, palm rejection, surface loss/recreation, memory pressure trim).
   - Experimental CI job wired in `.github/workflows/ci.yml`.
 - **OPEN GATE (Physical Android Hardware Validation)**:
-  - **Status**: **NOT YET EXECUTED** — no Android SDK/NDK (`aarch64-linux-android-clang`), `adb`, or physical `arm64-v8a` Android device is installed/connected on the current build machine.
-  - Before signing off the final 0.1.7 release gate, connect a physical Android ARM64 device (API 29+, Vulkan 1.1), build `libsumi_android.so` with NDK r27+, and confirm real on-device `ANativeWindow` surface rendering, active stylus + concurrent touch palm rejection, and Activity pause/resume recovery.
+  - **Status**: **NOT EXECUTED**. The repository does not yet contain an Activity/APK or native surface binding. The current machine has no Android SDK/NDK, `adb`, or connected ARM64 Android device.
+  - Before signing off, implement a minimal host and link it with the NDK, then verify on an ARM64 device (API 29+, Vulkan 1.1): `ANativeWindow` surface rendering, stylus alongside touch, and recovery across Activity pause/resume and recreation.
