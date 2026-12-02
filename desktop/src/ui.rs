@@ -882,7 +882,15 @@ impl Interface {
         });
         self.recolor_frame(&ctx, session);
         if let Some(opacity) = session.touch_layer_opacity().filter(|_| !self.bars_hidden) {
-            crate::adjustments::layer_opacity_bar(&ctx, opacity, pc::BAR_HEIGHT);
+            let band_rect = if self.canvas_rect.is_finite()
+                && self.canvas_rect.width() > 0.0
+                && self.canvas_rect.width() < 10_000.0
+            {
+                self.canvas_rect.with_min_y(self.top_inset())
+            } else {
+                ctx.content_rect().with_min_y(pc::BAR_HEIGHT)
+            };
+            crate::adjustments::layer_opacity_bar(&ctx, opacity, band_rect);
         }
         let colour = srgb(self.colours.rgb());
         self.time_lapse.record(&ctx, session, input.idle());
@@ -1022,6 +1030,13 @@ impl Interface {
             self.open = None;
             self.layers.close_menus();
         }
+        if self.studio_dock_active()
+            && self.prefs.studio_top_open
+            && self.prefs.studio_tab == StudioTab::Brushes
+            && self.open == Some(Popover::Brushes)
+        {
+            self.open = None;
+        }
         // hidden by a mode that takes the canvas, or left behind by a narrower window: nothing
         // of the dock's stays open (except the narrow popover that is actually up)
         if dock.is_none() && self.open != Some(Popover::Layers) {
@@ -1029,26 +1044,31 @@ impl Interface {
         }
         let adjustment = session.adjustment_shown();
         let blur_brush_active = adjustment.adjustment == Some(sumi_core::Adjustment::GaussianBlur) && adjustment.pencil;
+        let brush_context = !self.drop.filling()
+            && !self.selection.on
+            && !self.transform.on
+            && !self.shape_tool.on
+            && adjustment.adjustment.is_none()
+            && !session.recolor_on();
+        let studio_dock_shown = self.studio_dock_active();
+        let rail_panel_open = matches!(self.open, Some(Popover::Layers | Popover::Colour))
+            || self.background_pick.is_some()
+            || !brush_context;
         let rail_state = crate::tool_rail::RailState {
+            active_paint_tool: (!rail_panel_open).then_some(info.tool),
+            include_paint_tools: tool_rail.is_some(),
+            studio_dock_shown,
             blur_brush: blur_brush_active,
             shape_tool: self.shape_tool.on,
             bucket: self.drop.filling(),
             lasso: self.selection.active_lasso(),
-            select_kind: self.selection.active_kind(),
             eyedropper: session.pick_next(),
             guide_on: session.guide().on,
             comic_open: self.comic.open
-                || (self.dock_rect.is_some_and(|dock| dock.height() >= STUDIO_MIN_DOCK)
-                    && self.prefs.studio_top_open
-                    && self.prefs.studio_tab == StudioTab::Comic),
+                || (studio_dock_shown && self.prefs.studio_top_open && self.prefs.studio_tab == StudioTab::Comic),
             model: self.model,
         };
-        let brush_context = !rail_state.bucket
-            && !self.selection.on
-            && !self.transform.on
-            && !rail_state.shape_tool
-            && adjustment.adjustment.is_none()
-            && !session.recolor_on();
+        let menu_rail_state = crate::tool_rail::RailState { include_paint_tools: false, ..rail_state };
         let lit = Lit {
             actions: self.open == Some(Popover::Actions),
             transform: self.transform.on,
@@ -1060,10 +1080,9 @@ impl Interface {
             layers: self.open == Some(Popover::Layers) || self.background_pick.is_some(),
             layers_docked: dock.is_some(),
             // the ordinary dock keeps the active tool lit; its menus and the colour picker are modal
-            panel_open: matches!(self.open, Some(Popover::Layers | Popover::Colour))
-                || self.background_pick.is_some()
-                || !brush_context,
+            panel_open: rail_panel_open,
             brush_context,
+            paint_tools_in_rail: tool_rail.is_some(),
         };
         let bar = crate::chrome::top_bar(
             ui,
@@ -1073,29 +1092,21 @@ impl Interface {
             colour,
             self.colours.hsv[2],
             &lit,
-            tool_rail.is_none().then_some(&rail_state),
+            tool_rail.is_none().then_some(&menu_rail_state),
         );
         let held = self.tool_hold(&ctx, session, &bar);
         match bar.pressed.filter(|_| !held) {
             Some(BarButton::Gallery) => self.actions.push(Action::Gallery),
             Some(BarButton::Actions) => self.toggle(session, Popover::Actions),
             Some(BarButton::Layers) => self.layers_pressed(&ctx, session),
-            Some(BarButton::Brushes) => self.toggle(session, Popover::Brushes),
+            Some(BarButton::Brushes) => self.open_brushes_surface(session),
             Some(b @ (BarButton::Paint | BarButton::Smudge | BarButton::Erase)) => {
                 let tool = match b {
                     BarButton::Smudge => ToolKind::Smudge,
                     BarButton::Erase => ToolKind::Erase,
                     _ => ToolKind::Paint,
                 };
-                // leaving a mode for a tool keeps what it made, and only picks the tool; the chosen
-                // tool again opens its brushes
-                let goes_on = self.switch_modes(session, ModeButton::Tool);
-                if goes_on && info.tool == tool && self.open.is_none_or(|o| o == Popover::Brushes) {
-                    self.toggle(session, Popover::Brushes);
-                } else {
-                    self.choose_tool(session, tool);
-                    self.open = None;
-                }
+                self.select_paint_tool(session, &info, tool);
             }
             Some(BarButton::Transform) => self.toggle_transform(session),
             Some(BarButton::Selection) => self.toggle_selection(session),
@@ -1155,6 +1166,7 @@ impl Interface {
             && session.touch_layer_opacity().is_none()
             && !self.text.editing()
             && (adjustment.adjustment.is_none() || adjustment.pencil);
+        let side_bar_top = workspace_top + if adjustment.adjustment.is_some() { 38.0 } else { 0.0 };
         let taps = if side_bar {
             let modify_lit = session.pick_next();
             let right = self.prefs.right_handed;
@@ -1167,7 +1179,7 @@ impl Interface {
                 &info,
                 modify_lit,
                 right,
-                ctx.content_rect().with_min_y(workspace_top).with_max_y(self.canvas_rect.bottom()),
+                ctx.content_rect().with_min_y(side_bar_top).with_max_y(self.canvas_rect.bottom()),
                 edge_inset,
                 !self.drop.filling(),
                 &mut backdrops,
@@ -1210,6 +1222,9 @@ impl Interface {
         if let Some(chosen) = chosen {
             use crate::tool_rail::RailTool;
             match chosen {
+                RailTool::Paint => self.select_paint_tool(session, &info, ToolKind::Paint),
+                RailTool::Smudge => self.select_paint_tool(session, &info, ToolKind::Smudge),
+                RailTool::Erase => self.select_paint_tool(session, &info, ToolKind::Erase),
                 RailTool::BlurBrush => {
                     if blur_brush_active {
                         self.end_adjustment(session, true);
@@ -1272,15 +1287,6 @@ impl Interface {
                         self.switch_modes(session, ModeButton::Selection);
                         self.open = None;
                         self.selection.open_lasso_action(session, sumi_core::LassoAction::SurroundingErase);
-                    }
-                }
-                RailTool::MagicWand => {
-                    if self.selection.active_kind() == Some(sumi_core::SelectKind::Automatic) {
-                        self.selection.close(session);
-                    } else {
-                        self.switch_modes(session, ModeButton::Selection);
-                        self.open = None;
-                        self.selection.open_kind(session, sumi_core::SelectKind::Automatic);
                     }
                 }
                 RailTool::Eyedropper => session.set_pick_next(!session.pick_next()),
@@ -1650,7 +1656,7 @@ impl Interface {
             &ctx,
             &mut self.look,
             session,
-            workspace_top,
+            self.canvas_rect,
             self.model,
             self.colours.rgb(),
             info.opacity,
@@ -1659,7 +1665,7 @@ impl Interface {
             self.prefs.keep();
         }
         self.shape_tool.pointer_suppressed = input.polyline_gesture;
-        let _ = self.shape_tool.show(&ctx, &mut self.look, session, workspace_top, self.colours.rgb());
+        let _ = self.shape_tool.show(&ctx, &mut self.look, session, self.canvas_rect, self.colours.rgb());
         if input.polyline_gesture && input.idle() {
             input.polyline_gesture = false;
         }
@@ -1668,7 +1674,7 @@ impl Interface {
             &ctx,
             &mut self.look,
             session,
-            workspace_top,
+            self.canvas_rect,
             &self.gradients,
             &self.colours,
             &mut backdrops,
@@ -2151,7 +2157,7 @@ impl Interface {
                 TouchCommand::QuickMenu { x, y } => self.quick_menu.toggle(egui::pos2(x, y) / ctx.pixels_per_point()),
                 // what a pen's own settings ask its button to show
                 TouchCommand::ShowColours => self.toggle(session, Popover::Colour),
-                TouchCommand::ShowBrushes => self.toggle(session, Popover::Brushes),
+                TouchCommand::ShowBrushes => self.open_brushes_surface(session),
                 // a press on the canvas with a panel open: dragged or held, it goes on; a tap only
                 // closes the panel
                 TouchCommand::PanelFades | TouchCommand::PanelTapped => self.open = None,
@@ -2439,7 +2445,7 @@ impl Interface {
             QuickAction::Transform => self.toggle_transform(session),
             QuickAction::Colors => self.toggle(session, Popover::Colour),
             QuickAction::Layers => self.layers_pressed(ctx, session),
-            QuickAction::Brushes => self.toggle(session, Popover::Brushes),
+            QuickAction::Brushes => self.open_brushes_surface(session),
             QuickAction::Interface => self.toggle_bars(session),
             QuickAction::FitCanvas => session.settle_to_fit(),
             QuickAction::ActualSize => session.settle_to_actual_size(),
@@ -3048,6 +3054,37 @@ impl Interface {
             self.tool_hold_acted = false;
         }
         acted
+    }
+
+    fn studio_dock_active(&self) -> bool {
+        self.dock_rect.is_some_and(|dock| dock.height() >= STUDIO_MIN_DOCK)
+    }
+
+    fn open_brushes_surface(&mut self, session: &CanvasSession) {
+        if self.studio_dock_active() {
+            if self.open == Some(Popover::Brushes) {
+                self.open = None;
+            }
+            if self.prefs.studio_top_open && self.prefs.studio_tab == StudioTab::Brushes {
+                self.prefs.studio_top_open = false;
+            } else {
+                self.prefs.studio_tab = StudioTab::Brushes;
+                self.prefs.studio_top_open = true;
+            }
+            self.prefs.keep();
+        } else {
+            self.toggle(session, Popover::Brushes);
+        }
+    }
+
+    fn select_paint_tool(&mut self, session: &CanvasSession, info: &sumi_core::CanvasInfo, tool: ToolKind) {
+        let goes_on = self.switch_modes(session, ModeButton::Tool);
+        if goes_on && info.tool == tool && self.open.is_none_or(|o| o == Popover::Brushes) {
+            self.open_brushes_surface(session);
+        } else {
+            self.choose_tool(session, tool);
+            self.open = None;
+        }
     }
 
     /// The tool `target` takes the current brush, as its button held does.
@@ -4185,12 +4222,23 @@ mod layers_dock_tests {
             let view = target.create_view(&Default::default());
             let mut input = Input::default();
             let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
-            for mode in ["brush", "bucket"] {
+            for mode in ["brush", "bucket", "blur_brush"] {
                 if mode == "bucket" {
                     workspace.drop.start_filling();
+                } else if mode == "blur_brush" {
+                    workspace.drop.end_filling();
+                    workspace.start_adjustment(&session, sumi_core::Adjustment::GaussianBlur);
+                    if session.adjustment_shown().adjustment == Some(sumi_core::Adjustment::GaussianBlur) {
+                        session.adjustment_pencil(true);
+                    }
                 }
                 for frame in 0..8 {
-                    let elapsed = f64::from(frame) / 15.0 + if mode == "bucket" { 1.0 } else { 0.0 };
+                    let elapsed = f64::from(frame) / 15.0
+                        + match mode {
+                            "bucket" => 1.0,
+                            "blur_brush" => 2.0,
+                            _ => 0.0,
+                        };
                     let mut raw =
                         egui::RawInput { screen_rect: Some(screen), time: Some(elapsed), ..Default::default() };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
@@ -4223,6 +4271,15 @@ mod layers_dock_tests {
                     );
                     let side = crate::panel::side_bar_shown_at(&ctx).expect("undo/redo remain visible");
                     assert!(side.height() < 150.0);
+                } else if mode == "blur_brush" {
+                    let bar_r = crate::adjustments::Adjustments::bar_rect(&ctx).expect("Adjustment bar shown");
+                    assert!(
+                        workspace.canvas_rect.contains_rect(bar_r),
+                        "Adjustment bar {bar_r:?} must stay within canvas_rect {:?}",
+                        workspace.canvas_rect
+                    );
+                    assert!(bar_r.top() >= workspace.top_inset());
+                    workspace.end_adjustment(&session, false);
                 }
                 let pixels = sumi_gpu::read_texture(&gpu, &target, width, height).unwrap();
                 assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 100 && p[1] > 100 && p[2] > 100));
@@ -4334,8 +4391,10 @@ mod layers_dock_tests {
             let session = CanvasSession::new(640, 480);
             session.resize_window(width as u32, height as u32);
             session.show_in(width as u32, height as u32);
-            let mut state = Interface::default();
-            state.prefs.layers_dock = true;
+            let mut state = Interface {
+                prefs: crate::prefs::Prefs { layers_dock: true, ..Default::default() },
+                ..Interface::default()
+            };
             state.opened(&session, 1.0, vec2(width, height));
             let mut input = Input::default();
             let raw = || egui::RawInput {
@@ -4541,9 +4600,11 @@ mod layers_dock_tests {
         let session = CanvasSession::new(640, 480);
         session.resize_window(1440, 900);
         session.show_in(1440, 900);
-        let mut state = Interface::default();
+        let mut state = Interface {
+            prefs: crate::prefs::Prefs { layers_dock: true, ..Default::default() },
+            ..Interface::default()
+        };
         state.opened(&session, 1.0, vec2(1440.0, 900.0));
-        state.prefs.layers_dock = true;
         crate::look::set_light(false);
         let mut input = Input::default();
         let raw = || egui::RawInput {
@@ -4560,24 +4621,40 @@ mod layers_dock_tests {
             last = Some(out);
         }
         let rose = argb(pc::TOOL_PLATE);
+        let active_rail = argb(pc::ACTIVE);
         crate::look::set_light(previous);
 
         assert!(state.dock_rect.is_some(), "WIDE 1440x900 should show the Layers dock");
+        let rail = state.tool_rail_rect.expect("WIDE 1440x900 should show the vertical Tool Rail");
         let output = last.expect("rendered frame");
         let mut rose_plates = 0usize;
-        fn walk(shape: &egui::Shape, rose: Color32, count: &mut usize) {
+        let mut active_rail_tools = 0usize;
+        fn walk(
+            shape: &egui::Shape,
+            rose: Color32,
+            active_rail: Color32,
+            rail: Rect,
+            rose_plates: &mut usize,
+            active_rail_tools: &mut usize,
+        ) {
             match shape {
-                egui::Shape::Vec(items) => items.iter().for_each(|s| walk(s, rose, count)),
+                egui::Shape::Vec(items) => {
+                    items.iter().for_each(|s| walk(s, rose, active_rail, rail, rose_plates, active_rail_tools));
+                }
                 egui::Shape::Rect(r) if r.fill == rose && r.rect.bottom() <= pc::BAR_HEIGHT + 0.5 => {
-                    *count += 1;
+                    *rose_plates += 1;
+                }
+                egui::Shape::Rect(r) if r.fill == active_rail && rail.contains_rect(r.rect) => {
+                    *active_rail_tools += 1;
                 }
                 _ => {}
             }
         }
         for clipped in &output.shapes {
-            walk(&clipped.shape, rose, &mut rose_plates);
+            walk(&clipped.shape, rose, active_rail, rail, &mut rose_plates, &mut active_rail_tools);
         }
-        assert_eq!(rose_plates, 1, "only the active tool should hold the rose TOOL_PLATE fill while docked");
+        assert_eq!(rose_plates, 0, "top bar should keep docked Layers quiet without duplicating Paint tools");
+        assert_eq!(active_rail_tools, 1, "active Paint tool should hold the rose fill inside the Tool Rail");
     }
 }
 
@@ -4588,6 +4665,7 @@ mod brush_pill_tests {
 
     const WIDE: (f32, f32) = (1440.0, 900.0);
     const COMPACT: (f32, f32) = (788.0, 556.0);
+    const COMPACT_NO_RAIL: (f32, f32) = (920.0, 400.0);
 
     struct Harness {
         ctx: egui::Context,
@@ -4605,8 +4683,10 @@ mod brush_pill_tests {
             let session = CanvasSession::new(640, 480);
             session.resize_window(width as u32, height as u32);
             session.show_in(width as u32, height as u32);
-            let mut state = Interface::default();
-            state.prefs.layers_dock = true;
+            let mut state = Interface {
+                prefs: crate::prefs::Prefs { layers_dock: true, ..Default::default() },
+                ..Interface::default()
+            };
             state.opened(&session, 1.0, vec2(width, height));
             let mut harness = Harness { ctx, state, input: Input::default(), session, width, height, time: 0.0 };
             // Areas size on their first pass; warm up so the bar and its popover are interactable.
@@ -4690,11 +4770,18 @@ mod brush_pill_tests {
     }
 
     /// Where the top bar's actions end and its tools begin at `width`, from the bar's measured gaps.
-    fn central_band(width: f32) -> (f32, f32) {
-        let (tool_gap, action_gap) = pc::bar_gaps(width);
-        let actions_end = pc::BAR_MARGIN + pc::GALLERY_WIDTH + pc::BAR_BUTTON_WIDTH * 4.0 + action_gap * 4.0;
-        let tools_left = width - pc::BAR_MARGIN - pc::BAR_BUTTON_WIDTH - (pc::BAR_BUTTON_WIDTH + tool_gap) * 4.0;
-        (actions_end, tools_left)
+    fn central_band(width: f32, rail_shown: bool) -> (f32, f32) {
+        let (tool_gap, action_gap) = if !rail_shown && width < 780.0 { (8.0, 8.0) } else { pc::bar_gaps(width) };
+        let margin = if !rail_shown && width < 780.0 { 20.0 } else { pc::BAR_MARGIN };
+        if rail_shown {
+            let actions_end = margin + pc::GALLERY_WIDTH + pc::BAR_BUTTON_WIDTH * 4.0 + action_gap * 4.0;
+            let tools_left = width - margin - pc::BAR_BUTTON_WIDTH - (pc::BAR_BUTTON_WIDTH + tool_gap);
+            (actions_end, tools_left)
+        } else {
+            let actions_end = margin + pc::GALLERY_WIDTH + pc::BAR_BUTTON_WIDTH * 5.0 + action_gap * 5.0;
+            let tools_left = width - margin - pc::BAR_BUTTON_WIDTH - (pc::BAR_BUTTON_WIDTH + tool_gap) * 4.0;
+            (actions_end, tools_left)
+        }
     }
 
     fn rename_current_brush(session: &CanvasSession, name: &str) {
@@ -4994,17 +5081,17 @@ mod brush_pill_tests {
 
     #[test]
     fn the_current_brush_name_and_readout_are_rendered_inside_the_pill_at_wide_and_compact_widths() {
-        for (width, height) in [WIDE, COMPACT] {
+        for ((width, height), rail_shown, opacity_expected) in [(WIDE, true, true), (COMPACT_NO_RAIL, false, false)] {
             let mut harness = Harness::new(width, height);
             let output = harness.frame(Vec::new());
             let pill = brush_pill(&output).unwrap_or_else(|| panic!("no central brush pill at {width}"));
-            let (band_left, band_right) = central_band(width);
+            let (band_left, band_right) = central_band(width, rail_shown);
             assert!(pill.height() >= 32.0 - 0.5, "pill is shorter than 32 at {width}: {pill:?}");
             assert!(
                 pill.left() >= band_left - 0.5 && pill.right() <= band_right + 0.5,
                 "pill overlaps an action or tool at {width}: {pill:?} in {band_left}..{band_right}"
             );
-            if width == COMPACT.0 {
+            if !rail_shown {
                 assert!(pill.width() < 216.0, "compact pill should adapt below its widest, got {pill:?}");
             }
             let name = harness.session.current_brush().name;
@@ -5031,17 +5118,18 @@ mod brush_pill_tests {
             );
             assert!(pill.contains_rect(readout.1), "the readout is clipped outside the pill at {width}");
             let opacity = texts.iter().find(|(rect, _, text, _)| rect.top() < pc::BAR_HEIGHT && text.contains('%'));
-            if width == WIDE.0 {
-                assert!(opacity.is_some(), "the wide pill has room for the opacity and should show it");
-            } else {
-                assert!(opacity.is_none(), "the compact pill gave the default brush name away for the opacity");
-            }
+            assert_eq!(
+                opacity.is_some(),
+                opacity_expected,
+                "unexpected opacity presence ({}) at {width}x{height}",
+                opacity.is_some()
+            );
         }
     }
 
     #[test]
     fn a_long_brush_name_is_elided_inside_the_compact_pill_with_its_readout() {
-        let mut harness = Harness::new(COMPACT.0, COMPACT.1);
+        let mut harness = Harness::new(COMPACT_NO_RAIL.0, COMPACT_NO_RAIL.1);
         let long = "Calligraphy Pressure Fine Liner With Texture 03";
         rename_current_brush(&harness.session, long);
         let output = harness.frame(Vec::new());
@@ -5064,7 +5152,7 @@ mod brush_pill_tests {
             texts.iter().all(|(rect, _, text, _)| rect.top() >= pc::BAR_HEIGHT || !text.contains('%')),
             "a long name took the space the compact pill keeps for its size, not the opacity"
         );
-        let (band_left, band_right) = central_band(COMPACT.0);
+        let (band_left, band_right) = central_band(COMPACT_NO_RAIL.0, false);
         for (rect, clip, text, _) in &texts {
             if text.starts_with("Calli") || (rect.top() < pc::BAR_HEIGHT && text.contains(" px")) {
                 assert!(
@@ -5081,7 +5169,7 @@ mod brush_pill_tests {
 
     #[test]
     fn compact_keeps_the_default_name_and_size_whole_and_drops_opacity_before_eliding() {
-        for (width, height, opacity_expected) in [(COMPACT.0, COMPACT.1, false), (WIDE.0, WIDE.1, true)] {
+        for ((width, height), opacity_expected) in [(COMPACT_NO_RAIL, false), (WIDE, true)] {
             let mut harness = Harness::new(width, height);
             let output = harness.frame(Vec::new());
             let pill = brush_pill(&output).expect("no central brush pill");
@@ -5154,6 +5242,19 @@ mod brush_pill_tests {
         assert_eq!(harness.state.open, Some(Popover::Brushes), "the Brush button no longer reaches the library");
         assert_eq!(harness.session.info().tool, ToolKind::Paint, "the Brush button changed the tool");
         assert_eq!(harness.session.edits(), edits, "the Brush button painted into the artwork");
+    }
+
+    #[test]
+    fn wide_desktop_routes_brushes_pill_to_studio_dock_without_duplicate_popover() {
+        let mut harness = Harness::new(WIDE.0, WIDE.1);
+        let output = harness.frame(Vec::new());
+        assert!(harness.state.tool_rail_rect.is_some(), "wide window shows vertical Tool Rail");
+        assert!(harness.state.studio_dock_active(), "wide window shows Studio Dock");
+        let pill = brush_pill(&output).expect("central brush pill shown");
+        click(&mut harness, pill.center());
+        assert_eq!(harness.state.open, None, "docked Studio Brushes tab avoids duplicate Popover::Brushes");
+        assert!(harness.state.prefs.studio_top_open);
+        assert_eq!(harness.state.prefs.studio_tab, StudioTab::Brushes);
     }
 
     #[test]

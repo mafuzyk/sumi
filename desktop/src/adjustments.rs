@@ -195,20 +195,29 @@ pub struct Adjustments {
 }
 
 impl Adjustments {
-    /// While an adjustment is open: its bar under the top bar (at `bar_top`), its panel and the tap
-    /// menu. Returns what the tap menu asked.
+    #[cfg(test)]
+    pub(crate) fn bar_rect(ctx: &egui::Context) -> Option<Rect> {
+        ctx.data(|d| d.get_temp::<Option<Rect>>(Id::unique("adjustment bar rect")).flatten())
+    }
+
+    /// While an adjustment is open: its bar under the top bar (constrained to `canvas_rect`), its
+    /// panel and the tap menu. Returns what the tap menu asked.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         look: &mut Look,
         session: &CanvasSession,
-        bar_top: f32,
+        canvas_rect: Rect,
         gradients: &sumi_core::Gradients,
         colours: &crate::colours::Colours,
         backdrops: &mut Vec<f32>,
     ) -> Option<Asked> {
         let shown = session.adjustment_shown();
-        let a = shown.adjustment?;
+        let Some(a) = shown.adjustment else {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("adjustment bar rect"), Option::<Rect>::None));
+            return None;
+        };
         if let Some(&[x, y]) = shown.clone_puck.as_deref() {
             clone_puck(ctx, pos2(x, y) / ctx.pixels_per_point());
         }
@@ -218,7 +227,8 @@ impl Adjustments {
         }
         // the bar takes its touches: a tap anywhere on it opens Layer or Pencil under it, a swipe
         // from it adjusts nothing
-        let band = bar(ctx, look, &shown, a, bar_top);
+        let band = bar(ctx, look, &shown, a, canvas_rect);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("adjustment bar rect"), Some(band)));
         egui::Area::new(Id::unique("adjust modes button")).fixed_pos(band.min).order(Order::Foreground).show(
             ctx,
             |ui| {
@@ -234,13 +244,13 @@ impl Adjustments {
             self.modes_open = false;
         }
         if self.modes_open
-            && let Some(pencil) = modes(ctx, look, shown.pencil, bar_top + 52.0)
+            && let Some(pencil) = modes(ctx, look, shown.pencil, band.center().x, band.bottom() + 20.0)
         {
             self.modes_open = false;
             session.adjustment_pencil(pencil);
         }
         if a == Adjustment::Hsb {
-            hsb_panel(ctx, session, &shown);
+            hsb_panel(ctx, session, &shown, canvas_rect);
         }
         self.toolbars.show(ctx, look, session, &shown, gradients, colours, backdrops);
         self.pie(ctx, look)
@@ -377,15 +387,14 @@ fn shadow(at: Pos2, radius: f32, dark: f32, reach: f32, inset: f32) -> egui::Mes
 
 /// The bar under the top bar: the adjustment's icon and name, its amount when it has one, the
 /// triangle that opens Layer or Pencil; under it the amount as a thin blue line.
-/// Returns where the triangle is, for the adjustments that have one.
-fn bar(ctx: &egui::Context, look: &mut Look, shown: &AdjustShown, a: Adjustment, top: f32) -> Rect {
-    let screen = ctx.content_rect();
-    let band = Rect::from_min_size(pos2(screen.left(), top), vec2(screen.width(), 32.0));
+/// Kept horizontally within `canvas_rect` so it never overlaps the Tool Rail or Studio Dock.
+fn bar(ctx: &egui::Context, look: &mut Look, shown: &AdjustShown, a: Adjustment, canvas_rect: Rect) -> Rect {
+    let band = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top()), vec2(canvas_rect.width(), 32.0));
     egui::Area::new(Id::unique("adjustment bar"))
         .fixed_pos(band.min)
         .order(Order::Middle)
         .interactable(false)
-        .show(ctx, |ui| bar_in(ui, look, shown, a, band, screen.width()));
+        .show(ctx, |ui| bar_in(ui, look, shown, a, band, band.width()));
     band
 }
 
@@ -419,11 +428,10 @@ fn bar_in(ui: &Ui, look: &mut Look, shown: &AdjustShown, a: Adjustment, band: Re
     }
 }
 
-/// Layer Opacity's band under the top bar (at `top`): its glyph, "Opacity" and the layer's
-/// `opacity`, under it the opacity as a thin blue line across the window.
-pub(crate) fn layer_opacity_bar(ctx: &egui::Context, opacity: f32, top: f32) {
-    let screen = ctx.content_rect();
-    let band = Rect::from_min_size(pos2(screen.left(), top), vec2(screen.width(), 32.0));
+/// Layer Opacity's band under the top bar (constrained to `canvas_rect`): its glyph, "Opacity" and
+/// the layer's `opacity`, under it the opacity as a thin blue line across the canvas band.
+pub(crate) fn layer_opacity_bar(ctx: &egui::Context, opacity: f32, canvas_rect: Rect) {
+    let band = Rect::from_min_size(pos2(canvas_rect.left(), canvas_rect.top()), vec2(canvas_rect.width(), 32.0));
     // drawn over the canvas without taking its touches: a drag across it still changes the opacity
     egui::Area::new(Id::unique("layer opacity bar")).fixed_pos(band.min).order(Order::Middle).interactable(false).show(
         ctx,
@@ -447,7 +455,7 @@ pub(crate) fn layer_opacity_bar(ctx: &egui::Context, opacity: f32, top: f32) {
                 Weight::Regular,
                 ink,
             );
-            let line = Rect::from_min_size(band.left_bottom(), vec2(screen.width() * opacity.clamp(0.0, 1.0), 4.0));
+            let line = Rect::from_min_size(band.left_bottom(), vec2(band.width() * opacity.clamp(0.0, 1.0), 4.0));
             painter.rect_filled(line, 0, argb(pc::ACCENT));
         },
     );
@@ -483,9 +491,8 @@ fn opacity_glyph(painter: &egui::Painter, at: Pos2, ink: Color32, gap: Color32) 
 
 /// The Layer / Pencil choice under the bar: the adjustment changes the layer, or is painted on.
 /// Returns the one tapped (true Pencil).
-fn modes(ctx: &egui::Context, look: &mut Look, pencil: bool, top: f32) -> Option<bool> {
-    let screen = ctx.content_rect();
-    let capsule = Rect::from_min_size(pos2(screen.center().x - 112.5, top), vec2(225.0, 36.0));
+fn modes(ctx: &egui::Context, look: &mut Look, pencil: bool, center_x: f32, top: f32) -> Option<bool> {
+    let capsule = Rect::from_min_size(pos2(center_x - 112.5, top), vec2(225.0, 36.0));
     let mut chosen = None;
     egui::Area::new(Id::unique("adjust modes")).fixed_pos(capsule.min).order(Order::Foreground).show(ctx, |ui| {
         ui.allocate_rect(capsule, Sense::click());
@@ -514,11 +521,17 @@ fn modes(ctx: &egui::Context, look: &mut Look, pencil: bool, top: f32) -> Option
 
 /// The floating panel of hue, saturation and brightness, each 0..100% with 50% leaving the layer
 /// as it was: side by side where the window is wide, stacked where it is narrow.
-fn hsb_panel(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown) {
-    let screen = ctx.content_rect();
-    let wide = screen.width() > screen.height();
-    let size = if wide { vec2(961.0, 95.0) } else { vec2(532.0, 220.0) };
-    let rect = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - PANEL_RISE - size.y), size);
+fn hsb_panel(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, canvas_rect: Rect) {
+    let wide = canvas_rect.width() > canvas_rect.height();
+    let max_w = (canvas_rect.width() - 24.0).max(320.0);
+    let size = if wide { vec2(961.0_f32.min(max_w), 95.0) } else { vec2(532.0_f32.min(max_w), 220.0) };
+    let rect = Rect::from_min_size(
+        pos2(
+            canvas_rect.center().x - size.x / 2.0,
+            (canvas_rect.bottom() - PANEL_RISE - size.y).max(canvas_rect.top() + 44.0),
+        ),
+        size,
+    );
     let [h, s, b] = [0, 1, 2].map(|i| shown.hsb.get(i).copied().unwrap_or(0.5));
     egui::Area::new(Id::unique("hsb panel")).fixed_pos(rect.min).order(Order::Foreground).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click());

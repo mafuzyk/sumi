@@ -3,7 +3,7 @@
 //! Text, Symmetry/Ruler, and Comic).
 
 use egui::{Align2, Id, Order, Rect, Sense, Stroke, pos2, vec2};
-use sumi_core::{LassoAction, SelectKind};
+use sumi_core::{LassoAction, ToolKind};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, receded, text};
@@ -25,6 +25,9 @@ const BADGE_BG: Themed = Themed(0xFF211E20, 0xFFFBF8F3);
 /// Tool chosen by clicking a slot on [`show`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RailTool {
+    Paint,
+    Smudge,
+    Erase,
     BlurBrush,
     Shape,
     Bucket,
@@ -32,7 +35,6 @@ pub enum RailTool {
     SurroundingFill,
     LassoErase,
     SurroundingErase,
-    MagicWand,
     Eyedropper,
     Text,
     Symmetry,
@@ -43,11 +45,13 @@ pub enum RailTool {
 /// Live workspace state reflected in the Tool Rail highlights.
 #[derive(Clone, Copy, Default)]
 pub struct RailState {
+    pub active_paint_tool: Option<ToolKind>,
+    pub include_paint_tools: bool,
+    pub studio_dock_shown: bool,
     pub blur_brush: bool,
     pub shape_tool: bool,
     pub bucket: bool,
     pub lasso: Option<LassoAction>,
-    pub select_kind: Option<SelectKind>,
     pub eyedropper: bool,
     pub guide_on: bool,
     pub comic_open: bool,
@@ -61,7 +65,7 @@ pub fn rect(window: Rect, top_inset: f32, right_handed: bool, colours_dock: Opti
     }
     let left = if right_handed { window.right() - TOOL_RAIL_WIDTH } else { window.left() };
     let area = Rect::from_min_max(pos2(left, window.top() + top_inset), pos2(left + TOOL_RAIL_WIDTH, window.bottom()));
-    let fits = area.height() >= 16.0 + 2.0 * 9.0 + 9.0 * BUTTON_GAP + 10.0 * 28.0;
+    let fits = area.height() >= 16.0 + 2.0 * 9.0 + 10.0 * BUTTON_GAP + 11.0 * 28.0;
     (fits && !colours_dock.is_some_and(|dock| dock.intersects(area))).then_some(area)
 }
 
@@ -91,7 +95,39 @@ struct Slot {
 }
 
 fn slots(state: &RailState) -> Vec<Slot> {
-    let mut slots = vec![
+    let mut slots = Vec::with_capacity(12);
+    if state.include_paint_tools {
+        slots.extend([
+            Slot {
+                tool: RailTool::Paint,
+                icon: &icons::BRUSH,
+                name: "Paint",
+                tip: "Paint (default: B) — tap again for brushes",
+                active: state.active_paint_tool == Some(ToolKind::Paint),
+                badge: Badge::None,
+                divider_before: false,
+            },
+            Slot {
+                tool: RailTool::Smudge,
+                icon: &icons::SMUDGE,
+                name: "Smudge",
+                tip: "Smudge — tap again for brushes",
+                active: state.active_paint_tool == Some(ToolKind::Smudge),
+                badge: Badge::None,
+                divider_before: false,
+            },
+            Slot {
+                tool: RailTool::Erase,
+                icon: &icons::ERASE,
+                name: "Erase",
+                tip: "Erase (default: E) — tap again for brushes",
+                active: state.active_paint_tool == Some(ToolKind::Erase),
+                badge: Badge::None,
+                divider_before: false,
+            },
+        ]);
+    }
+    slots.extend([
         Slot {
             tool: RailTool::BlurBrush,
             icon: &icons::ADJUST_BLUR,
@@ -103,7 +139,7 @@ fn slots(state: &RailState) -> Vec<Slot> {
         },
         Slot {
             tool: RailTool::Shape,
-            icon: &icons::RECTANGLE_SHAPE,
+            icon: &icons::SHAPE_SQUARE,
             name: "Geometric Shapes",
             tip: "Geometric Shape (Line, Polyline, Bezier, Ellipse, Rect, Polygon, Star, Arrow)",
             active: state.shape_tool,
@@ -119,7 +155,7 @@ fn slots(state: &RailState) -> Vec<Slot> {
             badge: Badge::None,
             divider_before: false,
         },
-    ];
+    ]);
 
     if !state.model {
         slots.push(Slot {
@@ -143,15 +179,6 @@ fn slots(state: &RailState) -> Vec<Slot> {
     }
 
     slots.extend([
-        Slot {
-            tool: RailTool::MagicWand,
-            icon: &icons::AUTOMATIC,
-            name: "Magic Wand",
-            tip: "Magic Wand selection",
-            active: state.select_kind == Some(SelectKind::Automatic),
-            badge: Badge::None,
-            divider_before: false,
-        },
         Slot {
             tool: RailTool::Eyedropper,
             icon: &icons::GESTURE_EYEDROPPER,
@@ -179,7 +206,9 @@ fn slots(state: &RailState) -> Vec<Slot> {
             badge: Badge::None,
             divider_before: false,
         },
-        Slot {
+    ]);
+    if !state.studio_dock_shown {
+        slots.push(Slot {
             tool: RailTool::Comic,
             icon: &icons::SHAPE_ELLIPSE,
             name: "Comic & Manga Tools",
@@ -187,8 +216,8 @@ fn slots(state: &RailState) -> Vec<Slot> {
             active: state.comic_open,
             badge: Badge::None,
             divider_before: false,
-        },
-    ]);
+        });
+    }
     slots
 }
 
@@ -245,6 +274,7 @@ pub fn show(
         .fixed_pos(area.min)
         .default_size(area.size())
         .constrain(false)
+        .fade_in(false)
         .order(Order::Middle)
         .show(ctx, |ui| {
             ui.set_max_size(area.size());
@@ -352,5 +382,20 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(fired, None);
+    }
+
+    #[test]
+    fn tool_rail_avoids_duplicating_top_bar_or_studio_comic_tab() {
+        let docked_rail =
+            slots(&RailState { include_paint_tools: true, studio_dock_shown: true, ..RailState::default() });
+        assert!(docked_rail.iter().any(|s| s.tool == RailTool::Paint));
+        assert!(docked_rail.iter().any(|s| s.tool == RailTool::Smudge));
+        assert!(docked_rail.iter().any(|s| s.tool == RailTool::Erase));
+        assert!(!docked_rail.iter().any(|s| s.tool == RailTool::Comic));
+
+        let compact_menu =
+            slots(&RailState { include_paint_tools: false, studio_dock_shown: false, ..RailState::default() });
+        assert!(!compact_menu.iter().any(|s| s.tool == RailTool::Paint));
+        assert!(compact_menu.iter().any(|s| s.tool == RailTool::Comic));
     }
 }

@@ -42,6 +42,8 @@ pub struct Lit {
     /// A panel takes the highlight from the current tool while open.
     pub panel_open: bool,
     pub brush_context: bool,
+    /// When `true`, `Paint` / `Smudge` / `Erase` live in the vertical Tool Rail rather than the top bar.
+    pub paint_tools_in_rail: bool,
 }
 
 /// The button tapped on the top bar, if any, and where each one is (points); the one held down
@@ -255,12 +257,15 @@ pub fn top_bar(
                 Stroke::new(1.0, argb(pc::COLOR_RING)),
             );
         }
-        let tools = [
-            (BarButton::Layers, &icons::LAYERS, lit.layers),
+        let paint_tools = [
             (BarButton::Erase, &icons::ERASE, !lit.panel_open && tool == ToolKind::Erase),
             (BarButton::Smudge, &icons::SMUDGE, !lit.panel_open && tool == ToolKind::Smudge),
             (BarButton::Paint, &icons::BRUSH, !lit.panel_open && tool == ToolKind::Paint),
         ];
+        let mut tools = vec![(BarButton::Layers, &icons::LAYERS, lit.layers)];
+        if !lit.paint_tools_in_rail {
+            tools.extend(paint_tools);
+        }
         for (which, icon, on) in tools {
             x -= pc::BAR_BUTTON_WIDTH + tool_gap;
             let rect = button(x, pc::BAR_BUTTON_WIDTH);

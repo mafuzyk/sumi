@@ -105,12 +105,13 @@ impl ShapeTool {
         ctx: &egui::Context,
         _look: &mut Look,
         session: &CanvasSession,
-        bar_top: f32,
+        canvas_rect: Rect,
         paint_rgb: [f32; 3],
     ) -> bool {
         if !self.on {
             return false;
         }
+        let bar_top = canvas_rect.top();
         let mut changed = false;
 
         // Keyboard shortcuts: Enter commits, Escape cancels active shape or closes tool,
@@ -159,8 +160,8 @@ impl ShapeTool {
             }
         }
 
-        // Floating toolbar at the bottom center of the window.
-        let toolbar_rect = self.show_toolbar(ctx, session, &mut changed);
+        // Floating toolbar at the bottom center of the canvas viewport.
+        let toolbar_rect = self.show_toolbar(ctx, session, canvas_rect, &mut changed);
 
         // Pointer interaction on the canvas area (skip if pointer is over UI panels/toolbar).
         if !self.pointer_suppressed {
@@ -353,12 +354,20 @@ impl ShapeTool {
         }
     }
 
-    fn show_toolbar(&mut self, ctx: &egui::Context, session: &CanvasSession, changed: &mut bool) -> Rect {
-        let screen = ctx.content_rect();
-        let width = 660.0_f32.min((screen.width() - 24.0).max(320.0));
+    fn show_toolbar(
+        &mut self,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        canvas_rect: Rect,
+        changed: &mut bool,
+    ) -> Rect {
+        let width = 660.0_f32.min((canvas_rect.width() - 24.0).max(320.0));
         let height = 78.0;
         let rect = Rect::from_min_size(
-            pos2(screen.center().x - width * 0.5, (screen.bottom() - height - 14.0).max(screen.top() + 56.0)),
+            pos2(
+                canvas_rect.center().x - width * 0.5,
+                (canvas_rect.bottom() - height - 14.0).max(canvas_rect.top() + 8.0),
+            ),
             vec2(width, height),
         );
         let dim = panel::chrome_dim(ctx);
@@ -565,7 +574,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let mut output = ctx.run_ui(raw, |ui| {
-            let _ = tool.show(ui.ctx(), &mut look, &session, 52.0, [0.9, 0.2, 0.2]);
+            let _ = tool.show(ui.ctx(), &mut look, &session, screen.with_min_y(52.0), [0.9, 0.2, 0.2]);
         });
         output.textures_delta.clear();
         assert!(tool.active.is_some());

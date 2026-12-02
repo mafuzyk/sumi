@@ -250,6 +250,7 @@ impl Selection {
     }
 
     /// Opens directly in a specific selection mode (e.g. `SelectKind::Automatic` Magic Wand).
+    #[allow(dead_code)]
     pub fn open_kind(&mut self, session: &CanvasSession, kind: SelectKind) {
         self.removes = false;
         self.lasso = None;
@@ -267,6 +268,7 @@ impl Selection {
         self.on.then_some(self.lasso).flatten()
     }
 
+    #[allow(dead_code)]
     pub fn active_kind(&self) -> Option<SelectKind> {
         (self.on && self.lasso.is_none()).then_some(self.kind)
     }
@@ -383,7 +385,8 @@ impl Selection {
         bar_top: f32,
         model: bool,
     ) -> Option<bool> {
-        self.show_with_paint(ctx, look, session, bar_top, model, [0.85, 0.35, 0.45], 1.0)
+        let canvas_rect = ctx.content_rect().with_min_y(bar_top);
+        self.show_with_paint(ctx, look, session, canvas_rect, model, [0.85, 0.35, 0.45], 1.0)
     }
 
     /// As [`Self::show`], using `paint_rgb` and `paint_opacity` for live ibisPaint / Sumi Legacy
@@ -394,11 +397,12 @@ impl Selection {
         ctx: &egui::Context,
         look: &mut Look,
         session: &CanvasSession,
-        bar_top: f32,
+        canvas_rect: Rect,
         model: bool,
         paint_rgb: [f32; 3],
         paint_opacity: f32,
     ) -> Option<bool> {
+        let bar_top = canvas_rect.top();
         if !self.on {
             self.cancel_polyline();
             self.taken.clear();
@@ -424,7 +428,7 @@ impl Selection {
             self.taken_at = Some(at);
         }
         let mut x_ray_set = None;
-        self.overlay(ctx, session, bar_top, paint_rgb, paint_opacity);
+        self.overlay(ctx, session, canvas_rect, paint_rgb, paint_opacity);
         let drawing = !session.freehand_path().is_empty();
         // Direct Tool Rail Lasso Fill / Erase runs like ibisPaint: live fill preview + touch/pen
         // commit on lift, with Escape cancelling the in-flight stroke or leaving the tool, and no
@@ -848,10 +852,11 @@ impl Selection {
         &mut self,
         ctx: &egui::Context,
         session: &CanvasSession,
-        bar_top: f32,
+        canvas_rect: Rect,
         paint_rgb: [f32; 3],
         paint_opacity: f32,
     ) {
+        let bar_top = canvas_rect.top();
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("selection overlay")));
         // the strokes the selection takes on a plugin's layer: their box, as the transform box shows
@@ -966,8 +971,7 @@ impl Selection {
             let arm = 8.0;
             painter.line_segment([p - vec2(arm, 0.0), p + vec2(arm, 0.0)], Stroke::new(1.0, argb(DASH)));
             painter.line_segment([p - vec2(0.0, arm), p + vec2(0.0, arm)], Stroke::new(1.0, argb(DASH)));
-            let screen = ctx.content_rect();
-            let band = Rect::from_min_size(pos2(screen.left(), bar_top), vec2(screen.width(), 24.0));
+            let band = Rect::from_min_size(pos2(canvas_rect.left(), bar_top), vec2(canvas_rect.width(), 24.0));
             painter.rect_filled(band, 0, argb(MESSAGE_BAR));
             let reading = format!("Selection Threshold {:.1}%", (threshold * 1000.0).round() / 10.0);
             text(&painter, band.center(), Align2::CENTER_CENTER, &reading, 14.0, Weight::Regular, argb(MESSAGE_TEXT));
@@ -1968,7 +1972,7 @@ mod tests {
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let mut output = ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx().clone();
-            _ = selection.show_with_paint(&ctx, &mut look, &session, 44.0, false, [0.8, 0.2, 0.3], 0.9);
+            _ = selection.show_with_paint(&ctx, &mut look, &session, screen, false, [0.8, 0.2, 0.3], 0.9);
         });
         let mut has_toolbar_text = false;
         for clipped in &output.shapes {
