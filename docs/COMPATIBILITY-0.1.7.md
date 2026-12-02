@@ -10,7 +10,7 @@ Release candidate scope: milestones **0.1.4** (Stability), **0.1.5** (Drawing To
 |---|---|---|---|
 | **Windows (`x86_64-pc-windows-msvc`)** | Desktop (`sumi-desktop`, `eframe`/`winit`) | Vulkan / DX12 (`wgpu`) | Verified (`cargo test --workspace --locked`, release build, headless Vulkan captures) |
 | **Linux (`x86_64-unknown-linux-gnu`)** | Desktop (`sumi-desktop`, `eframe`/`winit`) | Vulkan (`wgpu`) | Verified in WSL2 Arch container (`sumi-engine`, `sumi-android`, `sumi-desktop`, `packaging/linux/test_packaging.py`) |
-| **Android ARM64 (`aarch64-linux-android`)** | Experimental Track A Native (`crates/android`, `mobile/android`) | Vulkan / OpenGL ES (`wgpu` + `ndk-glue`/`android-activity`) | Cross-check & unit tests verified (`aarch64-linux-android`); APK runtime on physical ARM64 device remains an open release gate |
+| **Android ARM64 (`aarch64-linux-android`)** | Experimental Track A Rust runtime (`crates/android`) | Vulkan / OpenGL ES (`wgpu`) | Cross-check (`aarch64-linux-android`) & host GPU/gesture unit tests verified; native host/APK & physical ARM64 device runtime remain open gates |
 | **macOS (`aarch64` / `x86_64`)** | Desktop (`sumi-desktop`) | Metal (`wgpu`) | Source support via `wgpu`; unverified in this CI environment |
 
 ---
@@ -44,5 +44,5 @@ Release candidate scope: milestones **0.1.4** (Stability), **0.1.5** (Drawing To
 ## 4. Open Pre-Public-Release Gates
 
 1. **Physical Android ARM64 hardware run**: Execute APK build with Android NDK/SDK and validate surface recreation, multi-touch pan/zoom/rotate, two/three-finger undo/redo, stylus pressure, and palm rejection on physical ARM64 hardware (`adb`/NDK absent in current workstation).
-2. **Windows `.msi` packaging**: WiX Toolset (`wix`) is not installed in the current environment; portable ZIP/binary (`target/release/sumi.exe`) is built instead.
+2. **Windows `.msi` / Linux `.deb` & `.AppImage` packaging**: `wix` (WiX Toolset v5), `nfpm`, and `appimagetool` are not installed locally; reproducible portable archives (`sumi-0.1.7-windows-x64-portable.zip` and `sumi-0.1.7-linux-x86_64.tar.gz`) are built in `dist/` instead.
 3. **AUR metadata update (`packaging/aur/`)**: `PKGBUILD` and `.SRCINFO` remain at `0.1.3` intentionally until the tagged public `0.1.7` release tarball SHA-256 is finalized and user authorization to publish is given.
