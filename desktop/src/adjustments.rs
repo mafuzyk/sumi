@@ -35,8 +35,11 @@ const HUE_STOPS: [u32; 7] = [0xFFFF0000, 0xFFFFFF00, 0xFF00FF00, 0xFF00FFFF, 0xF
 fn icon(a: Adjustment) -> &'static Icon {
     match a {
         Adjustment::Hsb => &icons::ADJUST_HSB,
+        Adjustment::BrightnessContrast => &icons::ADJUST_HSB,
+        Adjustment::Levels => &icons::ADJUST_CURVES,
         Adjustment::ColorBalance => &icons::ADJUST_BALANCE,
         Adjustment::Curves => &icons::ADJUST_CURVES,
+        Adjustment::Grayscale => &icons::ADJUST_GRADIENT,
         Adjustment::GradientMap => &icons::ADJUST_GRADIENT,
         Adjustment::GaussianBlur => &icons::ADJUST_BLUR,
         Adjustment::MotionBlur => &icons::ADJUST_MOTION,
@@ -44,6 +47,9 @@ fn icon(a: Adjustment) -> &'static Icon {
         Adjustment::Noise => &icons::ADJUST_NOISE,
         Adjustment::Sharpen => &icons::ADJUST_SHARPEN,
         Adjustment::Bloom => &icons::ADJUST_BLOOM,
+        Adjustment::DropShadow => &icons::ADJUST_BLOOM,
+        Adjustment::Mosaic => &icons::ADJUST_HALFTONE,
+        Adjustment::FocusLines => &icons::ADJUST_MOTION,
         Adjustment::Glitch => &icons::ADJUST_GLITCH,
         Adjustment::Halftone => &icons::ADJUST_HALFTONE,
         Adjustment::ChromaticAberration => &icons::ADJUST_CHROMATIC,

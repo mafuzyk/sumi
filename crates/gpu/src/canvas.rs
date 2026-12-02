@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
 use sumi_engine::animation::{self, FrameLook};
 use sumi_engine::brush::{BRUSH_BEHIND, Brush, GRAIN_LINEAR_HEIGHT, GrainMode, Rendering, Source, run_out};
-use sumi_engine::document::{BlendMode, Document, Layer, LayerId, LayerKind};
+use sumi_engine::document::{AdjustmentSpec, BlendMode, Document, Layer, LayerId, LayerKind};
 use sumi_engine::geom::{Affine, IRect};
 use sumi_engine::stroke::{MOST_ROUNDNESS, Stamp};
 use sumi_engine::textures::{self, GrayImage, TEXTURE_SIZE};
@@ -1702,6 +1702,27 @@ pub enum Filter {
     /// the block size (0..1), wave the amplitude and frequency (0..1), diverge the red, green and
     /// blue shifts (−1..1). `zoom` (0..1) scales the pattern; `seed` varies it.
     Glitch { kind: u32, amount: f32, values: [f32; 3], zoom: f32, seed: f32 },
+    /// Input/output black & white levels with gamma curve.
+    Levels { in_black: f32, in_white: f32, gamma: f32, out_black: f32, out_white: f32 },
+    /// Linear brightness (`-1..1`) and contrast (`-1..1`).
+    BrightnessContrast { brightness: f32, contrast: f32 },
+    /// Channel-weighted grayscale with mix amount (`0..1`).
+    Grayscale { weights: [f32; 3], amount: f32 },
+    /// Drop shadow or outer glow behind source pixels.
+    DropShadow { offset: [f32; 2], sigma: f32, opacity: f32, color: [f32; 3], glow: bool },
+    /// Pixelation mosaic with cell size in canvas pixels (`>= 2`).
+    Mosaic { cell_size: f32 },
+    /// Manga radial focus lines or horizontal speed lines.
+    FocusLines {
+        centre: [f32; 2],
+        density: f32,
+        inner_radius: f32,
+        thickness: f32,
+        opacity: f32,
+        color: [f32; 3],
+        seed: f32,
+        radial: bool,
+    },
 }
 
 /// How a liquify stamp moves what is under it.
@@ -1793,6 +1814,20 @@ struct FilterUniform {
     b: [f32; 4],
     size: [f32; 4],
     c: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AdjLayerUniform {
+    kind: u32,
+    blend: u32,
+    flags: u32,
+    opacity: f32,
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    stroke_opacity: f32,
+    _pad: [f32; 3],
 }
 
 struct LayerGpu {
@@ -1899,6 +1934,9 @@ pub(crate) struct Pipelines {
     crop: wgpu::RenderPipeline,
     /// Adjustments: the copy alone, and the passes.
     before_layout: wgpu::BindGroupLayout,
+    /// Persistent non-destructive adjustment layer compositing pass.
+    adj_layer_layout: wgpu::BindGroupLayout,
+    adj_layer: wgpu::RenderPipeline,
     /// Adjustment passes by their fragment entry.
     filters: HashMap<&'static str, wgpu::RenderPipeline>,
     /// What every adjustment's passes are laid out by, a plugin's filter too.
@@ -2032,6 +2070,8 @@ pub struct Canvas {
     /// The curves or gradient adjustments read (256 RGBA8 entries).
     table: wgpu::Texture,
     table_view: wgpu::TextureView,
+    /// Per-layer cached 256×1 RGBA8 LUT textures for persistent `Curves` adjustment layers.
+    adj_luts: HashMap<LayerId, (u64, wgpu::Texture, wgpu::TextureView)>,
     selection: Option<SelectionGpu>,
     /// Shapes, grains and the selection for the stamp shader.
     brush_bind: wgpu::BindGroup,
@@ -2382,6 +2422,7 @@ impl Canvas {
             filter_keeps_alpha: false,
             table,
             table_view,
+            adj_luts: HashMap::new(),
             selection: None,
             brush_bind,
             stroke_bind,
@@ -5349,6 +5390,7 @@ impl Canvas {
             gpu.queue.write_buffer(&self.wet_params, 0, &wet_uniforms.data);
         }
         self.make_groups(device, group_levels(doc));
+        self.sync_adjustment_luts(gpu, doc);
         // the drafts this render shows (a handful of layers' ids; none but for the window)
         let drafts = if drafts_shown { self.drafts.clone() } else { HashSet::new() };
         self.ensure_caches(gpu, doc, &mut encoder, &mut uniforms, &drafts);
@@ -6246,6 +6288,9 @@ impl Canvas {
                     LayerKind::Group => {
                         self.draw_group_onto(device, encoder, uniforms, doc, child_id, into);
                     }
+                    LayerKind::Adjustment => {
+                        self.apply_adjustment_onto(device, encoder, uniforms, doc, child, into);
+                    }
                     LayerKind::Mask => {}
                 }
             }
@@ -6469,9 +6514,41 @@ impl Canvas {
                 "fs_balance",
                 FilterUniform { a: [s0, s1, s2, 0.0], b: [m0, m1, m2, 0.0], size: full, c: [h0, h1, h2, 0.0] },
             ),
+            Filter::Levels { in_black, in_white, gamma, out_black, out_white } => {
+                ("fs_levels", values([in_black, in_white, gamma, 0.0], [out_black, out_white, 0.0, 0.0]))
+            }
+            Filter::BrightnessContrast { brightness, contrast } => {
+                ("fs_brightness_contrast", values([brightness, contrast, 0.0, 0.0], [0.0; 4]))
+            }
+            Filter::Grayscale { weights: [wr, wg, wb], amount } => {
+                ("fs_grayscale", values([wr, wg, wb, amount], [0.0; 4]))
+            }
+            Filter::DropShadow { offset: [ox, oy], sigma: _, opacity, color: [cr, cg, cb], glow } => {
+                ("fs_drop_shadow", values([ox, oy, opacity, if glow { 1.0 } else { 0.0 }], [cr, cg, cb, 0.0]))
+            }
+            Filter::Mosaic { cell_size } => ("fs_mosaic", values([cell_size.max(2.0), 0.0, 0.0, 0.0], [0.0; 4])),
+            Filter::FocusLines {
+                centre: [cx, cy],
+                density,
+                inner_radius,
+                thickness,
+                opacity,
+                color: [cr, cg, cb],
+                seed,
+                radial,
+            } => (
+                "fs_focus_lines",
+                FilterUniform {
+                    a: [cx, cy, density, inner_radius],
+                    b: [thickness, opacity, seed, if radial { 1.0 } else { 0.0 }],
+                    size: full,
+                    c: [cr, cg, cb, 0.0],
+                },
+            ),
         };
         let blurred = match filter {
             Filter::Blur { sigma } | Filter::Bloom { sigma, .. } => self.blur_copy(gpu, encoder, uniforms, sigma),
+            Filter::DropShadow { sigma, .. } if sigma > 0.25 => self.blur_copy(gpu, encoder, uniforms, sigma),
             _ => None,
         };
         let Some(pipeline) = self.pipelines.filters.get(pass) else { return };
@@ -7515,6 +7592,9 @@ impl Canvas {
                 LayerKind::Paint => {
                     self.composite_layer(device, doc, encoder, uniforms, rect, layer, look, stack, current)
                 }
+                LayerKind::Adjustment => {
+                    self.composite_adjustment(device, doc, encoder, uniforms, rect, layer, look, stack, current)
+                }
                 LayerKind::Group => {
                     if !layer.visible || layer.opacity <= 0.0 {
                         continue;
@@ -7647,6 +7727,175 @@ impl Canvas {
             stack,
             current,
         );
+    }
+
+    /// Ensures cached 256×1 RGBA8 LUT textures exist and are current for every `Curves`
+    /// adjustment layer in `doc`, pruning textures for removed layers.
+    fn sync_adjustment_luts(&mut self, gpu: &Gpu, doc: &Document) {
+        let mut active_curves = HashSet::new();
+        for layer in doc.layers() {
+            if layer.kind != LayerKind::Adjustment {
+                continue;
+            }
+            let Some(adj) = layer.adjustment.as_ref() else { continue };
+            let AdjustmentSpec::Curves { all, red, green, blue } = &adj.spec else { continue };
+            active_curves.insert(layer.id);
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{all:?}{red:?}{green:?}{blue:?}").hash(&mut h);
+            let fp = h.finish();
+            if self.adj_luts.get(&layer.id).is_some_and(|(kept, _, _)| *kept == fp) {
+                continue;
+            }
+            let to_pairs = |pts: &[[f32; 2]]| -> Vec<(f32, f32)> { pts.iter().map(|&[x, y]| (x, y)).collect() };
+            let t_all = sumi_engine::tone::curve_table(&to_pairs(all));
+            let t_r = sumi_engine::tone::curve_table(&to_pairs(red));
+            let t_g = sumi_engine::tone::curve_table(&to_pairs(green));
+            let t_b = sumi_engine::tone::curve_table(&to_pairs(blue));
+            let mut rgba = [0u8; 256 * 4];
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *px = [
+                    t_r.get(i).copied().unwrap_or(0),
+                    t_g.get(i).copied().unwrap_or(0),
+                    t_b.get(i).copied().unwrap_or(0),
+                    t_all.get(i).copied().unwrap_or(0),
+                ];
+            }
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("adjustment curve lut"),
+                size: wgpu::Extent3d { width: 256, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: LAYER_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            gpu.queue.write_texture(
+                tex.as_image_copy(),
+                &rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(1) },
+                wgpu::Extent3d { width: 256, height: 1, depth_or_array_layers: 1 },
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.adj_luts.insert(layer.id, (fp, tex, view));
+        }
+        self.adj_luts.retain(|id, _| active_curves.contains(id));
+    }
+
+    /// Composites one persistent [`LayerKind::Adjustment`] layer over `stack` inside `rect`.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_adjustment(
+        &self,
+        device: &wgpu::Device,
+        doc: &Document,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        rect: IRect,
+        layer: &Layer,
+        look: Look,
+        stack: &Stack<'_>,
+        current: &mut usize,
+    ) {
+        let clip = doc.clip_base(layer.id);
+        let clip_layer = clip.and_then(|id| doc.layer(id));
+        let clip_opacity = clip_layer.map_or(1.0, |l| if l.visible { l.opacity.clamp(0.0, 1.0) } else { 0.0 });
+        let opacity = layer.opacity.clamp(0.0, 1.0) * look.opacity * clip_opacity;
+        if !layer.visible || opacity <= 0.0 {
+            return;
+        }
+        let Some(adj) = layer.adjustment.as_ref() else { return };
+        let Some(mut uniform) = adjustment_layer_uniform(&adj.spec, layer.blend, opacity) else { return };
+
+        let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
+        let clip_mask_view = clip
+            .and_then(|b| doc.mask_of(b))
+            .filter(|m| doc.layer(*m).is_some_and(|l| l.visible))
+            .and_then(|m| self.layers.get(&m))
+            .map(|m| &m.view);
+        let mask = doc.mask_of(layer.id).filter(|m| doc.layer(*m).is_some_and(|l| l.visible));
+        let mask_view = mask.and_then(|m| self.layers.get(&m)).map(|m| &m.view);
+        let stroke = self.active.filter(|s| Some(s.layer) == mask && !s.pencil);
+
+        let mut flags = 0u32;
+        if mask_view.is_some() {
+            flags |= 1;
+        }
+        if let Some(st) = stroke {
+            flags |= 2;
+            if st.style.tool == StrokeTool::Erase {
+                flags |= 4;
+            }
+            uniform.stroke_opacity = st.style.opacity.clamp(0.0, 1.0);
+        }
+        if clip.is_some() {
+            flags |= 8;
+            if clip_mask_view.is_some() {
+                flags |= 16;
+            }
+        }
+        uniform.flags = flags;
+
+        let lut_view = self.adj_luts.get(&layer.id).map_or(&self.table_view, |(_, _, v)| v);
+        let (below_view, target_view) =
+            if *current == 0 { (stack.first.1, stack.second().1) } else { (stack.second().1, stack.first.1) };
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("adjustment layer"),
+            layout: &self.pipelines.adj_layer_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(below_view) },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(mask_view.unwrap_or(&self.stroke_view)),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.stroke_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(clip_view) },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(clip_mask_view.unwrap_or(&self.stroke_view)),
+                },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut_view) },
+            ],
+        });
+        let offset = uniforms.push(&uniform);
+        let mut pass = render_pass(encoder, "adjustment layer", target_view, wgpu::LoadOp::Load);
+        scissor(&mut pass, rect);
+        pass.set_pipeline(&self.pipelines.adj_layer);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+        pass.draw(0..3, 0..1);
+        *current = 1 - *current;
+    }
+
+    /// Applies an adjustment layer directly onto paint texture `into` (used when flattening a
+    /// pass-through group into a single layer).
+    fn apply_adjustment_onto(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        doc: &Document,
+        layer: &Layer,
+        into: LayerId,
+    ) {
+        let Some(target) = self.layers.get(&into) else { return };
+        let (scratch_tex, scratch_view) = self.scratch.get(device);
+        let full = self.full();
+        encoder.copy_texture_to_texture(
+            copy_at(&target.texture, 0, 0),
+            copy_at(scratch_tex, 0, 0),
+            extent(self.width, self.height),
+        );
+        let stack = Stack { first: (scratch_tex, scratch_view), second: Second::Made(&target.texture, &target.view) };
+        let mut current = 0usize;
+        self.composite_adjustment(device, doc, encoder, uniforms, full, layer, Look::PLAIN, &stack, &mut current);
+        if current == 0 {
+            encoder.copy_texture_to_texture(
+                copy_at(scratch_tex, 0, 0),
+                copy_at(&target.texture, 0, 0),
+                extent(self.width, self.height),
+            );
+        }
     }
 
     /// `view` (a layer or a group's result) drawn onto a stack: "over" for normal, else blended
@@ -9139,6 +9388,25 @@ impl Pipelines {
             label: Some("adjustment copy"),
             entries: &[tex_entry(0), tex_entry(1)],
         });
+        let adj_layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("adjustment layer"),
+            entries: &[tex_entry(0), tex_entry(1), tex_entry(2), tex_entry(3), tex_entry(4), tex_entry(5)],
+        });
+        let adj_layer_module = module(
+            "adjustment layer",
+            concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/adjustment_layer.wgsl")),
+        );
+        let adj_layer_pipeline_layout = layout("adjustment layer", &[Some(&adj_layer_layout), Some(&uniform_layout)]);
+        let adj_layer = blended_pipeline(
+            device,
+            kept,
+            &adj_layer_pipeline_layout,
+            &adj_layer_module,
+            "adjustment layer",
+            ("vs_adj_layer", "fs_adj_layer"),
+            LAYER_FORMAT,
+            None,
+        );
         let filter_pipeline_layout =
             layout("adjustment", &[Some(&transform_layout), Some(&uniform_layout), Some(&before_layout)]);
         let bounds_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -9452,6 +9720,8 @@ impl Pipelines {
             crop_layout,
             crop,
             before_layout,
+            adj_layer_layout,
+            adj_layer,
             filters,
             filter_layout: filter_pipeline_layout,
             liquify_stamp,
@@ -9587,7 +9857,7 @@ const ADD: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-const FILTER_PASSES: [&str; 17] = [
+const FILTER_PASSES: [&str; 23] = [
     "fs_glitch",
     "fs_clone",
     "fs_liquified",
@@ -9605,6 +9875,12 @@ const FILTER_PASSES: [&str; 17] = [
     "fs_curves",
     "fs_gradient",
     "fs_balance",
+    "fs_levels",
+    "fs_brightness_contrast",
+    "fs_grayscale",
+    "fs_drop_shadow",
+    "fs_mosaic",
+    "fs_focus_lines",
 ];
 
 /// A full-screen pipeline (no vertex buffers) with its blending.
@@ -10239,9 +10515,47 @@ fn group_levels(doc: &Document) -> usize {
 
 /// Whether item `id` composited over transparency, then over what is below, shows as it does
 /// composited straight onto it: normal, and if a group passing through, only of such items.
+fn adjustment_layer_uniform(spec: &AdjustmentSpec, blend: BlendMode, opacity: f32) -> Option<AdjLayerUniform> {
+    let base = |kind: u32, a: [f32; 4], b: [f32; 4], c: [f32; 4]| AdjLayerUniform {
+        kind,
+        blend: blend.id(),
+        flags: 0,
+        opacity,
+        a,
+        b,
+        c,
+        stroke_opacity: 0.0,
+        _pad: [0.0; 3],
+    };
+    Some(match *spec {
+        AdjustmentSpec::Hsb { hue, saturation, brightness } => {
+            base(0, [hue * std::f32::consts::PI, saturation, brightness, 0.0], [0.0; 4], [0.0; 4])
+        }
+        AdjustmentSpec::BrightnessContrast { brightness, contrast } => {
+            base(1, [brightness, contrast, 0.0, 0.0], [0.0; 4], [0.0; 4])
+        }
+        AdjustmentSpec::Levels { in_black, in_white, gamma, out_black, out_white } => {
+            base(2, [in_black, in_white, gamma, 0.0], [out_black, out_white, 0.0, 0.0], [0.0; 4])
+        }
+        AdjustmentSpec::ColorBalance { shadows: [s0, s1, s2], midtones: [m0, m1, m2], highlights: [h0, h1, h2] } => {
+            base(3, [s0, s1, s2, 0.0], [m0, m1, m2, 0.0], [h0, h1, h2, 0.0])
+        }
+        AdjustmentSpec::Grayscale { weights: [wr, wg, wb], amount } => {
+            base(4, [wr, wg, wb, amount], [0.0; 4], [0.0; 4])
+        }
+        AdjustmentSpec::Invert { amount } => base(5, [amount, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]),
+        AdjustmentSpec::Posterize { levels } => {
+            base(6, [levels.clamp(2, 32) as f32, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4])
+        }
+        AdjustmentSpec::Curves { .. } => base(7, [0.0; 4], [0.0; 4], [0.0; 4]),
+        AdjustmentSpec::Unknown => return None,
+    })
+}
+
 fn plain(doc: &Document, id: LayerId) -> bool {
     match doc.layer(id) {
         Some(l) if l.kind == LayerKind::Mask => true,
+        Some(l) if l.kind == LayerKind::Adjustment => false,
         Some(l) if l.blend != BlendMode::Normal => false,
         Some(l) if l.passes_through() => doc.members(Some(id)).iter().all(|m| plain(doc, *m)),
         _ => true,
@@ -10253,7 +10567,7 @@ fn item_layers(doc: &Document, item: LayerId) -> Vec<LayerId> {
     let mut layers = vec![item];
     match doc.layer(item).map(|l| l.kind) {
         Some(LayerKind::Group) => layers.extend(doc.contents(item)),
-        Some(LayerKind::Paint) => layers.extend(doc.mask_of(item)),
+        Some(LayerKind::Paint | LayerKind::Adjustment) => layers.extend(doc.mask_of(item)),
         _ => {}
     }
     layers

@@ -236,6 +236,10 @@ impl Toolbars {
         let screen = ctx.content_rect();
         let wide = screen.width() > screen.height();
         match shown.adjustment {
+            Some(sumi_core::Adjustment::BrightnessContrast) => brightness_contrast(ctx, session, shown, screen, wide),
+            Some(sumi_core::Adjustment::Levels) => levels_panel(ctx, session, shown, screen, wide),
+            Some(sumi_core::Adjustment::DropShadow) => drop_shadow(ctx, session, shown, screen, wide),
+            Some(sumi_core::Adjustment::FocusLines) => focus_lines(ctx, session, shown, screen, wide),
             Some(sumi_core::Adjustment::Glitch) => glitch(ctx, look, session, shown, screen, wide),
             Some(sumi_core::Adjustment::Noise) => self.noise(ctx, look, session, shown, screen, wide),
             Some(sumi_core::Adjustment::Bloom) => bloom(ctx, session, shown, screen, wide),
@@ -819,6 +823,155 @@ fn perspective(ctx: &egui::Context, look: &mut Look, session: &CanvasSession, sh
         let chosen = PERSPECTIVE_KINDS.iter().position(|k| k.0 == shown.perspective_kind).unwrap_or(0);
         if let Some(i) = kinds_switch(ui, look, pos2(rect.center().x, rect.top() + 16.0), 460.0, &kinds, chosen) {
             session.adjustment_perspective_kind(PERSPECTIVE_KINDS.get(i).map_or(PerspectiveKind::Positional, |k| k.0));
+        }
+    });
+}
+
+/// Brightness & Contrast toolbar: two bidirectional sliders (-100%..+100%, 0.5 = 0%).
+fn brightness_contrast(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect, wide: bool) {
+    let rect = if wide { panel_rect(screen, 668.0, 95.0) } else { panel_rect(screen, 532.0, 158.0) };
+    let b = shown.brightness_contrast.first().copied().unwrap_or(0.5);
+    let c = shown.brightness_contrast.get(1).copied().unwrap_or(0.5);
+    panel(ctx, "brightness contrast toolbar", rect, |ui| {
+        let items = [("Brightness", b), ("Contrast", c)];
+        for (i, (label, val)) in items.into_iter().enumerate() {
+            let signed = (val - 0.5) * 2.0;
+            let text_val = format!("{:+}%", (signed * 100.0).round() as i32);
+            let (at, w) = if wide {
+                (pos2(rect.left() + 24.0 + i as f32 * 320.0, rect.top() + 20.0), 300.0)
+            } else {
+                (pos2(rect.center().x - 250.0, rect.top() + 18.0 + i as f32 * 64.0), 500.0)
+            };
+            if let Some(next_signed) = option_slider(ui, at, w, label, signed, &text_val, true, LABEL) {
+                let norm = (next_signed * 0.5 + 0.5).clamp(0.0, 1.0);
+                if i == 0 {
+                    session.adjustment_brightness_contrast(norm, c);
+                } else {
+                    session.adjustment_brightness_contrast(b, norm);
+                }
+            }
+        }
+    });
+}
+
+/// Levels toolbar: Input Black, Gamma, Input White, Output Black, Output White.
+fn levels_panel(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect, wide: bool) {
+    let rect = if wide { panel_rect(screen, 980.0, 156.0) } else { panel_rect(screen, 532.0, 342.0) };
+    let vals = [
+        shown.levels.first().copied().unwrap_or(0.0),
+        shown.levels.get(1).copied().unwrap_or(0.5),
+        shown.levels.get(2).copied().unwrap_or(1.0),
+        shown.levels.get(3).copied().unwrap_or(0.0),
+        shown.levels.get(4).copied().unwrap_or(1.0),
+    ];
+    let labels = ["Input Black", "Gamma", "Input White", "Output Black", "Output White"];
+    panel(ctx, "levels toolbar", rect, |ui| {
+        for (i, label) in labels.iter().enumerate() {
+            let v = vals.get(i).copied().unwrap_or(0.5);
+            let display = if i == 1 {
+                let g = (10.0_f32).powf((v - 0.5) * 2.0);
+                format!("{g:.2}")
+            } else {
+                format!("{}", (v * 255.0).round() as i32)
+            };
+            let (at, w) = if wide {
+                if i < 3 {
+                    (pos2(rect.left() + 24.0 + i as f32 * 318.0, rect.top() + 18.0), 296.0)
+                } else {
+                    let col = i - 3;
+                    (pos2(rect.left() + 180.0 + col as f32 * 320.0, rect.top() + 82.0), 300.0)
+                }
+            } else {
+                (pos2(rect.center().x - 250.0, rect.top() + 16.0 + i as f32 * 62.0), 500.0)
+            };
+            if let Some(next) = option_slider(ui, at, w, label, v, &display, false, LABEL) {
+                session.adjustment_levels(i as u32, next);
+            }
+        }
+    });
+}
+
+/// Drop Shadow / Outer Glow toolbar: Offset X, Offset Y, Blur, Glow toggle.
+fn drop_shadow(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect, wide: bool) {
+    let rect = if wide { panel_rect(screen, 980.0, 95.0) } else { panel_rect(screen, 532.0, 272.0) };
+    let ox = shown.drop_shadow.first().copied().unwrap_or(0.58);
+    let oy = shown.drop_shadow.get(1).copied().unwrap_or(0.58);
+    let blur = shown.drop_shadow.get(2).copied().unwrap_or(0.3);
+    let glow = shown.drop_shadow.get(3).copied().unwrap_or(0.0) > 0.5;
+    panel(ctx, "drop shadow toolbar", rect, |ui| {
+        let sliders = [
+            ("Offset X", (ox - 0.5) * 2.0, format!("{:+}px", ((ox - 0.5) * 200.0).round() as i32), true),
+            ("Offset Y", (oy - 0.5) * 2.0, format!("{:+}px", ((oy - 0.5) * 200.0).round() as i32), true),
+            ("Blur", blur, self::shown(blur, true), false),
+        ];
+        for (i, (label, v, disp, both)) in sliders.into_iter().enumerate() {
+            let (at, w) = if wide {
+                (pos2(rect.left() + 20.0 + i as f32 * 265.0, rect.top() + 20.0), 245.0)
+            } else {
+                (pos2(rect.center().x - 250.0, rect.top() + 18.0 + i as f32 * 62.0), 500.0)
+            };
+            if let Some(next) = option_slider(ui, at, w, label, v, &disp, both, LABEL) {
+                let norm = if both { (next * 0.5 + 0.5).clamp(0.0, 1.0) } else { next };
+                session.adjustment_drop_shadow_value(i as u32, norm);
+            }
+        }
+        let toggle_rect = if wide {
+            Rect::from_min_size(pos2(rect.right() - 150.0, rect.center().y - 18.0), vec2(128.0, 36.0))
+        } else {
+            Rect::from_min_size(pos2(rect.center().x - 80.0, rect.bottom() - 52.0), vec2(160.0, 36.0))
+        };
+        ui.painter().rect_filled(toggle_rect, 18, if glow { argb(pc::ACCENT) } else { argb(PANEL_BUTTON) });
+        let ink = if glow { argb(pc::ACCENT_INK) } else { argb(PANEL_BUTTON_TEXT) };
+        text(
+            ui.painter(),
+            toggle_rect.center(),
+            Align2::CENTER_CENTER,
+            if glow { "Outer Glow" } else { "Drop Shadow" },
+            14.0,
+            Weight::Medium,
+            ink,
+        );
+        if ui.interact(toggle_rect, ui.scope_id().with("drop shadow glow"), Sense::click()).clicked() {
+            session.adjustment_drop_shadow_value(3, if glow { 0.0 } else { 1.0 });
+        }
+    });
+}
+
+/// Speed / Focus Lines toolbar: Inner Radius, Thickness, Radial vs Speed toggle.
+fn focus_lines(ctx: &egui::Context, session: &CanvasSession, shown: &AdjustShown, screen: Rect, wide: bool) {
+    let rect = if wide { panel_rect(screen, 820.0, 95.0) } else { panel_rect(screen, 532.0, 212.0) };
+    let inner = shown.focus_lines.first().copied().unwrap_or(0.35);
+    let thickness = shown.focus_lines.get(1).copied().unwrap_or(0.35);
+    let radial = shown.focus_lines.get(2).copied().unwrap_or(1.0) > 0.5;
+    panel(ctx, "focus lines toolbar", rect, |ui| {
+        let sliders = [("Inner Radius", inner), ("Thickness", thickness)];
+        for (i, (label, v)) in sliders.into_iter().enumerate() {
+            let (at, w) = if wide {
+                (pos2(rect.left() + 24.0 + i as f32 * 300.0, rect.top() + 20.0), 280.0)
+            } else {
+                (pos2(rect.center().x - 250.0, rect.top() + 18.0 + i as f32 * 62.0), 500.0)
+            };
+            if let Some(next) = option_slider(ui, at, w, label, v, &self::shown(v, true), false, LABEL) {
+                session.adjustment_focus_lines_value(i as u32, next);
+            }
+        }
+        let toggle_rect = if wide {
+            Rect::from_min_size(pos2(rect.right() - 176.0, rect.center().y - 18.0), vec2(152.0, 36.0))
+        } else {
+            Rect::from_min_size(pos2(rect.center().x - 84.0, rect.bottom() - 52.0), vec2(168.0, 36.0))
+        };
+        ui.painter().rect_filled(toggle_rect, 18, argb(pc::ACCENT));
+        text(
+            ui.painter(),
+            toggle_rect.center(),
+            Align2::CENTER_CENTER,
+            if radial { "Radial Focus" } else { "Speed Lines" },
+            14.0,
+            Weight::Medium,
+            argb(pc::ACCENT_INK),
+        );
+        if ui.interact(toggle_rect, ui.scope_id().with("focus lines mode"), Sense::click()).clicked() {
+            session.adjustment_focus_lines_value(2, if radial { 0.0 } else { 1.0 });
         }
     });
 }

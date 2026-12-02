@@ -1,7 +1,7 @@
 //! Layers: the list the layers panel shows and every change to it, each one undoable. A slider
 //! drag (opacity, background colour) is one undo step from where it began to `done`.
 
-use sumi_engine::document::{BlendMode, Document, LayerId, LayerKind, Unseen};
+use sumi_engine::document::{AdjustmentLayer, AdjustmentSpec, BlendMode, Document, LayerId, LayerKind, Unseen};
 
 use crate::CanvasSession;
 
@@ -47,6 +47,8 @@ pub struct LayerInfo {
     pub can_merge: bool,
     pub can_combine: bool,
     pub can_clip: bool,
+    /// Persistent non-destructive adjustment configuration when `kind == LayerType::Adjustment`.
+    pub adjustment: Option<AdjustmentLayer>,
 }
 
 /// A layer's pixels' version: new whenever they may have changed.
@@ -62,6 +64,7 @@ pub enum LayerType {
     Paint,
     Group,
     Mask,
+    Adjustment,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +188,14 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
                 row(O::Fill, "Fill Layer", None);
                 row(O::Clear, "Clear", None);
                 row(O::Invert, "Invert", None);
+            }
+        }
+        LayerType::Adjustment => {
+            if !masked && unlocked {
+                row(O::Mask, "Mask", None);
+            }
+            if l.can_clip && unlocked {
+                row(O::ClippingMask, "Clipping Mask", Some(l.clipped));
             }
         }
         LayerType::Paint => {
@@ -421,6 +432,7 @@ impl CanvasSession {
                     LayerKind::Paint => LayerType::Paint,
                     LayerKind::Group => LayerType::Group,
                     LayerKind::Mask => LayerType::Mask,
+                    LayerKind::Adjustment => LayerType::Adjustment,
                 },
                 parent: match l.kind {
                     LayerKind::Mask => l.parent.map(|p| p.0),
@@ -439,6 +451,7 @@ impl CanvasSession {
                 can_merge: st.doc.merge_target(l.id).is_some_and(|b| !st.doc.is_locked(b)),
                 can_combine: l.kind != LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !st.doc.is_locked(b)),
                 can_clip: st.doc.can_clip(l.id),
+                adjustment: l.adjustment.clone(),
             })
             .collect()
     }
@@ -869,6 +882,23 @@ impl CanvasSession {
             .then(|| if on { "Solo visibility on" } else { "Solo visibility off" }.to_owned())
     }
 
+    /// Adds a persistent, non-destructive adjustment layer above the current layer and makes it
+    /// current. Returns its id.
+    pub fn add_adjustment_layer(&self, name: Option<String>, spec: AdjustmentSpec) -> u64 {
+        self.change("adjustment layer", |d| Some(d.add_adjustment_layer(name.clone(), spec.clone()).0)).unwrap_or(0)
+    }
+
+    /// Updates an adjustment layer's live parameters; `done` ends a slider drag (one undo step
+    /// for the whole drag).
+    pub fn set_layer_adjustment(&self, id: u64, spec: AdjustmentSpec, done: bool) -> bool {
+        self.change_live("edit adjustment layer", done, |d| d.set_layer_adjustment(LayerId(id), spec.clone()))
+    }
+
+    /// Reads the adjustment configuration of layer `id`, if it is an adjustment layer.
+    pub fn layer_adjustment(&self, id: u64) -> Option<AdjustmentLayer> {
+        self.shared.lock().doc.layer(LayerId(id)).and_then(|l| l.adjustment.clone())
+    }
+
     /// Opacity 0..1; `done` ends the drag (one undo step for the whole drag).
     pub fn set_layer_opacity(&self, id: u64, opacity: f32, done: bool) -> bool {
         // a plugin moving picked layers together: each of them, if this is one
@@ -999,7 +1029,7 @@ impl CanvasSession {
         st.doc
             .layers()
             .iter()
-            .filter(|l| l.kind != LayerKind::Group)
+            .filter(|l| l.has_pixels())
             .map(|l| LayerVersion { id: l.id.0, version: canvas.layer_version(l.id) })
             .collect()
     }
@@ -1348,5 +1378,159 @@ mod tests {
         let mut expected = vec![middle, mask];
         expected.sort_unstable();
         assert_eq!(with, expected);
+    }
+
+    #[test]
+    fn adjustment_layers_persist_across_save_reopen_and_match_export_png() {
+        use sumi_engine::document::AdjustmentSpec;
+
+        let Some(s) = crate::tests::session(32, 32) else { return };
+        let paint_id = s.shared.lock().doc.current();
+        let red: Vec<u8> = std::iter::repeat_n([200u8, 60, 20, 255], 32 * 32).flatten().collect();
+        if let Some(canvas) = s.shared.lock().canvas.as_mut() {
+            canvas.put_layer_region(paint_id, 0, 0, 32, 32, red);
+        }
+
+        // Create a non-destructive Invert adjustment layer, mask it, clip it, and edit it live.
+        let adj_id = s.add_adjustment_layer(Some("Invert Tone".into()), AdjustmentSpec::Invert { amount: 0.5 });
+        assert_ne!(adj_id, 0);
+        assert!(s.set_layer_clipped(adj_id, true));
+        let mask_id = s.add_mask(adj_id).expect("adjustment mask");
+        assert!(s.set_layer_adjustment(adj_id, AdjustmentSpec::Invert { amount: 1.0 }, true));
+
+        // Verify live composite matches exported PNG.
+        let dir = std::env::temp_dir().join(format!("sumi-adj-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sumi_path = dir.join("adj_test.sumi");
+        let png_path = dir.join("adj_test.png");
+        s.save(sumi_path.to_string_lossy().into_owned()).expect("save .sumi");
+        s.export_png(png_path.to_string_lossy().into_owned()).expect("export png");
+
+        let composite_before = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            st.flush();
+            let gpu = st.gpu.as_ref().unwrap();
+            st.canvas.as_mut().unwrap().read_composite(gpu).unwrap()
+        };
+        let exported = image::open(&png_path).expect("read exported png").to_rgba8();
+        let sample_idx = (16 * 32 + 16) * 4;
+        for ch in 0..3 {
+            let a = composite_before[sample_idx + ch] as i32;
+            let b = exported.as_raw()[sample_idx + ch] as i32;
+            assert!((a - b).abs() <= 1, "preview vs export channel {ch}: {a} vs {b}");
+        }
+
+        // Reopen the saved .sumi in a brand new GPU session and verify the adjustment layer is
+        // STILL editable and produces identical output, then edit it non-destructively!
+        let reopened = CanvasSession::open(sumi_path.to_string_lossy().into_owned()).expect("reopen .sumi");
+        {
+            let Ok(gpu) = sumi_gpu::Gpu::headless() else { return };
+            let mut st = reopened.shared.lock();
+            st.window_size = (32, 32);
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        let layers = reopened.layers();
+        let adj = layers.iter().find(|l| l.kind == super::LayerType::Adjustment).expect("adjustment layer persisted");
+        assert_eq!(adj.name, "Invert Tone");
+        assert!(adj.clipped);
+        assert_eq!(adj.adjustment.as_ref().map(|a| &a.spec), Some(&AdjustmentSpec::Invert { amount: 1.0 }));
+        assert!(layers.iter().any(|l| l.kind == super::LayerType::Mask && l.parent == Some(adj.id)));
+        assert_ne!(mask_id, 0);
+
+        // Edit reopened adjustment back to 0.0 -> restores original red pixel!
+        assert!(reopened.set_layer_adjustment(adj.id, AdjustmentSpec::Invert { amount: 0.0 }, true));
+        let restored = {
+            let mut guard = reopened.shared.lock();
+            let st = &mut *guard;
+            st.flush();
+            let gpu = st.gpu.as_ref().unwrap();
+            st.canvas.as_mut().unwrap().read_composite(gpu).unwrap()
+        };
+        assert!(
+            (restored[sample_idx] as i32 - 200).abs() <= 2,
+            "restored red: {:?}",
+            &restored[sample_idx..sample_idx + 4]
+        );
+
+        // Undo brings back Invert 1.0!
+        assert!(reopened.undo().is_some());
+        let undone = {
+            let mut guard = reopened.shared.lock();
+            let st = &mut *guard;
+            st.flush();
+            let gpu = st.gpu.as_ref().unwrap();
+            st.canvas.as_mut().unwrap().read_composite(gpu).unwrap()
+        };
+        assert!(
+            (undone[sample_idx] as i32 - 55).abs() <= 2,
+            "undo restores inverted: {:?}",
+            &undone[sample_idx..sample_idx + 4]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_016_core_adjustments_preview_cancel_and_apply() {
+        use crate::Adjustment;
+
+        let Some(s) = crate::tests::session(32, 32) else { return };
+        let paint_id = s.shared.lock().doc.current();
+        let mut px = vec![0u8; 32 * 32 * 4];
+        for y in 6..26usize {
+            for x in 6..26usize {
+                let i = (y * 32 + x) * 4;
+                px[i..i + 4].copy_from_slice(&[(80 + x * 5) as u8, (50 + y * 6) as u8, 40, 255]);
+            }
+        }
+        if let Some(canvas) = s.shared.lock().canvas.as_mut() {
+            canvas.put_layer_region(paint_id, 0, 0, 32, 32, px.clone());
+        }
+
+        let read_live = |s: &CanvasSession| -> Vec<u8> {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            st.flush();
+            let gpu = st.gpu.as_ref().unwrap();
+            st.canvas.as_mut().unwrap().read_layer(gpu, paint_id).unwrap()
+        };
+
+        for adj in [
+            Adjustment::BrightnessContrast,
+            Adjustment::Levels,
+            Adjustment::Grayscale,
+            Adjustment::DropShadow,
+            Adjustment::Mosaic,
+            Adjustment::FocusLines,
+        ] {
+            assert!(s.adjustment_start(adj), "start {adj:?}");
+            match adj {
+                Adjustment::BrightnessContrast => s.adjustment_brightness_contrast(0.75, 0.7),
+                Adjustment::Levels => s.adjustment_levels(1, 0.75),
+                _ => s.adjustment_amount_by(0.5),
+            }
+            let previewed = read_live(&s);
+            assert_ne!(previewed, px, "{adj:?} preview must alter pixels");
+            // Cancel must restore original pixels with zero residual!
+            assert!(s.adjustment_end(false));
+            let cancelled = read_live(&s);
+            assert_eq!(cancelled, px, "{adj:?} cancel must leave zero residual");
+
+            // Commit and verify undo restores original pixels cleanly!
+            assert!(s.adjustment_start(adj), "restart {adj:?}");
+            match adj {
+                Adjustment::BrightnessContrast => s.adjustment_brightness_contrast(0.75, 0.7),
+                Adjustment::Levels => s.adjustment_levels(1, 0.75),
+                _ => s.adjustment_amount_by(0.5),
+            }
+            assert!(s.adjustment_end(true));
+            let applied = read_live(&s);
+            assert_ne!(applied, px, "{adj:?} apply must persist");
+            assert!(s.undo().is_some(), "{adj:?} apply must be undoable");
+            let undone = read_live(&s);
+            assert_eq!(undone, px, "{adj:?} undo must restore original pixels");
+        }
     }
 }

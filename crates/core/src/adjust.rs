@@ -22,6 +22,8 @@ pub enum SwipeAdjustment {
     ChromaticAberration,
     Halftone,
     Bloom,
+    Grayscale,
+    Mosaic,
 }
 
 /// The kinds of noise.
@@ -372,8 +374,85 @@ impl CanvasSession {
             }
             SwipeAdjustment::Halftone => Filter::Halftone { pitch: halftone_pitch(a), kind: 0 },
             SwipeAdjustment::Bloom => bloom(a, 1.0, BLOOM_SIZE, BLOOM_BURN),
+            SwipeAdjustment::Grayscale => Filter::Grayscale { weights: [0.299, 0.587, 0.114], amount: a },
+            SwipeAdjustment::Mosaic => Filter::Mosaic { cell_size: 2.0 + a * 94.0 },
         };
         st.adjust(filter);
+        self.shared.frame(st);
+    }
+
+    /// Brightness & contrast, each 0..1 with 0.5 neutral.
+    pub fn adjust_brightness_contrast(&self, brightness: f32, contrast: f32) {
+        let b = if brightness.is_finite() { (brightness.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 };
+        let c = if contrast.is_finite() { (contrast.clamp(0.0, 1.0) - 0.5) * 2.0 } else { 0.0 };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::BrightnessContrast { brightness: b, contrast: c });
+        self.shared.frame(st);
+    }
+
+    /// Levels: input black/white (`0..1`), gamma (`0.1..10.0`), output black/white (`0..1`).
+    pub fn adjust_levels(&self, in_black: f32, in_white: f32, gamma: f32, out_black: f32, out_white: f32) {
+        let ib = if in_black.is_finite() { in_black.clamp(0.0, 0.99) } else { 0.0 };
+        let iw = if in_white.is_finite() { in_white.clamp((ib + 0.01).min(1.0), 1.0) } else { 1.0 };
+        let g = if gamma.is_finite() { gamma.clamp(0.1, 10.0) } else { 1.0 };
+        let ob = if out_black.is_finite() { out_black.clamp(0.0, 1.0) } else { 0.0 };
+        let ow = if out_white.is_finite() { out_white.clamp(0.0, 1.0) } else { 1.0 };
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::Levels { in_black: ib, in_white: iw, gamma: g, out_black: ob, out_white: ow });
+        self.shared.frame(st);
+    }
+
+    /// Drop shadow or outer glow behind the active layer's alpha silhouette.
+    pub fn adjust_drop_shadow(
+        &self,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        opacity: f32,
+        color: [f32; 3],
+        glow: bool,
+    ) {
+        let ox = if offset_x.is_finite() { offset_x.clamp(-256.0, 256.0) } else { 0.0 };
+        let oy = if offset_y.is_finite() { offset_y.clamp(-256.0, 256.0) } else { 0.0 };
+        let sigma = feather_radius(if blur.is_finite() { blur.clamp(0.0, 1.0) } else { 0.0 });
+        let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
+        let col = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.adjust(Filter::DropShadow { offset: [ox, oy], sigma, opacity: op, color: col, glow });
+        self.shared.frame(st);
+    }
+
+    /// Manga speed or radial focus lines over the active layer.
+    pub fn adjust_focus_lines(
+        &self,
+        density: f32,
+        inner_radius: f32,
+        thickness: f32,
+        opacity: f32,
+        color: [f32; 3],
+        radial: bool,
+    ) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let centre = [st.doc.width() as f32 * 0.5, st.doc.height() as f32 * 0.5];
+        let d = if density.is_finite() { density.clamp(0.05, 1.0) } else { 0.45 };
+        let ir = if inner_radius.is_finite() { inner_radius.clamp(0.05, 0.95) } else { 0.35 };
+        let th = if thickness.is_finite() { thickness.clamp(0.05, 1.0) } else { 0.35 };
+        let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.9 };
+        let col = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        st.adjust(Filter::FocusLines {
+            centre,
+            density: d,
+            inner_radius: ir,
+            thickness: th,
+            opacity: op,
+            color: col,
+            seed: 1.0,
+            radial,
+        });
         self.shared.frame(st);
     }
 

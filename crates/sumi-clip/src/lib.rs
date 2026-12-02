@@ -578,6 +578,7 @@ fn plain_layer(id: LayerId, name: String, kind: LayerKind, parent: Option<LayerI
         private: false,
         assisted: false,
         plugin: None,
+        adjustment: None,
     }
 }
 

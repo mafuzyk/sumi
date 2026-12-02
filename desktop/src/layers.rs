@@ -18,8 +18,8 @@ use egui::{
 };
 use resvg::tiny_skia;
 use sumi_core::{
-    BlendModeInfo, CanvasSession, InkBounds, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelInfo,
-    ThumbnailImage,
+    AdjustmentSpec, BlendModeInfo, CanvasSession, InkBounds, LayerInfo, LayerOption, LayerOptionRow, LayerType,
+    ModelInfo, ThumbnailImage,
 };
 
 use crate::alert::{Alert, Answer};
@@ -269,6 +269,12 @@ pub struct Layers {
     title_menu: Menu,
     /// The +'s menu, while plugins add kinds of layer: a plain layer or one of each kind.
     add_menu: Menu,
+    /// The "+ Adj" menu: creates persistent non-destructive adjustment layers.
+    adj_menu: Menu,
+    /// Live drag target for the inline adjustment-layer inspector.
+    adj_drag: Option<(u64, AdjustmentSpec)>,
+    /// Active tone tab (0 shadows, 1 midtones, 2 highlights) for Color Balance adjustment layers.
+    adj_balance_tone: usize,
     deleting: Alert,
     /// Asked before a layer the meshes of a texture set share goes, and which.
     deleting_shared: Alert,
@@ -411,6 +417,8 @@ impl Layers {
         self.options_menu.close();
         self.title_menu.close();
         self.add_menu.close();
+        self.adj_menu.close();
+        self.adj_drag = None;
         self.renaming = None;
         self.blend = None;
         self.press = None;
@@ -431,6 +439,7 @@ impl Layers {
         self.options_menu.is_open()
             || self.title_menu.is_open()
             || self.add_menu.is_open()
+            || self.adj_menu.is_open()
             || self.deleting.is_open()
             || self.deleting_shared.is_open()
             || self.locked.is_open()
@@ -446,6 +455,8 @@ impl Layers {
         self.options_menu.close();
         self.title_menu.close();
         self.add_menu.close();
+        self.adj_menu.close();
+        self.adj_drag = None;
         self.renaming = None;
         self.blend = None;
         self.deleting.close();
@@ -581,8 +592,8 @@ impl Layers {
         let height_of = |l: &LayerInfo| match l.kind {
             LayerType::Group => m.group,
             LayerType::Mask => m.masked,
-            LayerType::Paint if masked(l) => m.masked,
-            LayerType::Paint => m.row,
+            LayerType::Paint | LayerType::Adjustment if masked(l) => m.masked,
+            LayerType::Paint | LayerType::Adjustment => m.row,
         };
         // each row's blend editor, open or opening or closing, and how far
         let open_blend = self.blend.as_ref().map(|b| b.id);
@@ -625,6 +636,7 @@ impl Layers {
         let mut blend_tapped: Option<u64> = None;
         let mut title = Rect::NOTHING;
         let mut plus = Rect::NOTHING;
+        let mut adj_btn = Rect::NOTHING;
         // the only layer (masks aside) is cleared rather than deleted
         let alone = layers.iter().filter(|l| l.kind != LayerType::Mask).count() == 1;
 
@@ -662,9 +674,27 @@ impl Layers {
                 }
                 let plus_top = if dock.is_some() { 8.0 } else { 12.0 };
                 plus = Rect::from_min_size(pos2(body.right() - 14.0 - 36.0, body.top() + plus_top), vec2(36.0, 36.0));
+                adj_btn = Rect::from_min_size(pos2(plus.left() - 6.0 - 36.0, body.top() + plus_top), vec2(36.0, 36.0));
+                let adj_resp = ui
+                    .interact(adj_btn, ui.scope_id().with("new adjustment layer"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Add Adjustment Layer");
+                if adj_resp.hovered() || adj_resp.is_pointer_button_down_on() || self.adj_menu.is_open() {
+                    let plate = if adj_resp.is_pointer_button_down_on() || self.adj_menu.is_open() {
+                        Color32::from_white_alpha(28)
+                    } else {
+                        Color32::from_white_alpha(16)
+                    };
+                    ui.painter().rect_filled(adj_btn.shrink(2.0), 6.0, plate);
+                }
+                look.icon(ui, &icons::ADJUSTMENTS, adj_btn.center(), 24.0, argb(PANEL_GLYPH));
+                if adj_resp.clicked() {
+                    self.adj_menu.open();
+                }
                 let plus_resp = ui
                     .interact(plus, ui.scope_id().with("new layer"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Add Layer");
                 if plus_resp.hovered() || plus_resp.is_pointer_button_down_on() {
                     let plate = if plus_resp.is_pointer_button_down_on() {
                         Color32::from_white_alpha(28)
@@ -794,6 +824,11 @@ impl Layers {
                     painter.circle_stroke(knob, 6.0, egui::Stroke::new(1.0, argb(pc::ACCENT_INK)));
                     list_top += strip_h + 6.0;
                 }
+                if let Some(cur) = layers.iter().find(|l| l.current && l.kind == LayerType::Adjustment)
+                    && let Some(adj) = &cur.adjustment
+                {
+                    list_top += self.adjustment_inspector(ui, session, cur.id, &adj.spec, body, list_top) + 6.0;
+                }
                 let footer_h = if dock.is_some() { 42.0 } else { 0.0 };
                 let list_bottom = body.bottom() - footer_h;
                 let list =
@@ -846,7 +881,9 @@ impl Layers {
                                     }
                                 }
                                 "+ Mask" => {
-                                    if let Some(c) = cur.filter(|l| l.kind == LayerType::Paint) {
+                                    if let Some(c) =
+                                        cur.filter(|l| matches!(l.kind, LayerType::Paint | LayerType::Adjustment))
+                                    {
                                         _ = session.add_mask(c.id);
                                     }
                                 }
@@ -856,7 +893,9 @@ impl Layers {
                                     }
                                 }
                                 "Clip" => {
-                                    if let Some(c) = cur.filter(|l| l.kind == LayerType::Paint) {
+                                    if let Some(c) =
+                                        cur.filter(|l| matches!(l.kind, LayerType::Paint | LayerType::Adjustment))
+                                    {
                                         _ = session.set_layer_clipped(c.id, !c.clipped);
                                     }
                                 }
@@ -1092,6 +1131,7 @@ impl Layers {
         }
         self.title_menu(ctx, look, session, title, any_picked, backdrops);
         self.add_menu(ctx, look, session, plus, backdrops);
+        self.adj_menu(ctx, look, session, adj_btn, backdrops);
         // the title menu's Delete asks first
         // asked first; then, as measured, a locked one among them stops it, said why
         if self.deleting.show(ctx, look) == Some(Answer::Action) {
@@ -1205,6 +1245,442 @@ impl Layers {
         if added == 0 {
             crate::files::no_room(session);
         }
+    }
+
+    /// The Adjustment Layer creation menu: persistent non-destructive adjustment layers.
+    fn adj_menu(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        button: Rect,
+        backdrops: &mut Vec<f32>,
+    ) {
+        let presets: [(&str, &icons::Icon, AdjustmentSpec); 8] = [
+            ("HSB", &icons::ADJUST_HSB, AdjustmentSpec::Hsb { hue: 0.0, saturation: 1.0, brightness: 0.0 }),
+            (
+                "Brightness / Contrast",
+                &icons::ADJUST_HSB,
+                AdjustmentSpec::BrightnessContrast { brightness: 0.0, contrast: 0.0 },
+            ),
+            (
+                "Levels",
+                &icons::ADJUST_CURVES,
+                AdjustmentSpec::Levels { in_black: 0.0, in_white: 1.0, gamma: 1.0, out_black: 0.0, out_white: 1.0 },
+            ),
+            (
+                "Color Balance",
+                &icons::ADJUST_BALANCE,
+                AdjustmentSpec::ColorBalance { shadows: [0.0; 3], midtones: [0.0; 3], highlights: [0.0; 3] },
+            ),
+            (
+                "Grayscale",
+                &icons::ADJUST_GRADIENT,
+                AdjustmentSpec::Grayscale { weights: [0.299, 0.587, 0.114], amount: 1.0 },
+            ),
+            ("Invert", &icons::ADJUST_GRADIENT, AdjustmentSpec::Invert { amount: 1.0 }),
+            ("Posterize", &icons::ADJUST_HALFTONE, AdjustmentSpec::Posterize { levels: 6 }),
+            (
+                "Curves",
+                &icons::ADJUST_CURVES,
+                AdjustmentSpec::Curves {
+                    all: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+                    red: vec![[0.0, 0.0], [1.0, 1.0]],
+                    green: vec![[0.0, 0.0], [1.0, 1.0]],
+                    blue: vec![[0.0, 0.0], [1.0, 1.0]],
+                },
+            ),
+        ];
+        let ink = menu::INK;
+        let entries: Vec<Entry> = presets.iter().map(|(label, icon, _)| Entry::Item(icon, label, ink)).collect();
+        let size = vec2(menu::LIBRARY_WIDTH, menu::entries_height(&entries));
+        let screen = ctx.content_rect();
+        let left = (button.right() - size.x).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
+        let rect = Rect::from_min_size(pos2(left, button.bottom().max(screen.top() + OPTIONS_TOP)), size);
+        let mut tapped = None;
+        self.adj_menu.show(
+            ctx,
+            "layers adjustment menu",
+            rect,
+            pos2(rect.right(), rect.top()),
+            menu::OVER_A_PANEL,
+            backdrops,
+            |ui| {
+                tapped = menu::entries(ui, look, rect, &entries);
+            },
+        );
+        let Some((_, _, spec)) = tapped.and_then(|i| presets.get(i)) else { return };
+        self.adj_menu.close();
+        _ = session.add_adjustment_layer(None, spec.clone());
+    }
+
+    /// Compact inline parameter inspector for the currently selected non-destructive adjustment
+    /// layer. Live-updates on drag and commits a single undo step on release.
+    fn adjustment_inspector(
+        &mut self,
+        ui: &mut Ui,
+        session: &CanvasSession,
+        layer_id: u64,
+        spec: &AdjustmentSpec,
+        body: Rect,
+        top: f32,
+    ) -> f32 {
+        let mut next = spec.clone();
+        let mut live_changed = false;
+        let mut commit_now = false;
+        let row_h = 26.0;
+        let pad_x = 14.0;
+        let header_h = 24.0;
+        let slider_count = match spec {
+            AdjustmentSpec::Hsb { .. } => 3,
+            AdjustmentSpec::BrightnessContrast { .. } => 2,
+            AdjustmentSpec::Levels { .. } => 5,
+            AdjustmentSpec::ColorBalance { .. } => 4,
+            AdjustmentSpec::Grayscale { .. } | AdjustmentSpec::Invert { .. } | AdjustmentSpec::Posterize { .. } => 1,
+            AdjustmentSpec::Curves { .. } => 3,
+            AdjustmentSpec::Unknown => 1,
+        };
+        let height = header_h + slider_count as f32 * row_h + 10.0;
+        let strip = Rect::from_min_size(pos2(body.left(), top), vec2(body.width(), height));
+        let painter = ui.painter();
+        painter.rect_filled(strip, 0.0, argb(DOCK_STRIP));
+        painter.line_segment(
+            [pos2(strip.left(), strip.bottom()), pos2(strip.right(), strip.bottom())],
+            egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
+        );
+        text(
+            painter,
+            pos2(strip.left() + pad_x, strip.top() + 12.0),
+            Align2::LEFT_CENTER,
+            spec.default_name(),
+            12.0,
+            Weight::SemiBold,
+            argb(PANEL_TITLE),
+        );
+        // Reset button on top-right
+        if !matches!(spec, AdjustmentSpec::Unknown) {
+            let reset_rect =
+                Rect::from_min_size(pos2(strip.right() - pad_x - 44.0, strip.top() + 3.0), vec2(44.0, 18.0));
+            let r_resp = ui
+                .interact(reset_rect, ui.scope_id().with(("adj reset", layer_id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r_resp.hovered() {
+                painter.rect_filled(reset_rect, 4.0, argb(DOCK_BUTTON_HOVER));
+            }
+            text(painter, reset_rect.center(), Align2::CENTER_CENTER, "Reset", 11.0, Weight::Medium, argb(PANEL_TITLE));
+            if r_resp.clicked() {
+                next = match spec {
+                    AdjustmentSpec::Hsb { .. } => AdjustmentSpec::Hsb { hue: 0.0, saturation: 1.0, brightness: 0.0 },
+                    AdjustmentSpec::BrightnessContrast { .. } => {
+                        AdjustmentSpec::BrightnessContrast { brightness: 0.0, contrast: 0.0 }
+                    }
+                    AdjustmentSpec::Levels { .. } => AdjustmentSpec::Levels {
+                        in_black: 0.0,
+                        in_white: 1.0,
+                        gamma: 1.0,
+                        out_black: 0.0,
+                        out_white: 1.0,
+                    },
+                    AdjustmentSpec::ColorBalance { .. } => {
+                        AdjustmentSpec::ColorBalance { shadows: [0.0; 3], midtones: [0.0; 3], highlights: [0.0; 3] }
+                    }
+                    AdjustmentSpec::Grayscale { .. } => {
+                        AdjustmentSpec::Grayscale { weights: [0.299, 0.587, 0.114], amount: 1.0 }
+                    }
+                    AdjustmentSpec::Invert { .. } => AdjustmentSpec::Invert { amount: 1.0 },
+                    AdjustmentSpec::Posterize { .. } => AdjustmentSpec::Posterize { levels: 6 },
+                    AdjustmentSpec::Curves { .. } => AdjustmentSpec::Curves {
+                        all: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+                        red: vec![[0.0, 0.0], [1.0, 1.0]],
+                        green: vec![[0.0, 0.0], [1.0, 1.0]],
+                        blue: vec![[0.0, 0.0], [1.0, 1.0]],
+                    },
+                    AdjustmentSpec::Unknown => AdjustmentSpec::Unknown,
+                };
+                live_changed = true;
+                commit_now = true;
+            }
+        }
+
+        let draw_slider =
+            |ui: &mut Ui, row_idx: usize, key: &str, label: &str, norm: f32, val_text: &str| -> (Option<f32>, bool) {
+                let cy = strip.top() + header_h + row_idx as f32 * row_h + row_h * 0.5;
+                let p = ui.painter();
+                text(
+                    p,
+                    pos2(strip.left() + pad_x, cy),
+                    Align2::LEFT_CENTER,
+                    label,
+                    11.5,
+                    Weight::Regular,
+                    argb(PANEL_TITLE),
+                );
+                text(
+                    p,
+                    pos2(strip.right() - pad_x, cy),
+                    Align2::RIGHT_CENTER,
+                    val_text,
+                    11.5,
+                    Weight::Medium,
+                    argb(PANEL_TITLE),
+                );
+                let sl = Rect::from_min_max(pos2(strip.left() + 72.0, cy - 8.0), pos2(strip.right() - 54.0, cy + 8.0));
+                let resp = ui.interact(sl, ui.scope_id().with(("adj sl", layer_id, key)), Sense::click_and_drag());
+                let held = resp.is_pointer_button_down_on();
+                let track = Rect::from_min_max(pos2(sl.left(), cy - 2.0), pos2(sl.right(), cy + 2.0));
+                p.rect_filled(track, 2.0, argb(SLIDER_REST));
+                let t = norm.clamp(0.0, 1.0);
+                p.rect_filled(
+                    Rect::from_min_size(track.min, vec2(track.width() * t, 4.0)),
+                    2.0,
+                    argb(DOCK_SLIDER_FILL),
+                );
+                let kx = (sl.left() + sl.width() * t).clamp(sl.left() + 5.0, sl.right() - 5.0);
+                p.circle_filled(pos2(kx, cy), 5.0, argb(SLIDER_KNOB));
+                p.circle_stroke(pos2(kx, cy), 5.0, egui::Stroke::new(1.0, argb(pc::ACCENT_INK)));
+                let moved = resp
+                    .interact_pointer_pos()
+                    .filter(|_| held || resp.clicked())
+                    .map(|pos| ((pos.x - sl.left()) / sl.width().max(1.0)).clamp(0.0, 1.0));
+                (moved, resp.drag_stopped() || resp.clicked())
+            };
+
+        match &mut next {
+            AdjustmentSpec::Hsb { hue, saturation, brightness } => {
+                let (m0, d0) = draw_slider(
+                    ui,
+                    0,
+                    "hue",
+                    "Hue",
+                    (*hue + 1.0) * 0.5,
+                    &format!("{:+}°", (*hue * 180.0).round() as i32),
+                );
+                if let Some(t) = m0 {
+                    *hue = t * 2.0 - 1.0;
+                    live_changed = true;
+                }
+                commit_now |= d0;
+                let (m1, d1) = draw_slider(
+                    ui,
+                    1,
+                    "sat",
+                    "Sat",
+                    (*saturation * 0.5).clamp(0.0, 1.0),
+                    &format!("{}%", (*saturation * 100.0).round() as i32),
+                );
+                if let Some(t) = m1 {
+                    *saturation = t * 2.0;
+                    live_changed = true;
+                }
+                commit_now |= d1;
+                let (m2, d2) = draw_slider(
+                    ui,
+                    2,
+                    "bri",
+                    "Bright",
+                    (*brightness + 1.0) * 0.5,
+                    &format!("{:+}%", (*brightness * 100.0).round() as i32),
+                );
+                if let Some(t) = m2 {
+                    *brightness = t * 2.0 - 1.0;
+                    live_changed = true;
+                }
+                commit_now |= d2;
+            }
+            AdjustmentSpec::BrightnessContrast { brightness, contrast } => {
+                let (m0, d0) = draw_slider(
+                    ui,
+                    0,
+                    "b",
+                    "Bright",
+                    (*brightness + 1.0) * 0.5,
+                    &format!("{:+}%", (*brightness * 100.0).round() as i32),
+                );
+                if let Some(t) = m0 {
+                    *brightness = t * 2.0 - 1.0;
+                    live_changed = true;
+                }
+                commit_now |= d0;
+                let (m1, d1) = draw_slider(
+                    ui,
+                    1,
+                    "c",
+                    "Contrast",
+                    (*contrast + 1.0) * 0.5,
+                    &format!("{:+}%", (*contrast * 100.0).round() as i32),
+                );
+                if let Some(t) = m1 {
+                    *contrast = t * 2.0 - 1.0;
+                    live_changed = true;
+                }
+                commit_now |= d1;
+            }
+            AdjustmentSpec::Levels { in_black, in_white, gamma, out_black, out_white } => {
+                let (m0, d0) =
+                    draw_slider(ui, 0, "ib", "Black", *in_black, &format!("{}", (*in_black * 255.0).round() as i32));
+                if let Some(t) = m0 {
+                    *in_black = t.min((*in_white - 0.01).max(0.0));
+                    live_changed = true;
+                }
+                commit_now |= d0;
+                let g_norm = (gamma.clamp(0.1, 10.0).log10() * 0.5 + 0.5).clamp(0.0, 1.0);
+                let (m1, d1) = draw_slider(ui, 1, "gm", "Gamma", g_norm, &format!("{gamma:.2}"));
+                if let Some(t) = m1 {
+                    *gamma = (10.0_f32).powf((t - 0.5) * 2.0);
+                    live_changed = true;
+                }
+                commit_now |= d1;
+                let (m2, d2) =
+                    draw_slider(ui, 2, "iw", "White", *in_white, &format!("{}", (*in_white * 255.0).round() as i32));
+                if let Some(t) = m2 {
+                    *in_white = t.max((*in_black + 0.01).min(1.0));
+                    live_changed = true;
+                }
+                commit_now |= d2;
+                let (m3, d3) = draw_slider(
+                    ui,
+                    3,
+                    "ob",
+                    "Out Blk",
+                    *out_black,
+                    &format!("{}", (*out_black * 255.0).round() as i32),
+                );
+                if let Some(t) = m3 {
+                    *out_black = t;
+                    live_changed = true;
+                }
+                commit_now |= d3;
+                let (m4, d4) = draw_slider(
+                    ui,
+                    4,
+                    "ow",
+                    "Out Wht",
+                    *out_white,
+                    &format!("{}", (*out_white * 255.0).round() as i32),
+                );
+                if let Some(t) = m4 {
+                    *out_white = t;
+                    live_changed = true;
+                }
+                commit_now |= d4;
+            }
+            AdjustmentSpec::ColorBalance { shadows, midtones, highlights } => {
+                let tab_top = strip.top() + header_h + 2.0;
+                let tw = (strip.width() - pad_x * 2.0 - 8.0) / 3.0;
+                for (i, label) in ["Shadows", "Midtones", "Highlights"].into_iter().enumerate() {
+                    let b = Rect::from_min_size(
+                        pos2(strip.left() + pad_x + i as f32 * (tw + 4.0), tab_top),
+                        vec2(tw, 20.0),
+                    );
+                    let on = self.adj_balance_tone == i;
+                    ui.painter().rect_filled(b, 4.0, if on { argb(pc::ACTIVE) } else { argb(DOCK_BUTTON) });
+                    text(
+                        ui.painter(),
+                        b.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        10.5,
+                        Weight::Medium,
+                        if on { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) },
+                    );
+                    if ui.interact(b, ui.scope_id().with(("adj cb tab", layer_id, i)), Sense::click()).clicked() {
+                        self.adj_balance_tone = i;
+                    }
+                }
+                let rgb = match self.adj_balance_tone {
+                    0 => shadows,
+                    2 => highlights,
+                    _ => midtones,
+                };
+                for (i, (k, name)) in [("r", "C / R"), ("g", "M / G"), ("b", "Y / B")].into_iter().enumerate() {
+                    let cur_v = rgb.get(i).copied().unwrap_or(0.0);
+                    let (m, d) = draw_slider(
+                        ui,
+                        i + 1,
+                        k,
+                        name,
+                        (cur_v + 1.0) * 0.5,
+                        &format!("{:+}%", (cur_v * 100.0).round() as i32),
+                    );
+                    if let Some(t) = m
+                        && let Some(slot) = rgb.get_mut(i)
+                    {
+                        *slot = t * 2.0 - 1.0;
+                        live_changed = true;
+                    }
+                    commit_now |= d;
+                }
+            }
+            AdjustmentSpec::Grayscale { amount, .. } => {
+                let (m0, d0) =
+                    draw_slider(ui, 0, "amt", "Amount", *amount, &format!("{}%", (*amount * 100.0).round() as i32));
+                if let Some(t) = m0 {
+                    *amount = t;
+                    live_changed = true;
+                }
+                commit_now |= d0;
+            }
+            AdjustmentSpec::Invert { amount } => {
+                let (m0, d0) =
+                    draw_slider(ui, 0, "amt", "Amount", *amount, &format!("{}%", (*amount * 100.0).round() as i32));
+                if let Some(t) = m0 {
+                    *amount = t;
+                    live_changed = true;
+                }
+                commit_now |= d0;
+            }
+            AdjustmentSpec::Posterize { levels } => {
+                let norm = (*levels as f32 - 2.0) / 30.0;
+                let (m0, d0) = draw_slider(ui, 0, "lv", "Levels", norm, &format!("{levels}"));
+                if let Some(t) = m0 {
+                    *levels = (2.0 + t * 30.0).round().clamp(2.0, 32.0) as u32;
+                    live_changed = true;
+                }
+                commit_now |= d0;
+            }
+            AdjustmentSpec::Curves { all, .. } => {
+                let lift = all.first().map_or(0.0, |p| p[1]);
+                let mid = all.get(1).filter(|_| all.len() >= 3).map_or(0.5, |p| p[1]);
+                let gain = all.last().map_or(1.0, |p| p[1]);
+                let mut vals = [lift, mid, gain];
+                for (i, (k, label)) in
+                    [("lo", "Shadow"), ("md", "Midtone"), ("hi", "Highlight")].into_iter().enumerate()
+                {
+                    let v = vals.get(i).copied().unwrap_or(0.5);
+                    let (m, d) = draw_slider(ui, i, k, label, v, &format!("{}%", (v * 100.0).round() as i32));
+                    if let Some(t) = m
+                        && let Some(slot) = vals.get_mut(i)
+                    {
+                        *slot = t;
+                        live_changed = true;
+                    }
+                    commit_now |= d;
+                }
+                if live_changed {
+                    *all = vec![[0.0, vals[0]], [0.5, vals[1]], [1.0, vals[2]]];
+                }
+            }
+            AdjustmentSpec::Unknown => {
+                let cy = strip.top() + header_h + row_h * 0.5;
+                text(
+                    ui.painter(),
+                    pos2(strip.left() + pad_x, cy),
+                    Align2::LEFT_CENTER,
+                    "Preserved (newer version)",
+                    11.5,
+                    Weight::Regular,
+                    argb(PANEL_TITLE),
+                );
+            }
+        }
+
+        if live_changed {
+            self.adj_drag = if commit_now { None } else { Some((layer_id, next.clone())) };
+            session.set_layer_adjustment(layer_id, next, commit_now);
+        } else if commit_now && let Some((drag_id, drag_spec)) = self.adj_drag.take() {
+            session.set_layer_adjustment(drag_id, drag_spec, true);
+        }
+        height
     }
 
     /// A row's fill and what is on it, at `at` (where it is slid or dragged to); true if its blend
@@ -2160,7 +2636,9 @@ impl Layers {
         };
         // what the layer is, under its name (which stays in the middle): a reference layer, one
         // drawing assist is on for, a private one, a model's layer its texture set's meshes share
-        let tag = if l.reference && l.assisted {
+        let tag = if l.kind == LayerType::Adjustment {
+            Some(l.adjustment.as_ref().map_or("Adjustment", |a| a.spec.default_name()))
+        } else if l.reference && l.assisted {
             Some("Assisted Reference")
         } else if l.reference && looks.shared {
             Some("Shared Reference")
@@ -2177,14 +2655,15 @@ impl Layers {
         };
         self.name(ui, look, session, l, pos2(name_left, row.center().y), name_right, ink, m);
         // the Draft Ink chip: under the name's right end, on the current layer and on any layer
-        // shown as a draft (a mask's row has none: its layer's own look is what a draft speaks of)
+        // shown as a draft (a mask's or adjustment's row has none)
         let chip_size = vec2(36.0, (m.tag_font + 5.0).max(15.0));
-        let chip = (!mask && (l.current || session.is_layer_draft(l.id))).then(|| {
-            Rect::from_min_size(
-                pos2(name_right - chip_size.x, row.center().y + m.tag_offset - chip_size.y / 2.0),
-                chip_size,
-            )
-        });
+        let chip =
+            (!mask && l.kind != LayerType::Adjustment && (l.current || session.is_layer_draft(l.id))).then(|| {
+                Rect::from_min_size(
+                    pos2(name_right - chip_size.x, row.center().y + m.tag_offset - chip_size.y / 2.0),
+                    chip_size,
+                )
+            });
         if let Some(tag) = tag {
             // the chip's room taken from the tag's, so neither runs under the other
             let width = name_right - name_left - m.name_inset - chip.map_or(0.0, |c| c.width() + 6.0);
@@ -2355,6 +2834,12 @@ impl Layers {
     ) {
         let painter = ui.painter_at(rect);
         let corner = 4u8;
+        if l.kind == LayerType::Adjustment {
+            painter.rect_filled(rect, corner, argb(THUMB_BACKGROUND));
+            look.icon(ui, &icons::ADJUSTMENTS, rect.center(), (rect.height() * 0.62).min(28.0), argb(pc::ACTIVE));
+            painter.rect_stroke(rect, corner, egui::Stroke::new(1.0, argb(THUMB_RIM)), egui::StrokeKind::Inside);
+            return;
+        }
         match thumb_backdrop(l.alpha_lock) {
             Some(paper) => {
                 painter.rect_filled(rect, corner, argb(paper));

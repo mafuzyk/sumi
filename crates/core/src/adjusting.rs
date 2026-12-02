@@ -59,6 +59,14 @@ pub struct AdjustShown {
     pub preview: bool,
     /// Hue, saturation and brightness, each 0..1 (0.5 none).
     pub hsb: Vec<f32>,
+    /// Brightness & contrast, each 0..1 (0.5 none).
+    pub brightness_contrast: Vec<f32>,
+    /// Levels: `[in_black, gamma_norm (0.5 = 1.0), in_white, out_black, out_white]` in 0..1.
+    pub levels: Vec<f32>,
+    /// Drop shadow: `[offset_x_norm, offset_y_norm, blur, glow (0/1)]` in 0..1.
+    pub drop_shadow: Vec<f32>,
+    /// Focus / speed lines: `[inner_radius, thickness, radial (1=radial, 0=speed)]` in 0..1.
+    pub focus_lines: Vec<f32>,
     /// Colour balance: the tone shown (0 shadows, 1 midtones, 2 highlights) and its nine sliders,
     /// red, green and blue for each tone (0..1, 0.5 none).
     pub balance_tone: u32,
@@ -107,6 +115,10 @@ pub(crate) struct Adjusting {
     pencil: bool,
     preview: bool,
     hsb: [f32; 3],
+    brightness_contrast: [f32; 2],
+    levels: [f32; 5],
+    drop_shadow: [f32; 4],
+    focus_lines: [f32; 3],
     balance_tone: usize,
     balance: [f32; 9],
     curve_channel: usize,
@@ -170,6 +182,10 @@ impl Default for Adjusting {
             pencil: false,
             preview: false,
             hsb: [0.5; 3],
+            brightness_contrast: [0.5; 2],
+            levels: [0.0, 0.5, 1.0, 0.0, 1.0],
+            drop_shadow: [0.55, 0.55, 0.18, 0.0],
+            focus_lines: [0.35, 0.35, 1.0],
             balance_tone: 1,
             balance: [0.5; 9],
             curve_channel: 0,
@@ -292,6 +308,8 @@ impl Adjusting {
     fn changed(&self) -> bool {
         match self.open {
             Some(Adjustment::Hsb) => self.hsb.iter().any(|&v| v != 0.5),
+            Some(Adjustment::BrightnessContrast) => self.brightness_contrast.iter().any(|&v| v != 0.5),
+            Some(Adjustment::Levels) => self.levels != [0.0, 0.5, 1.0, 0.0, 1.0],
             Some(Adjustment::ColorBalance) => self.balance.iter().any(|&v| v != 0.5),
             Some(Adjustment::Curves) => self.curves.iter().any(|c| *c != straight()),
             Some(Adjustment::GradientMap | Adjustment::Plugin) => true,
@@ -307,6 +325,10 @@ impl Adjusting {
             pencil: self.pencil,
             preview: self.preview,
             hsb: self.hsb.to_vec(),
+            brightness_contrast: self.brightness_contrast.to_vec(),
+            levels: self.levels.to_vec(),
+            drop_shadow: self.drop_shadow.to_vec(),
+            focus_lines: self.focus_lines.to_vec(),
             balance_tone: self.balance_tone as u32,
             balance: self.balance.to_vec(),
             curve_channel: self.curve_channel as u32,
@@ -354,6 +376,10 @@ enum Redraw {
     None,
     Swipe(SwipeAdjustment, f32),
     Hsb([f32; 3]),
+    BrightnessContrast([f32; 2]),
+    Levels([f32; 5]),
+    DropShadow(f32, [f32; 4]),
+    FocusLines(f32, [f32; 3]),
     Balance([f32; 9]),
     Curves([Vec<f32>; 4]),
     Gradient(Vec<f32>, f32),
@@ -379,6 +405,12 @@ impl Adjusting {
                 self.perspective.arrow,
             ),
             Some(Adjustment::Hsb) => Redraw::Hsb(self.hsb),
+            Some(Adjustment::BrightnessContrast) => Redraw::BrightnessContrast(self.brightness_contrast),
+            Some(Adjustment::Levels) => Redraw::Levels(self.levels),
+            Some(Adjustment::Grayscale) => Redraw::Swipe(SwipeAdjustment::Grayscale, a),
+            Some(Adjustment::Mosaic) => Redraw::Swipe(SwipeAdjustment::Mosaic, a),
+            Some(Adjustment::DropShadow) => Redraw::DropShadow(a, self.drop_shadow),
+            Some(Adjustment::FocusLines) => Redraw::FocusLines(a, self.focus_lines),
             Some(Adjustment::ColorBalance) => Redraw::Balance(self.balance),
             Some(Adjustment::Curves) => {
                 Redraw::Curves(self.curves.clone().map(|c| c.iter().flat_map(|&(x, y)| [x, y]).collect()))
@@ -476,6 +508,28 @@ impl CanvasSession {
             Redraw::None => {}
             Redraw::Swipe(kind, amount) => self.adjust_swipe(kind, amount),
             Redraw::Hsb([h, s, b]) => self.adjust_hsb(h, s, b),
+            Redraw::BrightnessContrast([b, c]) => self.adjust_brightness_contrast(b, c),
+            Redraw::Levels([ib, gn, iw, ob, ow]) => {
+                let gamma = 10.0_f32.powf((gn.clamp(0.0, 1.0) - 0.5) * 2.0);
+                self.adjust_levels(ib, iw, gamma, ob, ow);
+            }
+            Redraw::DropShadow(amount, [ox_n, oy_n, blur, glow]) => {
+                let ox = (ox_n - 0.5) * 160.0;
+                let oy = (oy_n - 0.5) * 160.0;
+                let color = if glow > 0.5 { self.shared.lock().color } else { [0.0, 0.0, 0.0] };
+                self.adjust_drop_shadow(ox, oy, blur, amount, color, glow > 0.5);
+            }
+            Redraw::FocusLines(amount, [inner, thick, radial]) => {
+                let color = self.shared.lock().color;
+                self.adjust_focus_lines(
+                    amount.max(0.05),
+                    inner,
+                    thick,
+                    if amount > 0.0 { 0.9 } else { 0.0 },
+                    color,
+                    radial > 0.5,
+                );
+            }
             Redraw::Balance(v) => {
                 let v: Vec<f32> = v.iter().map(|x| (x - 0.5) * 2.0).collect();
                 let tone = |k: usize| v.get(k * 3..k * 3 + 3).map(<[f32]>::to_vec).unwrap_or_default();
@@ -548,6 +602,8 @@ impl CanvasSession {
             a.pencil = adjustment == Adjustment::Clone;
             a.preview = false;
             a.hsb = [0.5; 3];
+            a.brightness_contrast = [0.5; 2];
+            a.levels = [0.0, 0.5, 1.0, 0.0, 1.0];
             a.balance = [0.5; 9];
             a.curves = [straight(), straight(), straight(), straight()];
             a.chroma_offset = (0.0, 0.0);
@@ -615,6 +671,34 @@ impl CanvasSession {
 
     pub fn adjustment_hsb(&self, hue: f32, saturation: f32, brightness: f32) {
         self.change_adjustment(|a, _| a.hsb = [hue, saturation, brightness].map(|v| v.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjustment_brightness_contrast(&self, brightness: f32, contrast: f32) {
+        self.change_adjustment(|a, _| a.brightness_contrast = [brightness, contrast].map(|v| v.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjustment_levels(&self, index: u32, value: f32) {
+        self.change_adjustment(|a, _| {
+            if let Some(slot) = a.levels.get_mut(index as usize) {
+                *slot = value.clamp(0.0, 1.0);
+            }
+        });
+    }
+
+    pub fn adjustment_drop_shadow_value(&self, index: u32, value: f32) {
+        self.change_adjustment(|a, _| {
+            if let Some(slot) = a.drop_shadow.get_mut(index as usize) {
+                *slot = value.clamp(0.0, 1.0);
+            }
+        });
+    }
+
+    pub fn adjustment_focus_lines_value(&self, index: u32, value: f32) {
+        self.change_adjustment(|a, _| {
+            if let Some(slot) = a.focus_lines.get_mut(index as usize) {
+                *slot = value.clamp(0.0, 1.0);
+            }
+        });
     }
 
     /// Colour balance's tone shown: 0 shadows, 1 midtones, 2 highlights.

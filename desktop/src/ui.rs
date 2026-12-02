@@ -1761,7 +1761,7 @@ impl Interface {
     fn start_layer_opacity(&mut self, session: &CanvasSession) {
         use sumi_core::LayerType;
         let Some(layer) = session.layers().into_iter().find(|l| l.current) else { return };
-        if !matches!(layer.kind, LayerType::Paint | LayerType::Group) {
+        if !matches!(layer.kind, LayerType::Paint | LayerType::Group | LayerType::Adjustment) {
             return;
         }
         self.switch_modes(session, ModeButton::LayerOpacity);

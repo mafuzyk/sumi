@@ -1310,3 +1310,132 @@ fn merge_down_respects_clip_base_mask() {
     assert_eq!(after, before, "merging clipped layers must preserve the clip base mask");
     assert_eq!(gpu.errors(), 0);
 }
+
+#[test]
+fn adjustment_layers_composite_with_masks_clipping_groups_and_cache_parity() {
+    use sumi_engine::document::AdjustmentSpec;
+
+    let Some(gpu) = Gpu::headless().ok() else { return eprintln!("skipped: no GPU") };
+    let mut doc = Document::new(16, 16);
+    doc.background = [0.0, 0.0, 0.0];
+    let base = doc.current();
+    // Base paint layer: solid red [200, 40, 20, 255] on left half, transparent on right half.
+    let mut base_px = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..8usize {
+            let i = (y * 16 + x) * 4;
+            base_px[i..i + 4].copy_from_slice(&[200, 40, 20, 255]);
+        }
+    }
+
+    // Add clipped Invert adjustment layer with a top-half mask (so ONLY top-left quadrant inverts!).
+    let adj = doc.add_adjustment_layer(Some("Invert".into()), AdjustmentSpec::Invert { amount: 1.0 });
+    assert!(doc.set_clipped(adj, true));
+    let mask = doc.add_mask(adj).unwrap();
+    let mut mask_px = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        let v = if y < 8 { 255 } else { 0 };
+        for x in 0..16usize {
+            let i = (y * 16 + x) * 4;
+            mask_px[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+
+    // Also add an unclipped Curves adjustment layer above to verify stacked adjustments + LUT sync.
+    let _curves = doc.add_adjustment_layer(
+        Some("Curves".into()),
+        AdjustmentSpec::Curves {
+            all: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+            red: vec![[0.0, 0.0], [1.0, 1.0]],
+            green: vec![[0.0, 0.0], [1.0, 1.0]],
+            blue: vec![[0.0, 0.0], [1.0, 1.0]],
+        },
+    );
+
+    let mut uncached = Canvas::new(&gpu, &doc).unwrap();
+    let mut cached = Canvas::new(&gpu, &doc).unwrap();
+    cached.set_cache_composites(true);
+    for c in [&mut uncached, &mut cached] {
+        c.upload_layer(&gpu, base, &base_px).unwrap();
+        c.upload_layer(&gpu, mask, &mask_px).unwrap();
+        c.render(&gpu, &mut doc, None);
+    }
+
+    let out = uncached.read_composite(&gpu).unwrap();
+    let out_cached = cached.read_composite(&gpu).unwrap();
+    assert_eq!(out, out_cached, "cached composite with adjustment layers must match full composite");
+
+    // Top-left (2, 2): inside clip base AND white mask -> inverted from (200,40,20) to ~(55,215,235).
+    let tl = &out[(2 * 16 + 2) * 4..(2 * 16 + 2) * 4 + 4];
+    assert!(
+        (tl[0] as i32 - 55).abs() <= 2 && (tl[1] as i32 - 215).abs() <= 2 && (tl[2] as i32 - 235).abs() <= 2,
+        "{tl:?}"
+    );
+    // Bottom-left (2, 12): inside clip base, black mask -> untouched red ~(200,40,20).
+    let bl = &out[(12 * 16 + 2) * 4..(12 * 16 + 2) * 4 + 4];
+    assert!(
+        (bl[0] as i32 - 200).abs() <= 2 && (bl[1] as i32 - 40).abs() <= 2 && (bl[2] as i32 - 20).abs() <= 2,
+        "{bl:?}"
+    );
+    // Top-right (12, 2): outside clip base -> background black ~(0,0,0), NOT inverted to white!
+    let tr = &out[(2 * 16 + 12) * 4..(2 * 16 + 12) * 4 + 4];
+    assert!(tr[0] <= 2 && tr[1] <= 2 && tr[2] <= 2, "clipped adjustment must not affect outside clip base: {tr:?}");
+
+    // Editing adjustment live updates composite non-destructively, and hiding restores original.
+    doc.set_visible(adj, false);
+    uncached.invalidate();
+    uncached.render(&gpu, &mut doc, None);
+    let hidden = uncached.read_composite(&gpu).unwrap();
+    let tl_hidden = &hidden[(2 * 16 + 2) * 4..(2 * 16 + 2) * 4 + 4];
+    assert!((tl_hidden[0] as i32 - 200).abs() <= 2, "hiding adjustment restores original: {tl_hidden:?}");
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn new_016_filters_render_cleanly_on_gpu() {
+    use sumi_gpu::Filter;
+
+    let Some(gpu) = Gpu::headless().ok() else { return eprintln!("skipped: no GPU") };
+    let mut doc = Document::new(32, 32);
+    let layer = doc.current();
+    let mut px = vec![0u8; 32 * 32 * 4];
+    for y in 8..24usize {
+        for x in 8..24usize {
+            let i = (y * 32 + x) * 4;
+            px[i..i + 4].copy_from_slice(&[(120 + x * 4) as u8, (60 + y * 4) as u8, 40, 255]);
+        }
+    }
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    canvas.upload_layer(&gpu, layer, &px).unwrap();
+    canvas.render(&gpu, &mut doc, None);
+
+    for filter in [
+        Filter::Levels { in_black: 0.1, in_white: 0.9, gamma: 1.5, out_black: 0.0, out_white: 1.0 },
+        Filter::BrightnessContrast { brightness: 0.15, contrast: 0.3 },
+        Filter::Grayscale { weights: [0.299, 0.587, 0.114], amount: 1.0 },
+        Filter::DropShadow { offset: [4.0, 4.0], sigma: 2.0, opacity: 0.8, color: [0.0, 0.0, 0.0], glow: false },
+        Filter::Mosaic { cell_size: 4.0 },
+        Filter::FocusLines {
+            centre: [16.0, 16.0],
+            density: 0.5,
+            inner_radius: 0.25,
+            thickness: 0.4,
+            opacity: 0.9,
+            color: [0.0, 0.0, 0.0],
+            seed: 1.0,
+            radial: true,
+        },
+    ] {
+        canvas.begin_transform(layer);
+        canvas.set_filter(filter);
+        canvas.render(&gpu, &mut doc, None);
+        let modified = canvas.read_layer(&gpu, layer).unwrap();
+        assert_ne!(modified, px, "{filter:?} must alter pixels");
+        // Cancel must restore original pixels cleanly with zero residual!
+        canvas.end_transform(false);
+        canvas.render(&gpu, &mut doc, None);
+        let cancelled = canvas.read_layer(&gpu, layer).unwrap();
+        assert_eq!(cancelled, px, "cancelling {filter:?} must leave zero residual");
+    }
+    assert_eq!(gpu.errors(), 0);
+}

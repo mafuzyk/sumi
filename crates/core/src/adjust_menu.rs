@@ -8,8 +8,11 @@ use crate::quick_menu::QuickAction;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Adjustment {
     Hsb,
+    BrightnessContrast,
+    Levels,
     ColorBalance,
     Curves,
+    Grayscale,
     GradientMap,
     GaussianBlur,
     MotionBlur,
@@ -17,6 +20,9 @@ pub enum Adjustment {
     Noise,
     Sharpen,
     Bloom,
+    DropShadow,
+    Mosaic,
+    FocusLines,
     Glitch,
     Halftone,
     ChromaticAberration,
@@ -27,10 +33,13 @@ pub enum Adjustment {
 }
 
 /// Each adjustment: its name, whether its amount is swiped, and its amount when first painted on.
-const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 16] = [
+const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 22] = [
     (Adjustment::Hsb, "Hue, Saturation, Brightness", false, None),
+    (Adjustment::BrightnessContrast, "Brightness / Contrast", false, None),
+    (Adjustment::Levels, "Levels", false, None),
     (Adjustment::ColorBalance, "Color Balance", false, None),
     (Adjustment::Curves, "Curves", false, None),
+    (Adjustment::Grayscale, "Grayscale", true, Some(1.0)),
     (Adjustment::GradientMap, "Gradient Map", true, None),
     (Adjustment::GaussianBlur, "Gaussian Blur", true, Some(0.6)),
     (Adjustment::MotionBlur, "Motion Blur", true, Some(0.6)),
@@ -38,6 +47,9 @@ const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 16] = [
     (Adjustment::Noise, "Noise", true, Some(0.69)),
     (Adjustment::Sharpen, "Sharpen", true, Some(0.4)),
     (Adjustment::Bloom, "Bloom", true, Some(0.5)),
+    (Adjustment::DropShadow, "Drop Shadow / Glow", true, Some(0.65)),
+    (Adjustment::Mosaic, "Mosaic", true, Some(0.25)),
+    (Adjustment::FocusLines, "Speed / Focus Lines", true, Some(0.45)),
     (Adjustment::Glitch, "Glitch", true, Some(0.5)),
     (Adjustment::Halftone, "Halftone", true, Some(0.12)),
     (Adjustment::ChromaticAberration, "Chromatic Aberration", true, Some(1.0)),
@@ -74,9 +86,19 @@ pub fn adjustment_paintable(adjustment: Adjustment) -> bool {
 pub fn adjustment_groups() -> Vec<Vec<Adjustment>> {
     use Adjustment as A;
     vec![
-        vec![A::Hsb, A::ColorBalance, A::Curves, A::GradientMap],
+        vec![A::Hsb, A::BrightnessContrast, A::Levels, A::ColorBalance, A::Curves, A::Grayscale, A::GradientMap],
         vec![A::GaussianBlur, A::MotionBlur, A::PerspectiveBlur],
-        vec![A::Noise, A::Sharpen, A::Bloom, A::Glitch, A::Halftone, A::ChromaticAberration],
+        vec![
+            A::Noise,
+            A::Sharpen,
+            A::Bloom,
+            A::DropShadow,
+            A::Mosaic,
+            A::FocusLines,
+            A::Glitch,
+            A::Halftone,
+            A::ChromaticAberration,
+        ],
         vec![A::Liquify, A::Clone],
     ]
 }

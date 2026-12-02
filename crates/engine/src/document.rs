@@ -172,6 +172,164 @@ pub enum LayerKind {
     /// A mask: just above the layer it belongs to (its parent), showing that layer as much as it
     /// is light.
     Mask,
+    /// A non-destructive, editable adjustment layer transforming what is composited below it
+    /// (scoped to its enclosing isolated group, or clipped to its base paint layer, and optionally
+    /// modulated by its own [`LayerKind::Mask`]). Holds no colour pixels of its own.
+    Adjustment,
+}
+
+/// Current schema version for [`AdjustmentLayer`].
+pub const ADJUSTMENT_LAYER_VERSION: u32 = 1;
+
+/// Non-destructive adjustment payload stored on a [`LayerKind::Adjustment`] layer.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdjustmentSpec {
+    /// Hue (`-1..=1` mapped to `-pi..=pi`), saturation (`0..=2`), brightness (`-1..=1`).
+    Hsb { hue: f32, saturation: f32, brightness: f32 },
+    /// Linear brightness (`-1..=1`) and contrast (`-1..=1`).
+    BrightnessContrast { brightness: f32, contrast: f32 },
+    /// Input black/white (`0..=1`), gamma (`0.1..=10.0`), output black/white (`0..=1`).
+    Levels { in_black: f32, in_white: f32, gamma: f32, out_black: f32, out_white: f32 },
+    /// Shadows, midtones and highlights RGB shifts (`-1..=1`).
+    ColorBalance { shadows: [f32; 3], midtones: [f32; 3], highlights: [f32; 3] },
+    /// Perceptual/channel-weighted grayscale with mix amount (`0..=1`).
+    Grayscale { weights: [f32; 3], amount: f32 },
+    /// Colour inversion with mix amount (`0..=1`).
+    Invert { amount: f32 },
+    /// Quantize colour channels to `levels` (`2..=32`) steps.
+    Posterize { levels: u32 },
+    /// Per-channel tone curve control points `(x, y)` in `0..=1`.
+    Curves { all: Vec<[f32; 2]>, red: Vec<[f32; 2]>, green: Vec<[f32; 2]>, blue: Vec<[f32; 2]> },
+    /// Forward-compatibility placeholder: unknown future adjustment types are preserved verbatim
+    /// on save without silent rasterization or data loss.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Default for AdjustmentSpec {
+    fn default() -> Self {
+        Self::Hsb { hue: 0.0, saturation: 1.0, brightness: 0.0 }
+    }
+}
+
+impl AdjustmentSpec {
+    pub fn default_name(&self) -> &'static str {
+        match self {
+            Self::Hsb { .. } => "HSB Adjustment",
+            Self::BrightnessContrast { .. } => "Brightness / Contrast",
+            Self::Levels { .. } => "Levels",
+            Self::ColorBalance { .. } => "Color Balance",
+            Self::Grayscale { .. } => "Grayscale",
+            Self::Invert { .. } => "Invert",
+            Self::Posterize { .. } => "Posterize",
+            Self::Curves { .. } => "Curves",
+            Self::Unknown => "Adjustment",
+        }
+    }
+
+    pub fn filter_id(&self) -> &'static str {
+        match self {
+            Self::Hsb { .. } => "sumi.hsb",
+            Self::BrightnessContrast { .. } => "sumi.brightness_contrast",
+            Self::Levels { .. } => "sumi.levels",
+            Self::ColorBalance { .. } => "sumi.color_balance",
+            Self::Grayscale { .. } => "sumi.grayscale",
+            Self::Invert { .. } => "sumi.invert",
+            Self::Posterize { .. } => "sumi.posterize",
+            Self::Curves { .. } => "sumi.curves",
+            Self::Unknown => "sumi.unknown",
+        }
+    }
+
+    pub fn sanitized(self) -> Self {
+        let clamp_f = |v: f32, lo: f32, hi: f32, def: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        let clean_pts = |pts: Vec<[f32; 2]>| -> Vec<[f32; 2]> {
+            let mut out: Vec<[f32; 2]> = pts
+                .into_iter()
+                .filter(|p| p[0].is_finite() && p[1].is_finite())
+                .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+                .take(64)
+                .collect();
+            if out.len() < 2 {
+                out = vec![[0.0, 0.0], [1.0, 1.0]];
+            }
+            out
+        };
+        match self {
+            Self::Hsb { hue, saturation, brightness } => Self::Hsb {
+                hue: clamp_f(hue, -1.0, 1.0, 0.0),
+                saturation: clamp_f(saturation, 0.0, 2.0, 1.0),
+                brightness: clamp_f(brightness, -1.0, 1.0, 0.0),
+            },
+            Self::BrightnessContrast { brightness, contrast } => Self::BrightnessContrast {
+                brightness: clamp_f(brightness, -1.0, 1.0, 0.0),
+                contrast: clamp_f(contrast, -1.0, 1.0, 0.0),
+            },
+            Self::Levels { in_black, in_white, gamma, out_black, out_white } => {
+                let ib = clamp_f(in_black, 0.0, 0.99, 0.0);
+                let iw = clamp_f(in_white, (ib + 0.01).min(1.0), 1.0, 1.0);
+                Self::Levels {
+                    in_black: ib,
+                    in_white: iw,
+                    gamma: clamp_f(gamma, 0.1, 10.0, 1.0),
+                    out_black: clamp_f(out_black, 0.0, 1.0, 0.0),
+                    out_white: clamp_f(out_white, 0.0, 1.0, 1.0),
+                }
+            }
+            Self::ColorBalance { shadows, midtones, highlights } => Self::ColorBalance {
+                shadows: shadows.map(|v| clamp_f(v, -1.0, 1.0, 0.0)),
+                midtones: midtones.map(|v| clamp_f(v, -1.0, 1.0, 0.0)),
+                highlights: highlights.map(|v| clamp_f(v, -1.0, 1.0, 0.0)),
+            },
+            Self::Grayscale { weights, amount } => Self::Grayscale {
+                weights: weights.map(|v| clamp_f(v, -2.0, 2.0, 0.333)),
+                amount: clamp_f(amount, 0.0, 1.0, 1.0),
+            },
+            Self::Invert { amount } => Self::Invert { amount: clamp_f(amount, 0.0, 1.0, 1.0) },
+            Self::Posterize { levels } => Self::Posterize { levels: levels.clamp(2, 32) },
+            Self::Curves { all, red, green, blue } => Self::Curves {
+                all: clean_pts(all),
+                red: clean_pts(red),
+                green: clean_pts(green),
+                blue: clean_pts(blue),
+            },
+            Self::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Versioned adjustment-layer configuration persisted inside `.sumi` documents.
+/// Unknown future fields/payloads are retained in `raw_unknown` so saving never silently drops
+/// adjustments authored in newer Sumi releases.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AdjustmentLayer {
+    #[serde(default = "default_adjustment_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub spec: AdjustmentSpec,
+    /// Preserved raw JSON when `spec` deserialized as [`AdjustmentSpec::Unknown`] from a newer
+    /// version of Sumi, so roundtrip saving retains it intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_unknown: Option<serde_json::Value>,
+}
+
+fn default_adjustment_version() -> u32 {
+    ADJUSTMENT_LAYER_VERSION
+}
+
+impl AdjustmentLayer {
+    pub fn new(spec: AdjustmentSpec) -> Self {
+        Self { version: ADJUSTMENT_LAYER_VERSION, spec: spec.sanitized(), raw_unknown: None }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        if self.version == 0 {
+            self.version = ADJUSTMENT_LAYER_VERSION;
+        }
+        self.spec = self.spec.sanitized();
+        self
+    }
 }
 
 /// How lines of text line up.
@@ -314,6 +472,9 @@ pub struct Layer {
     /// its pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<PluginLayer>,
+    /// Persistent non-destructive adjustment configuration when `kind == LayerKind::Adjustment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjustment: Option<AdjustmentLayer>,
 }
 
 /// What makes a layer one of a kind a plugin adds: the kind, and the plugin's data for it. The app
@@ -350,14 +511,20 @@ impl Layer {
             private: false,
             assisted: false,
             plugin: None,
+            adjustment: None,
         }
     }
 
-    /// Whether its pixels are drawn from what it holds besides them (its text, or a plugin's items):
-    /// only that changes them, so edits to its pixels alone (a fill, an adjustment, a transform)
-    /// wait until it is rasterized.
+    /// True when this layer owns a GPU pixel texture (`Paint` or `Mask`). Groups and Adjustment
+    /// layers have no pixel texture of their own.
+    pub fn has_pixels(&self) -> bool {
+        matches!(self.kind, LayerKind::Paint | LayerKind::Mask)
+    }
+
+    /// Whether its pixels are drawn from what it holds besides them (its text, a plugin's items,
+    /// or a non-destructive adjustment layer): pixel strokes/fills do not paint directly onto it.
     pub fn drawn_from_data(&self) -> bool {
-        self.text.is_some() || self.plugin.is_some()
+        self.text.is_some() || self.plugin.is_some() || self.kind == LayerKind::Adjustment
     }
 
     /// A group as groups are made (normal, fully opaque): its members blend with what is below
@@ -1141,6 +1308,40 @@ impl Document {
         id
     }
 
+    /// Adds a non-destructive adjustment layer above the current layer (in its group) and makes it
+    /// current.
+    pub fn add_adjustment_layer(&mut self, name: Option<String>, spec: AdjustmentSpec) -> LayerId {
+        let spec = spec.sanitized();
+        let label = name
+            .map(|n| n.trim().chars().take(256).collect::<String>())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| spec.default_name().to_owned());
+        let (at, parent) = match self.layer(self.current) {
+            Some(c) => {
+                let owner = if c.kind == LayerKind::Mask { c.parent.unwrap_or(c.id) } else { c.id };
+                let top = self.mask_of(owner).unwrap_or(owner);
+                (self.index_of(top).map_or(self.layers.len(), |i| i + 1), self.group_of(owner))
+            }
+            None => (self.layers.len(), None),
+        };
+        let mut layer = self.blank(LayerKind::Adjustment, label, parent);
+        layer.adjustment = Some(AdjustmentLayer::new(spec));
+        let id = layer.id;
+        self.layers.insert(at.min(self.layers.len()), layer);
+        self.current = id;
+        id
+    }
+
+    /// Updates the editable adjustment parameters of adjustment layer `id`; returns `false` if
+    /// `id` is not an adjustment layer.
+    pub fn set_layer_adjustment(&mut self, id: LayerId, spec: AdjustmentSpec) -> bool {
+        let Some(l) = self.layer_mut(id).filter(|l| l.kind == LayerKind::Adjustment) else {
+            return false;
+        };
+        l.adjustment = Some(AdjustmentLayer::new(spec));
+        true
+    }
+
     /// The mask of layer `id`, if it has one.
     pub fn mask_of(&self, id: LayerId) -> Option<LayerId> {
         let at = self.index_of(id)?;
@@ -1151,7 +1352,9 @@ impl Document {
     pub fn group_of(&self, id: LayerId) -> Option<LayerId> {
         let l = self.layer(id)?;
         let l = match l.kind {
-            LayerKind::Mask => self.layer(l.parent?).filter(|o| o.kind == LayerKind::Paint)?,
+            LayerKind::Mask => {
+                self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint | LayerKind::Adjustment))?
+            }
             _ => l,
         };
         l.parent.filter(|p| *p != l.id && self.layer(*p).is_some_and(|g| g.kind == LayerKind::Group))
@@ -1225,9 +1428,10 @@ impl Document {
         let at = self.index_of(id)?;
         let l = self.layers.get(at)?;
         match l.kind {
-            LayerKind::Paint => Some(at..at + 1 + usize::from(self.mask_of(id).is_some())),
+            LayerKind::Paint | LayerKind::Adjustment => Some(at..at + 1 + usize::from(self.mask_of(id).is_some())),
             LayerKind::Mask => {
-                let owner = self.layer(l.parent?).filter(|o| o.kind == LayerKind::Paint)?.id;
+                let owner =
+                    self.layer(l.parent?).filter(|o| matches!(o.kind, LayerKind::Paint | LayerKind::Adjustment))?.id;
                 self.unit(owner)
             }
             LayerKind::Group => {
@@ -1253,11 +1457,11 @@ impl Document {
         self.layers.iter().filter(|l| l.kind == LayerKind::Paint).count()
     }
 
-    /// Adds a mask to paint layer `id` (just above it) and makes it current; the renderer fills it
-    /// white. None if the layer can't take one or has one.
+    /// Adds a mask to paint or adjustment layer `id` (just above it) and makes it current; the
+    /// renderer fills it white. None if the layer can't take one or already has one.
     pub fn add_mask(&mut self, id: LayerId) -> Option<LayerId> {
         let at = self.index_of(id)?;
-        if self.layer(id)?.kind != LayerKind::Paint || self.mask_of(id).is_some() {
+        if !matches!(self.layer(id)?.kind, LayerKind::Paint | LayerKind::Adjustment) || self.mask_of(id).is_some() {
             return None;
         }
         let mask = self.blank(LayerKind::Mask, "Layer Mask".to_owned(), Some(id));
@@ -1380,7 +1584,7 @@ impl Document {
                 c
             })
             .collect();
-        let pairs = originals.iter().filter(|l| l.kind != LayerKind::Group).map(|l| (l.id, renamed(l.id))).collect();
+        let pairs = originals.iter().filter(|l| l.has_pixels()).map(|l| (l.id, renamed(l.id))).collect();
         let copy = renamed(id);
         self.layers.splice(unit.end..unit.end, copies);
         self.current = copy;
@@ -1393,7 +1597,7 @@ impl Document {
         let Some(layer) = self.layer(id) else { return false };
         let mut gone: Vec<LayerId> = match layer.kind {
             LayerKind::Group => self.contents(id),
-            LayerKind::Paint => self.mask_of(id).into_iter().collect(),
+            LayerKind::Paint | LayerKind::Adjustment => self.mask_of(id).into_iter().collect(),
             LayerKind::Mask => Vec::new(),
         };
         gone.push(id);
@@ -1467,7 +1671,7 @@ impl Document {
         match self.layer(id)?.kind {
             LayerKind::Paint => self.below(id).filter(|b| self.layer(*b).is_some_and(|l| l.kind == LayerKind::Paint)),
             LayerKind::Group => self.group_merge_pair(id).map(|(_, into)| into),
-            LayerKind::Mask => None,
+            LayerKind::Mask | LayerKind::Adjustment => None,
         }
     }
 
@@ -1481,8 +1685,13 @@ impl Document {
             let l = self.layers.get(at)?;
             match l.kind {
                 LayerKind::Paint => break l.id,
-                LayerKind::Mask => break l.parent?,
-                LayerKind::Group => {}
+                LayerKind::Mask => {
+                    let parent = l.parent?;
+                    if self.layer(parent).is_some_and(|o| o.kind == LayerKind::Paint) {
+                        break parent;
+                    }
+                }
+                LayerKind::Group | LayerKind::Adjustment => {}
             }
         };
         if !self.is_inside(top, group) {
@@ -1523,10 +1732,14 @@ impl Document {
         true
     }
 
-    /// Whether paint layer `id` can be clipped: a paint layer is just below it in its group.
+    /// Whether paint or adjustment layer `id` can be clipped: a paint layer (or another clipped
+    /// adjustment layer over one) sits directly below it in its group.
     pub fn can_clip(&self, id: LayerId) -> bool {
-        self.layer(id).is_some_and(|l| l.kind == LayerKind::Paint)
-            && self.below(id).and_then(|b| self.layer(b)).is_some_and(|b| b.kind == LayerKind::Paint)
+        self.layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Paint | LayerKind::Adjustment))
+            && self
+                .below(id)
+                .and_then(|b| self.layer(b))
+                .is_some_and(|b| b.kind == LayerKind::Paint || (b.kind == LayerKind::Adjustment && b.clipped))
     }
 
     /// The layer `id` is clipped to: the nearest unclipped paint layer below it in its group.
@@ -1537,13 +1750,11 @@ impl Document {
         let mut at = self.below(id);
         for _ in 0..self.layers.len() {
             let l = self.layer(at?)?;
-            if l.kind != LayerKind::Paint {
-                return None;
+            match l.kind {
+                LayerKind::Paint if !l.clipped => return Some(l.id),
+                LayerKind::Paint | LayerKind::Adjustment if l.clipped => at = self.below(l.id),
+                _ => return None,
             }
-            if !l.clipped {
-                return Some(l.id);
-            }
-            at = self.below(l.id);
         }
         None
     }
@@ -1643,10 +1854,17 @@ impl Document {
             if l.name.trim().is_empty() {
                 l.name = "Layer".to_owned();
             }
+            if l.kind == LayerKind::Adjustment {
+                l.adjustment = Some(
+                    l.adjustment.take().unwrap_or_else(|| AdjustmentLayer::new(AdjustmentSpec::default())).sanitized(),
+                );
+            } else {
+                l.adjustment = None;
+            }
         }
         let top = self.layers.iter().map(|l| l.id.0).max().unwrap_or(0);
         self.next_id = self.next_id.max(top.saturating_add(1)).max(1);
-        // masks only just above their layers; parents only groups that exist
+        // masks only just above their paint/adjustment layers; parents only groups that exist
         let ids: Vec<LayerId> = self.layers.iter().map(|l| l.id).collect();
         let kinds: Vec<(LayerId, LayerKind)> = self.layers.iter().map(|l| (l.id, l.kind)).collect();
         let kind_of = |id: LayerId| kinds.iter().find(|(i, _)| *i == id).map(|(_, k)| *k);
@@ -1655,7 +1873,9 @@ impl Document {
             let ok = match l.kind {
                 LayerKind::Mask => {
                     let below = i.checked_sub(1).and_then(|b| ids.get(b)).copied();
-                    l.parent.is_some() && l.parent == below && below.and_then(kind_of) == Some(LayerKind::Paint)
+                    l.parent.is_some()
+                        && l.parent == below
+                        && matches!(below.and_then(kind_of), Some(LayerKind::Paint | LayerKind::Adjustment))
                 }
                 _ => true,
             };
@@ -1745,9 +1965,9 @@ impl Document {
         self.layers.iter().map(|l| l.id)
     }
 
-    /// The layers with pixels of their own (not groups).
+    /// The layers with pixels of their own (paint layers and masks; not groups or adjustment layers).
     pub fn pixel_layer_ids(&self) -> impl Iterator<Item = LayerId> + '_ {
-        self.layers.iter().filter(|l| l.kind != LayerKind::Group).map(|l| l.id)
+        self.layers.iter().filter(|l| l.has_pixels()).map(|l| l.id)
     }
 }
 
@@ -2496,5 +2716,45 @@ mod tests {
         let added = repaired.add_layer();
         assert_ne!(added, LayerId(u64::MAX));
         assert_ne!(added, LayerId(0));
+    }
+
+    #[test]
+    fn adjustment_layers_support_masks_clipping_groups_and_unknown_roundtrip() {
+        let mut d = Document::new(64, 64);
+        let paint = d.current();
+        let adj1 = d.add_adjustment_layer(
+            None,
+            AdjustmentSpec::Levels { in_black: 0.1, in_white: 0.9, gamma: 1.4, out_black: 0.0, out_white: 1.0 },
+        );
+        assert_eq!(d.layer(adj1).unwrap().kind, LayerKind::Adjustment);
+        assert!(d.layer(adj1).unwrap().drawn_from_data());
+        assert!(!d.layer(adj1).unwrap().has_pixels());
+
+        // Clip adjustment layer to the paint layer below, add a mask, and stack a second clipped adjustment.
+        assert!(d.can_clip(adj1));
+        assert!(d.set_clipped(adj1, true));
+        assert_eq!(d.clip_base(adj1), Some(paint));
+        let mask = d.add_mask(adj1).expect("adjustment layer can own a mask");
+        assert_eq!(d.mask_of(adj1), Some(mask));
+        assert!(d.pixel_layer_ids().any(|id| id == mask));
+        assert!(!d.pixel_layer_ids().any(|id| id == adj1));
+
+        let adj2 = d.add_adjustment_layer(Some("Warm".into()), AdjustmentSpec::Invert { amount: 0.5 });
+        assert!(d.can_clip(adj2));
+        assert!(d.set_clipped(adj2, true));
+        assert_eq!(d.clip_base(adj2), Some(paint));
+
+        // JSON roundtrip preserves adjustment layers and their masks after repaired().
+        let json = serde_json::to_string(&d).unwrap();
+        let restored: Document = serde_json::from_str::<Document>(&json).unwrap().repaired();
+        assert_eq!(restored.layer(adj1).unwrap().kind, LayerKind::Adjustment);
+        assert_eq!(restored.mask_of(adj1), Some(mask));
+        assert_eq!(restored.clip_base(adj2), Some(paint));
+
+        // Unknown future adjustment spec deserializes cleanly without panic or rasterization.
+        let future_json = json.replace("\"invert\"", "\"future_hdr_tonemap\"");
+        let future_doc: Document = serde_json::from_str::<Document>(&future_json).unwrap().repaired();
+        assert_eq!(future_doc.layer(adj2).unwrap().kind, LayerKind::Adjustment);
+        assert_eq!(future_doc.layer(adj2).unwrap().adjustment.as_ref().unwrap().spec, AdjustmentSpec::Unknown);
     }
 }

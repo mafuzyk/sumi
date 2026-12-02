@@ -1045,7 +1045,7 @@ impl CanvasSession {
             let mut pixels = std::collections::HashMap::new();
             let count = st.doc.layers().len().max(1);
             for (i, l) in st.doc.layers().iter().enumerate() {
-                if l.kind != LayerKind::Group {
+                if l.has_pixels() {
                     pixels.insert(l.id, canvas.read_layer(gpu, l.id).map_err(|e| file_error("reading a layer", e))?);
                 }
                 self.exported(0.1 + 0.6 * (i + 1) as f32 / count as f32);
@@ -1312,7 +1312,7 @@ impl CanvasSession {
                         let grey = rgba.as_chunks::<4>().0.iter().map(|&p| sumi_engine::document::mask_grey(p));
                         masks.insert(l.id, grey.collect());
                     }
-                    LayerKind::Group => {}
+                    LayerKind::Group | LayerKind::Adjustment => {}
                 }
             }
         }
@@ -1339,7 +1339,7 @@ fn psd_layers(p: &Pictures) -> Vec<PsdLayer<'_>> {
     let mut out = Vec::new();
     let mut open: Vec<LayerId> = Vec::new();
     for l in doc.layers().iter().rev() {
-        if l.kind == LayerKind::Mask {
+        if matches!(l.kind, LayerKind::Mask | LayerKind::Adjustment) {
             continue;
         }
         while let Some(&g) = open.last() {
@@ -1815,6 +1815,7 @@ pub fn import_pages(
             private: false,
             assisted: false,
             plugin: None,
+            adjustment: None,
         });
     }
     let mut doc = Document::from_layers(w, h, layers, LayerId(1));

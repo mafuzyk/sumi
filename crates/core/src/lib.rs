@@ -189,6 +189,11 @@ pub use studio::{
     SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
     small_source, source_from_copy, source_from_picture, source_library, source_size,
 };
+pub use sumi_engine::document::{AdjustmentLayer, AdjustmentSpec};
+pub use sumi_engine::filter_contract::{
+    BUILTIN_FILTERS, FilterCapabilities, FilterCategory, FilterDescriptor, FilterFootprint, FilterParamKind,
+    FilterParamSchema, FilterValidationError, FilterValue, find_filter, validate_param,
+};
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextSide};
 pub use text_draw::{
     TextPicture, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file, draw_chosen_text, draw_text,
@@ -1668,10 +1673,10 @@ impl CanvasSession {
         if st.doc.is_locked(current)
             || st.plugin_layer_off(current)
             || st.doc.unseen(current).is_some()
-            || st
-                .doc
-                .layer(current)
-                .is_none_or(|l| l.kind == sumi_engine::document::LayerKind::Group || l.text.is_some())
+            || st.doc.layer(current).is_none_or(|l| {
+                matches!(l.kind, sumi_engine::document::LayerKind::Group | sumi_engine::document::LayerKind::Adjustment)
+                    || l.text.is_some()
+            })
         {
             return;
         }

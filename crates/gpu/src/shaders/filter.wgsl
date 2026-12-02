@@ -490,3 +490,131 @@ fn fs_glitch(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return kept(i, valid(out));
 }
 
+// levels: a.x in_black, a.y in_white, a.z gamma; b.x out_black, b.y out_white
+@fragment
+fn fs_levels(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let c = textureLoad(src, i, 0);
+    if (c.a <= 0.0) {
+        return kept(i, c);
+    }
+    let rgb = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let span = max(fu.a.y - fu.a.x, 1e-4);
+    let norm = clamp((rgb - fu.a.x) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+    let inv_g = 1.0 / max(fu.a.z, 0.05);
+    let curved = pow(norm, vec3<f32>(inv_g));
+    let out_rgb = clamp(mix(vec3<f32>(fu.b.x), vec3<f32>(fu.b.y), curved), vec3<f32>(0.0), vec3<f32>(1.0));
+    return kept(i, vec4<f32>(out_rgb * c.a, c.a));
+}
+
+// brightness / contrast: a.x brightness (-1..1), a.y contrast (-1..1)
+@fragment
+fn fs_brightness_contrast(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let c = textureLoad(src, i, 0);
+    if (c.a <= 0.0) {
+        return kept(i, c);
+    }
+    let rgb = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let k = tan((fu.a.y * 0.99 + 1.0) * 0.78539816);
+    let out_rgb = clamp((rgb - 0.5) * k + 0.5 + fu.a.x, vec3<f32>(0.0), vec3<f32>(1.0));
+    return kept(i, vec4<f32>(out_rgb * c.a, c.a));
+}
+
+// grayscale: a.xyz channel weights, a.w mix amount (0..1)
+@fragment
+fn fs_grayscale(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let c = textureLoad(src, i, 0);
+    if (c.a <= 0.0) {
+        return kept(i, c);
+    }
+    let rgb = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let g = clamp(dot(rgb, fu.a.xyz), 0.0, 1.0);
+    let out_rgb = mix(rgb, vec3<f32>(g), fu.a.w);
+    return kept(i, vec4<f32>(out_rgb * c.a, c.a));
+}
+
+// drop shadow / outer glow: src is blurred (or unblurred when sigma==0) layer copy, before is
+// sharp original. a.xy = offset (px), a.z = opacity, a.w = glow (>0.5 boosts outer halo),
+// b.xyz = shadow/glow colour (straight RGB).
+@fragment
+fn fs_drop_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let orig = textureLoad(before, i, 0);
+    let uv = (pos.xy - fu.a.xy) / fu.size.xy;
+    var sh_a = 0.0;
+    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+        sh_a = textureSampleLevel(src, smp, uv, 0.0).a;
+    }
+    if (fu.a.w > 0.5) {
+        // Outer glow: brighten halo alpha slightly for luminous falloff
+        sh_a = clamp(sh_a * 1.45, 0.0, 1.0);
+    }
+    let sa = clamp(sh_a * fu.a.z, 0.0, 1.0);
+    let shadow = vec4<f32>(fu.b.xyz * sa, sa);
+    // Composite original OVER shadow (premultiplied source-over)
+    let out = orig + shadow * (1.0 - orig.a);
+    return kept(i, valid(out));
+}
+
+// mosaic pixelation: a.x = cell size in canvas pixels (>= 2)
+@fragment
+fn fs_mosaic(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let cell = max(fu.a.x, 2.0);
+    let dims = vec2<i32>(textureDimensions(src));
+    let center = (floor(pos.xy / cell) + 0.5) * cell;
+    let sample_i = clamp(vec2<i32>(center), vec2<i32>(0), dims - 1);
+    return kept(i, textureLoad(src, sample_i, 0));
+}
+
+// manga speed / focus lines:
+// a.xy = centre (px), a.z = density (0.05..1), a.w = inner_radius (0.05..0.95 of half-diag),
+// b.x = thickness (0.05..1), b.y = opacity (0..1), b.z = seed, b.w = radial (>0.5 radial, else horizontal speed lines),
+// c.xyz = line colour (straight RGB).
+@fragment
+fn fs_focus_lines(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
+    let orig = textureLoad(before, i, 0);
+    let half_diag = 0.5 * length(fu.size.xy);
+    var line_a = 0.0;
+    if (fu.b.w > 0.5) {
+        // Radial manga focus lines converging toward a.xy
+        let d = pos.xy - fu.a.xy;
+        let dist = length(d) / max(half_diag, 1.0);
+        let angle = atan2(d.y, d.x);
+        let spokes = floor(24.0 + fu.a.z * 196.0);
+        let sector = (angle + 3.14159265) / 6.2831853 * spokes;
+        let cell = floor(sector);
+        let frac = abs(fract(sector) - 0.5) * 2.0;
+        let h1 = cell_random(vec2<f32>(cell, 1.7), fu.b.z);
+        let h2 = cell_random(vec2<f32>(cell, 9.3), fu.b.z);
+        let start_r = fu.a.w * (0.65 + 0.55 * h1);
+        if (dist > start_r) {
+            let progress = clamp((dist - start_r) / max(1.0 - start_r, 0.05), 0.0, 1.0);
+            let width = clamp(fu.b.x * (0.25 + 0.75 * h2) * progress, 0.0, 0.95);
+            let aa = 2.0 / max(length(d) * 6.2831853 / spokes, 1.0);
+            line_a = smoothstep(width + aa, max(width - aa, 0.0), frac) * smoothstep(0.0, 0.08, progress);
+        }
+    } else {
+        // Horizontal manga speed lines
+        let band_h = max(fu.size.y / (20.0 + fu.a.z * 160.0), 2.0);
+        let row = floor(pos.y / band_h);
+        let frac = abs(fract(pos.y / band_h) - 0.5) * 2.0;
+        let h1 = cell_random(vec2<f32>(row, 3.1), fu.b.z);
+        let h2 = cell_random(vec2<f32>(row, 7.9), fu.b.z);
+        if (h1 < 0.72) {
+            let x_norm = pos.x / max(fu.size.x, 1.0);
+            let edge_fade = smoothstep(0.0, 0.15, x_norm) * smoothstep(1.0, 0.85, x_norm);
+            let width = clamp(fu.b.x * (0.15 + 0.7 * h2) * (0.35 + 0.65 * edge_fade), 0.0, 0.92);
+            let aa = 1.5 / band_h;
+            line_a = smoothstep(width + aa, max(width - aa, 0.0), frac);
+        }
+    }
+    let sa = clamp(line_a * fu.b.y, 0.0, 1.0);
+    let line_px = vec4<f32>(fu.c.xyz * sa, sa);
+    let out = line_px + orig * (1.0 - sa);
+    return kept(i, valid(out));
+}
+
