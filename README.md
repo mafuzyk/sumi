@@ -148,11 +148,11 @@ The capture test renders the editor and a legacy `.sumi` artwork into a wgpu tex
 ## Studio capabilities
 
 - **Brushes:** pressure and stylus tilt controls, custom shape and grain textures, stabilization, taper, wet colour mixing, colour dynamics, and interactive editing in **Brush Studio**.
-- **Layers & memory:** 29 blend modes, per-layer opacity, alpha lock, clipping masks, layer masks, and nested groups — layers outside the active GPU working set stay compressed until touched.
-- **Colour:** disc, classic, harmony, and value pickers, custom swatch palettes, eyedropper, and ColourDrop flood fill by dragging a swatch onto the canvas.
-- **Selection & transform:** automatic, freehand, rectangle, ellipse, and polyline selection tools (add, remove, invert, feather) paired with freeform, uniform, distort, and warp transforms with snapping.
-- **Adjustments & effects:** hue/saturation/brightness, colour balance, curves, gradient map, Gaussian/motion/perspective blur, noise, sharpen, bloom, glitch, halftone, chromatic aberration, liquify, and clone — applied to a layer or painted selectively with a brush.
-- **Guides & typography:** 2D grid, isometric, perspective, and symmetry drawing guides, native text tool, and a floating reference image window.
+- **Layers & memory:** 29 blend modes, non-destructive **adjustment layers** (HSB, Brightness/Contrast, Levels, Color Balance, Curves, Grayscale, Invert, Posterize), per-layer opacity, alpha lock, clipping masks, layer masks, and nested groups — layers outside the active GPU working set stay compressed until touched.
+- **Colour:** disc, classic, harmony, and value pickers, custom swatch palettes, eyedropper, and ColourDrop / **Bucket** flood fill with tolerance, expand, gap close, and reference layer support.
+- **Selection, shapes & transform:** automatic, freehand, rectangle, ellipse, and polyline selection tools (add, remove, invert, feather), geometric QuickShape / shape primitives, paired with freeform, uniform, distort, and warp transforms with snapping.
+- **Adjustments & effects:** hue/saturation/brightness, brightness/contrast, levels, grayscale, colour balance, curves, gradient map, drop shadow / outer glow, mosaic, focus lines, Gaussian/motion/perspective blur, noise, sharpen, bloom, glitch, halftone, chromatic aberration, liquify, and clone — applied non-destructively, per layer, or painted selectively with a brush.
+- **Guides & workspace ergonomics:** 2D grid, isometric, perspective, and symmetry drawing guides, comic panels, native text tool, floating reference image window, adaptive resizable **Studio & Layers docks**, persistent left/right-handed layout and sidebar toggles, and Slate (dark) / Washi (light) mineral themes.
 - **Animation & time-lapse:** Animation Assist, Page Assist, background time-lapse recording with `30 fps` wall-clock replay and timeline seeking, plus `GIF`, `APNG`, `MP4`, and `HEVC` export.
 - **3D painting:** load `OBJ`, `USD`, and `USDZ` models, paint directly onto 3D meshes or project through view space with environment lighting, and export textured `OBJ` / `USDZ` / maps.
 - **Files & plugins:** gallery thumbnails and artwork stacks; imports `.sumi`, `.procraft`, `PSD`, `CLIP STUDIO` (`.clip`), `Krita` (`.kra`), `PDF`, and standard rasters; exports `.sumi`, `PSD`, `PDF`, layered `PDF`, `PNG`, `JPEG`, and `TIFF` (`.clip` and `.kra` are import-only). Extensible via `.sumi-plugin` bundles containing `WGSL` shaders or sandboxed WebAssembly modules under *Prefs › Plugins*.
@@ -168,6 +168,7 @@ The capture test renders the editor and a legacy `.sumi` artwork into a wgpu tex
 | `crates/core` | Canvas session orchestration, tools, gallery management, multi-format exports |
 | `crates/sumi-clip` | High-level `CLIP STUDIO` (`.clip`) and `Krita` (`.kra`) document import and palette reading |
 | `crates/clip-core` | Vendored low-level `.clip` / `.kra` parser (`GPL-3.0-or-later`) |
+| `crates/android` | Experimental Android ARM64 (`aarch64-linux-android`) foundation: lifecycle, touch/stylus gesture FSM, surface & memory hooks |
 | `desktop` | Cross-platform `egui` desktop UI, in-window file choosers, audio/video bridges |
 
 The workspace enforces `#![deny(unsafe_code)]` (`unsafe_code = "deny"`) alongside zero-panic clippy rules (`unwrap_used`, `expect_used`, `panic`, and `indexing_slicing = "deny"` outside tests).
@@ -176,7 +177,12 @@ The workspace enforces `#![deny(unsafe_code)]` (`unsafe_code = "deny"`) alongsid
 
 ## Documentation
 
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes and the current development milestone
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes and the current `0.1.7` development milestone
+- [`docs/COMPATIBILITY-0.1.7.md`](docs/COMPATIBILITY-0.1.7.md) — supported targets, formats, plugins, and release gates
+- [`docs/VALIDATION-0.1.7.md`](docs/VALIDATION-0.1.7.md) — desktop UI captures, GPU release benchmarks, and verification steps
+- [`docs/ADR-0.1.7-android.md`](docs/ADR-0.1.7-android.md) — Android ARM64 architectural decision record and prototype contract
+- [`docs/AUDIT-0.1.6-COMPOSITOR-FILTERS.md`](docs/AUDIT-0.1.6-COMPOSITOR-FILTERS.md) — compositor, adjustment layer, and WGSL filter audit
+- [`docs/BASELINE-0.1.4.md`](docs/BASELINE-0.1.4.md) — 0.1.4 stability & GPU baseline
 - [`docs/plugins.md`](docs/plugins.md) — `.sumi-plugin` specification, filter hooks, and examples in [`plugins/`](plugins/)
 - [`docs/icons/STYLE_GUIDE.md`](docs/icons/STYLE_GUIDE.md) — icon grid and stroke rules
 - [`ATTRIBUTION.md`](ATTRIBUTION.md) — asset authors, test fixtures, and upstream credits

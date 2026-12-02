@@ -802,7 +802,7 @@ const NOTCH_MARK: u32 = 0x1AFFFFFF;
 const SLIDER_LEFT: f32 = 5.0;
 const SIZE_TRACK_TOP: f32 = 6.0;
 const OPACITY_TRACK_TOP: f32 = 248.0;
-const SLIDER_LABEL_HEIGHT: f32 = 26.0;
+const SLIDER_LABEL_HEIGHT: f32 = 30.0;
 const COMPACT_SIDE_HEIGHT: f32 = 132.0;
 const SLIDER_PANEL_SIDE: f32 = 190.0;
 const SLIDER_PANEL_GAP: f32 = 8.0;
@@ -849,7 +849,7 @@ impl SideBar {
         let at = |l: f32, y: f32, w: f32, h: f32| Rect::from_min_size(bar.min + vec2(x(l, w), y), vec2(w, h));
         let tracks = brush_controls
             .then_some([(Slider::Size, SIZE_TRACK_TOP, info.size), (Slider::Opacity, opacity_top, info.opacity)]);
-        let track_height = track_height - SLIDER_LABEL_HEIGHT;
+        let track_height = (track_height - SLIDER_LABEL_HEIGHT).max(48.0);
         // its frost goes past the window's edge when flush, so that side's corners are square
         let ppp = ctx.pixels_per_point();
         let floating = edge_inset > 0.0;
@@ -919,10 +919,11 @@ impl SideBar {
                         argb(pc::TEXT),
                     );
                     let mut percent = value * 100.0;
-                    let field = at(SLIDER_LEFT, y + 10.0, pc::SLIDER_WIDTH, SLIDER_LABEL_HEIGHT - 11.0);
+                    let field = at(SLIDER_LEFT, y + 11.0, pc::SLIDER_WIDTH, 15.0);
                     let edit = ui
                         .scope(|ui| {
-                            ui.spacing_mut().button_padding = vec2(0.0, 1.0);
+                            ui.style_mut().override_font_id = Some(egui::FontId::proportional(10.5));
+                            ui.spacing_mut().button_padding = vec2(0.0, 0.0);
                             ui.spacing_mut().interact_size = vec2(0.0, 0.0);
                             ui.put(
                                 field,

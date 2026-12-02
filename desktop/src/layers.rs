@@ -674,20 +674,32 @@ impl Layers {
                 }
                 let plus_top = if dock.is_some() { 8.0 } else { 12.0 };
                 plus = Rect::from_min_size(pos2(body.right() - 14.0 - 36.0, body.top() + plus_top), vec2(36.0, 36.0));
-                adj_btn = Rect::from_min_size(pos2(plus.left() - 6.0 - 36.0, body.top() + plus_top), vec2(36.0, 36.0));
+                adj_btn = Rect::from_min_size(pos2(plus.left() - 6.0 - 48.0, plus.center().y - 14.0), vec2(48.0, 28.0));
                 let adj_resp = ui
                     .interact(adj_btn, ui.scope_id().with("new adjustment layer"), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Add Adjustment Layer");
-                if adj_resp.hovered() || adj_resp.is_pointer_button_down_on() || self.adj_menu.is_open() {
-                    let plate = if adj_resp.is_pointer_button_down_on() || self.adj_menu.is_open() {
-                        Color32::from_white_alpha(28)
-                    } else {
-                        Color32::from_white_alpha(16)
-                    };
-                    ui.painter().rect_filled(adj_btn.shrink(2.0), 6.0, plate);
-                }
-                look.icon(ui, &icons::ADJUSTMENTS, adj_btn.center(), 24.0, argb(PANEL_GLYPH));
+                let adj_active = self.adj_menu.is_open();
+                let adj_rect = if adj_resp.is_pointer_button_down_on() { adj_btn.shrink(0.5) } else { adj_btn };
+                let adj_fill = if adj_active {
+                    argb(pc::ACTIVE)
+                } else if adj_resp.hovered() {
+                    argb(DOCK_BUTTON_HOVER)
+                } else {
+                    argb(DOCK_BUTTON)
+                };
+                let adj_edge = if adj_active { argb(pc::ACTIVE) } else { argb(BLEND_CHIP_EDGE) };
+                ui.painter().rect_filled(adj_rect, 7.0, adj_fill);
+                ui.painter().rect_stroke(adj_rect, 7.0, egui::Stroke::new(1.0, adj_edge), egui::StrokeKind::Inside);
+                text(
+                    ui.painter(),
+                    adj_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+ Adj",
+                    11.5,
+                    Weight::Medium,
+                    if adj_active { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) },
+                );
                 if adj_resp.clicked() {
                     self.adj_menu.open();
                 }
@@ -734,39 +746,60 @@ impl Layers {
                         Weight::Regular,
                         argb(PANEL_TITLE),
                     );
+                    let blend_enabled = cur.kind != LayerType::Mask;
                     let mode_name = modes.iter().find(|b| b.id == cur.blend).map_or("Normal", |b| b.name.as_str());
                     let combo = Rect::from_min_max(
                         pos2(strip.left() + 68.0, row1_y - 10.5),
                         pos2(strip.right() - 14.0, row1_y + 10.5),
                     );
-                    let combo_resp = ui
-                        .interact(combo, ui.scope_id().with("dock blend combo"), Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let combo_fill = if combo_resp.hovered() { argb(DOCK_FIELD_HOVER) } else { argb(DOCK_FIELD) };
-                    painter.rect_filled(combo, 4.0, combo_fill);
+                    let mut combo_resp = ui.interact(combo, ui.scope_id().with("dock blend combo"), Sense::click());
+                    if blend_enabled {
+                        combo_resp = combo_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Change layer blend mode");
+                    }
+                    let combo_rect =
+                        if blend_enabled && combo_resp.is_pointer_button_down_on() { combo.shrink(0.5) } else { combo };
+                    let combo_fill = if blend_enabled && combo_resp.hovered() {
+                        argb(DOCK_FIELD_HOVER)
+                    } else if blend_enabled {
+                        argb(DOCK_FIELD)
+                    } else {
+                        argb(DOCK_FIELD).gamma_multiply(0.6)
+                    };
+                    let combo_ink =
+                        if blend_enabled { argb(PANEL_TITLE) } else { argb(PANEL_TITLE).gamma_multiply(0.45) };
+                    painter.rect_filled(combo_rect, 7.0, combo_fill);
                     painter.rect_stroke(
-                        combo,
-                        4.0,
-                        egui::Stroke::new(1.0, argb(BLEND_CHIP_EDGE)),
+                        combo_rect,
+                        7.0,
+                        egui::Stroke::new(
+                            1.0,
+                            if blend_enabled {
+                                argb(BLEND_CHIP_EDGE)
+                            } else {
+                                argb(BLEND_CHIP_EDGE).gamma_multiply(0.5)
+                            },
+                        ),
                         egui::StrokeKind::Inside,
                     );
                     text(
                         painter,
-                        pos2(combo.left() + 9.0, combo.center().y),
+                        pos2(combo_rect.left() + 9.0, combo_rect.center().y),
                         Align2::LEFT_CENTER,
                         mode_name,
                         12.0,
                         Weight::Medium,
-                        argb(PANEL_TITLE),
+                        combo_ink,
                     );
                     look.icon(
                         ui,
                         &icons::CHEVRON_DOWN,
-                        pos2(combo.right() - 11.0, combo.center().y),
+                        pos2(combo_rect.right() - 11.0, combo_rect.center().y),
                         11.0,
-                        argb(PANEL_TITLE),
+                        combo_ink,
                     );
-                    if combo_resp.clicked() && cur.kind != LayerType::Mask {
+                    if combo_resp.clicked() && blend_enabled {
                         blend_tapped = Some(cur.id);
                     }
 
@@ -844,36 +877,55 @@ impl Layers {
                     let cur = layers.iter().find(|l| l.current);
                     let cur_alpha = cur.is_some_and(|l| l.alpha_lock);
                     let cur_clip = cur.is_some_and(|l| l.clipped);
-                    let buttons = [("+ Layer", false), ("+ Mask", false), ("Alpha", cur_alpha), ("Clip", cur_clip)];
+                    let can_mask_or_clip =
+                        cur.is_some_and(|l| matches!(l.kind, LayerType::Paint | LayerType::Adjustment));
+                    let can_alpha = cur.is_some_and(|l| l.kind == LayerType::Paint);
+                    let buttons = [
+                        ("+ Layer", false, true, "Add new paint layer"),
+                        ("+ Mask", false, can_mask_or_clip, "Add layer mask to current layer"),
+                        ("Alpha", cur_alpha, can_alpha, "Toggle alpha lock on paint layer"),
+                        ("Clip", cur_clip, can_mask_or_clip, "Toggle clipping mask"),
+                    ];
                     let gap = 6.0;
                     let pad = 12.0;
                     let bw = (foot.width() - pad * 2.0 - gap * 3.0) / 4.0;
-                    for (idx, (label, active)) in buttons.into_iter().enumerate() {
+                    for (idx, (label, active, enabled, tip)) in buttons.into_iter().enumerate() {
                         let bx = foot.left() + pad + idx as f32 * (bw + gap);
                         let btn = Rect::from_min_size(pos2(bx, foot.center().y - 13.0), vec2(bw, 26.0));
-                        let resp = ui
+                        let mut resp = ui
                             .interact(btn, ui.scope_id().with(("dock foot action", label)), Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let fill = if active {
+                            .on_hover_text(tip);
+                        if enabled {
+                            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        let draw_btn = if enabled && resp.is_pointer_button_down_on() { btn.shrink(0.5) } else { btn };
+                        let fill = if !enabled {
+                            argb(DOCK_BUTTON).gamma_multiply(0.55)
+                        } else if active {
                             argb(pc::ACTIVE)
                         } else if resp.hovered() {
                             argb(DOCK_BUTTON_HOVER)
                         } else {
                             argb(DOCK_BUTTON)
                         };
-                        let stroke_c = if active { argb(pc::ACTIVE) } else { argb(BLEND_CHIP_EDGE) };
-                        painter.rect_filled(btn, 4.0, fill);
-                        painter.rect_stroke(btn, 4.0, egui::Stroke::new(1.0, stroke_c), egui::StrokeKind::Inside);
-                        text(
-                            painter,
-                            btn.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            11.5,
-                            Weight::Medium,
-                            if active { argb(pc::ACCENT_INK) } else { argb(PANEL_TITLE) },
-                        );
-                        if resp.clicked() {
+                        let stroke_c = if !enabled {
+                            argb(BLEND_CHIP_EDGE).gamma_multiply(0.45)
+                        } else if active {
+                            argb(pc::ACTIVE)
+                        } else {
+                            argb(BLEND_CHIP_EDGE)
+                        };
+                        let ink = if !enabled {
+                            argb(PANEL_TITLE).gamma_multiply(0.42)
+                        } else if active {
+                            argb(pc::ACCENT_INK)
+                        } else {
+                            argb(PANEL_TITLE)
+                        };
+                        painter.rect_filled(draw_btn, 7.0, fill);
+                        painter.rect_stroke(draw_btn, 7.0, egui::Stroke::new(1.0, stroke_c), egui::StrokeKind::Inside);
+                        text(painter, draw_btn.center(), Align2::CENTER_CENTER, label, 11.5, Weight::Medium, ink);
+                        if resp.clicked() && enabled {
                             match label {
                                 "+ Layer" => {
                                     if session.add_layer() == 0 {

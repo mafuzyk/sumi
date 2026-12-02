@@ -51,6 +51,8 @@ pub struct Prefs {
     pub selection_x_ray: bool,
     /// The side bar on the right edge instead of the left.
     pub right_handed: bool,
+    /// The brush/opacity sidebar rail is shown.
+    pub side_bar_shown: bool,
     /// The Layers dock is shown (on a wide enough window; narrower ones keep the popover).
     pub layers_dock: bool,
     pub studio_tab: StudioTab,
@@ -122,6 +124,7 @@ impl Default for Prefs {
             light_interface: false,
             selection_x_ray: false,
             right_handed: false,
+            side_bar_shown: true,
             layers_dock: true,
             studio_tab: StudioTab::Colour,
             studio_top_open: true,
@@ -187,6 +190,7 @@ impl Prefs {
                 "light_interface" => p.light_interface = on,
                 "selection_x_ray" => p.selection_x_ray = on,
                 "right_handed" => p.right_handed = on,
+                "side_bar_shown" => p.side_bar_shown = on,
                 "layers_dock" => p.layers_dock = on,
                 "studio_tab" => p.studio_tab = pick(&STUDIO_TABS, value).unwrap_or(p.studio_tab),
                 "studio_top_open" => p.studio_top_open = on,
@@ -257,6 +261,7 @@ impl Prefs {
             format!("light_interface {}", self.light_interface),
             format!("selection_x_ray {}", self.selection_x_ray),
             format!("right_handed {}", self.right_handed),
+            format!("side_bar_shown {}", self.side_bar_shown),
             format!("layers_dock {}", self.layers_dock),
             format!("studio_tab {}", place(&STUDIO_TABS, self.studio_tab)),
             format!("studio_top_open {}", self.studio_top_open),
@@ -359,6 +364,11 @@ mod tests {
     #[test]
     fn the_layers_dock_starts_shown() {
         assert!(Prefs::default().layers_dock);
+    }
+
+    #[test]
+    fn the_side_bar_starts_shown() {
+        assert!(Prefs::default().side_bar_shown);
     }
 
     #[test]

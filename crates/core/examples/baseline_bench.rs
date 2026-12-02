@@ -120,6 +120,160 @@ fn bench_gpu_canvas(gpu: &Gpu, side: u32, layer_count: usize, frames: usize) {
     );
 }
 
+fn bench_adjustments_and_filters(gpu: &Gpu, side: u32) {
+    let mut doc = Document::new(side, side);
+    let paint_id = doc.add_layer();
+    let _mask_id = doc.add_mask(paint_id);
+    let _ = doc.add_layer();
+    let _ = doc.add_adjustment_layer(
+        Some("HSB".to_owned()),
+        sumi_engine::document::AdjustmentSpec::Hsb { hue: 0.15, saturation: 1.15, brightness: 0.04 },
+    );
+    let _ = doc.add_adjustment_layer(
+        Some("Levels".to_owned()),
+        sumi_engine::document::AdjustmentSpec::Levels {
+            in_black: 0.04,
+            in_white: 0.96,
+            gamma: 1.08,
+            out_black: 0.0,
+            out_white: 1.0,
+        },
+    );
+    let _ = doc.add_adjustment_layer(
+        Some("B/C".to_owned()),
+        sumi_engine::document::AdjustmentSpec::BrightnessContrast { brightness: 0.05, contrast: 0.12 },
+    );
+    let Ok(mut canvas) = Canvas::new(gpu, &doc) else {
+        println!("ADJ/FILTER {side}x{side}: Canvas::new failed");
+        return;
+    };
+
+    let t_cold = Instant::now();
+    canvas.render(gpu, &mut doc, None);
+    gpu.flush();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let mut warm_ms = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t0 = Instant::now();
+        canvas.render(gpu, &mut doc, None);
+        gpu.flush();
+        warm_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (warm_med, warm_p95, _) = summarize_ms(&mut warm_ms);
+
+    let filters: [(&str, sumi_gpu::Filter); 6] = [
+        ("BrightnessContrast", sumi_gpu::Filter::BrightnessContrast { brightness: 0.12, contrast: 0.2 }),
+        (
+            "Levels",
+            sumi_gpu::Filter::Levels { in_black: 0.05, in_white: 0.95, gamma: 1.15, out_black: 0.0, out_white: 1.0 },
+        ),
+        ("Grayscale", sumi_gpu::Filter::Grayscale { weights: [0.299, 0.587, 0.114], amount: 1.0 }),
+        (
+            "DropShadow",
+            sumi_gpu::Filter::DropShadow {
+                offset: [8.0, 10.0],
+                sigma: 10.0,
+                opacity: 0.65,
+                color: [0.0, 0.0, 0.0],
+                glow: false,
+            },
+        ),
+        ("Mosaic", sumi_gpu::Filter::Mosaic { cell_size: 16.0 }),
+        (
+            "FocusLines",
+            sumi_gpu::Filter::FocusLines {
+                centre: [side as f32 * 0.5, side as f32 * 0.5],
+                density: 48.0,
+                inner_radius: side as f32 * 0.2,
+                thickness: 2.0,
+                opacity: 0.8,
+                color: [0.08, 0.08, 0.1],
+                seed: 1.0,
+                radial: true,
+            },
+        ),
+    ];
+
+    let mut filter_summary = Vec::with_capacity(filters.len());
+    for (name, filter) in filters {
+        let mut samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            canvas.begin_transform(paint_id);
+            canvas.set_filter(filter);
+            canvas.render(gpu, &mut doc, None);
+            gpu.flush();
+            canvas.end_transform(false);
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (med, _, _) = summarize_ms(&mut samples);
+        filter_summary.push(format!("{name}={med:.2}ms"));
+    }
+
+    let (alloc_mb, res_mb) = allocator_mb(gpu);
+    println!(
+        "ADJ {side}x{side} (3 adj + mask): cold={cold_ms:.2}ms | cached med={warm_med:.2}ms p95={warm_p95:.2}ms | alloc={alloc_mb:.1}/{res_mb:.1}MiB | FILTERS: {}",
+        filter_summary.join(", ")
+    );
+}
+
+fn bench_extended_session(side: u32) {
+    let session = CanvasSession::new(side, side);
+    if !session.prepare_offscreen() {
+        println!("EXTENDED {side}x{side}: skipped (no offscreen GPU)");
+        return;
+    }
+    session.resize_window(side.min(1024), side.min(1024));
+    session.fit_view();
+    session.set_brush_size(0.32);
+    session.set_color(0.2, 0.35, 0.6);
+
+    let mut stroke_ms = Vec::with_capacity(50);
+    for s_idx in 0..50 {
+        let y = 24.0 + ((s_idx % 12) as f32) * (side.min(1024) as f32 / 14.0);
+        let mk = |k: usize| PenSample {
+            x: 24.0 + k as f32 * 14.0,
+            y,
+            pressure: 0.35 + 0.55 * (k as f32 / 23.0),
+            tilt: 0.15,
+            orientation: 0.4,
+            time_ms: (s_idx * 350 + k * 8) as f64,
+            roll: 0.0,
+        };
+        let t0 = Instant::now();
+        session.stroke_begin(PointerKind::Stylus, vec![mk(0)]);
+        session.stroke_add((1..23).map(mk).collect());
+        session.stroke_end(vec![mk(23)]);
+        stroke_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (st_med, st_p95, _) = summarize_ms(&mut stroke_ms);
+
+    let mut undo_ms = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let _ = session.undo();
+        undo_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (undo_med, _, _) = summarize_ms(&mut undo_ms);
+
+    let mut redo_ms = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let _ = session.redo();
+        redo_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (redo_med, _, _) = summarize_ms(&mut redo_ms);
+
+    let t_trim = Instant::now();
+    session.trim_memory();
+    let trim_ms = t_trim.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "EXTENDED {side}x{side} (50 strokes + 10 undo/redo + trim): stroke med={st_med:.2}ms p95={st_p95:.2}ms | undo med={undo_med:.2}ms | redo med={redo_med:.2}ms | trim={trim_ms:.2}ms"
+    );
+}
+
 fn bench_session_io(side: u32) {
     let session = CanvasSession::new(side, side);
     if !session.prepare_offscreen() {
@@ -217,5 +371,9 @@ fn main() {
     for side in [1024, 2048, 4096] {
         bench_session_io(side);
     }
+    if 2048 <= limits.max_texture_dimension_2d {
+        bench_adjustments_and_filters(&gpu, 2048);
+    }
+    bench_extended_session(2048);
     let _ = Duration::from_millis(0);
 }

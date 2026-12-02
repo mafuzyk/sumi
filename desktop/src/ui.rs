@@ -376,6 +376,8 @@ pub struct Interface {
 
 impl Default for Interface {
     fn default() -> Interface {
+        let prefs = crate::prefs::Prefs::kept();
+        let side_bar_shown = prefs.side_bar_shown;
         Interface {
             actions: Vec::new(),
             canvas_rect: Rect::EVERYTHING,
@@ -444,8 +446,8 @@ impl Default for Interface {
             keep_brushes: false,
             tool_hold_acted: false,
             brushes_were_open: false,
-            prefs: crate::prefs::Prefs::kept(),
-            side_bar_shown: true,
+            prefs,
+            side_bar_shown,
             licences: false,
             shortcut_list: Default::default(),
             animation: crate::animation::AnimationBar::default(),
@@ -1133,13 +1135,13 @@ impl Interface {
         self.canvas_rect = canvas_without_layers_dock(self.canvas_rect, tool_rail);
         let workspace_top = ctx.content_rect().top() + self.top_inset();
         self.canvas_rect.min.y = self.canvas_rect.min.y.max(workspace_top);
-        if !self.tabs.is_empty() {
-            if let Some(tab_event) = crate::chrome::tab_bar(&ctx, &self.tabs) {
-                match tab_event {
-                    crate::chrome::TabEvent::Select(id) => self.actions.push(Action::SwitchTab(id)),
-                    crate::chrome::TabEvent::Close(id) => self.actions.push(Action::CloseTab(id)),
-                    crate::chrome::TabEvent::New => self.actions.push(Action::New),
-                }
+        if !self.tabs.is_empty()
+            && let Some(tab_event) = crate::chrome::tab_bar(&ctx, &self.tabs)
+        {
+            match tab_event {
+                crate::chrome::TabEvent::Select(id) => self.actions.push(Action::SwitchTab(id)),
+                crate::chrome::TabEvent::Close(id) => self.actions.push(Action::CloseTab(id)),
+                crate::chrome::TabEvent::New => self.actions.push(Action::New),
             }
         }
         // the bars are glass over the canvas: the top bar's frost, the side bar's and its tracks'
@@ -3446,7 +3448,11 @@ impl Interface {
                         session.set_touch_settings(self.gestures.touch_settings(self.prefs.rapid_undo_ms()));
                         self.prefs.keep();
                     }
-                    Some(Act::SideBar) => self.side_bar_shown = !self.side_bar_shown,
+                    Some(Act::SideBar) => {
+                        self.side_bar_shown = !self.side_bar_shown;
+                        self.prefs.side_bar_shown = self.side_bar_shown;
+                        self.prefs.keep();
+                    }
                     Some(Act::TimeLapseReplay) => {
                         self.open = None;
                         self.time_lapse.replay();
@@ -4219,7 +4225,7 @@ mod layers_dock_tests {
                     assert!(side.height() < 150.0);
                 }
                 let pixels = sumi_gpu::read_texture(&gpu, &target, width, height).unwrap();
-                assert!(pixels.chunks_exact(4).any(|p| p[0] > 100 && p[1] > 100 && p[2] > 100));
+                assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 100 && p[1] > 100 && p[2] > 100));
                 if let Some(dir) = &captures {
                     let path = dir.join(format!("{width}x{height}-{mode}.png"));
                     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8).unwrap();
