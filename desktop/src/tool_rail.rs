@@ -3,7 +3,7 @@
 //! Text, Symmetry/Ruler, and Comic).
 
 use egui::{Align2, Id, Order, Rect, Sense, Stroke, pos2, vec2};
-use sumi_core::{LassoAction, SelectKind, ToolKind};
+use sumi_core::{LassoAction, SelectKind};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Themed, Weight, argb, pc, receded, text};
@@ -23,12 +23,9 @@ const PRESS_FILL: Themed = Themed(0xFF4C4449, 0xFFD9CFC1);
 const BADGE_BG: Themed = Themed(0xFF211E20, 0xFFFBF8F3);
 
 /// Tool chosen by clicking a slot on [`show`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RailTool {
-    Brush,
-    Smudge,
     BlurBrush,
-    Erase,
     Shape,
     Bucket,
     LassoFill,
@@ -36,8 +33,6 @@ pub enum RailTool {
     LassoErase,
     SurroundingErase,
     MagicWand,
-    Selection,
-    Transform,
     Eyedropper,
     Text,
     Symmetry,
@@ -46,48 +41,28 @@ pub enum RailTool {
 }
 
 /// Live workspace state reflected in the Tool Rail highlights.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct RailState {
-    pub tool: ToolKind,
     pub blur_brush: bool,
     pub shape_tool: bool,
     pub bucket: bool,
     pub lasso: Option<LassoAction>,
     pub select_kind: Option<SelectKind>,
-    pub transform: bool,
     pub eyedropper: bool,
     pub guide_on: bool,
     pub comic_open: bool,
     pub model: bool,
 }
 
-impl Default for RailState {
-    fn default() -> Self {
-        Self {
-            tool: ToolKind::Paint,
-            blur_brush: false,
-            shape_tool: false,
-            bucket: false,
-            lasso: None,
-            select_kind: None,
-            transform: false,
-            eyedropper: false,
-            guide_on: false,
-            comic_open: false,
-            model: false,
-        }
-    }
-}
-
-/// Computes the Tool Rail rectangle along the edge opposite the studio dock (`!right_handed` = left
-/// edge; `right_handed` = right edge), starting below `top_inset`.
-pub fn rect(window: Rect, top_inset: f32, right_handed: bool) -> Option<Rect> {
+/// Computes the Tool Rail rectangle where all tools fit. Smaller windows use the Tools menu.
+pub fn rect(window: Rect, top_inset: f32, right_handed: bool, colours_dock: Option<Rect>) -> Option<Rect> {
     if window.width() < TOOL_RAIL_MIN_WIDTH {
         return None;
     }
     let left = if right_handed { window.right() - TOOL_RAIL_WIDTH } else { window.left() };
     let area = Rect::from_min_max(pos2(left, window.top() + top_inset), pos2(left + TOOL_RAIL_WIDTH, window.bottom()));
-    (area.height() >= 240.0).then_some(area)
+    let fits = area.height() >= 16.0 + 2.0 * 9.0 + 9.0 * BUTTON_GAP + 10.0 * 28.0;
+    (fits && !colours_dock.is_some_and(|dock| dock.intersects(area))).then_some(area)
 }
 
 pub fn set_shown_at(ctx: &egui::Context, rect: Option<Rect>) {
@@ -108,66 +83,28 @@ enum Badge {
 struct Slot {
     tool: RailTool,
     icon: &'static Icon,
+    name: &'static str,
     tip: &'static str,
     active: bool,
     badge: Badge,
     divider_before: bool,
 }
 
-/// Draws the docked vertical Tool Rail at `area` and returns any clicked [`RailTool`].
-pub fn show(
-    ctx: &egui::Context,
-    look: &mut Look,
-    area: Rect,
-    right_handed: bool,
-    state: &RailState,
-) -> Option<RailTool> {
-    let dim = panel::chrome_dim(ctx);
-    let paint_active = !state.bucket
-        && !state.shape_tool
-        && !state.blur_brush
-        && state.lasso.is_none()
-        && state.select_kind.is_none()
-        && !state.transform;
-    let magic_wand_active = state.select_kind == Some(SelectKind::Automatic);
-    let select_active = state.select_kind.is_some() && !magic_wand_active;
-
+fn slots(state: &RailState) -> Vec<Slot> {
     let mut slots = vec![
-        Slot {
-            tool: RailTool::Brush,
-            icon: &icons::BRUSH,
-            tip: "Brush (B)",
-            active: paint_active && state.tool == ToolKind::Paint,
-            badge: Badge::None,
-            divider_before: false,
-        },
-        Slot {
-            tool: RailTool::Smudge,
-            icon: &icons::SMUDGE,
-            tip: "Smudge",
-            active: paint_active && state.tool == ToolKind::Smudge,
-            badge: Badge::None,
-            divider_before: false,
-        },
         Slot {
             tool: RailTool::BlurBrush,
             icon: &icons::ADJUST_BLUR,
+            name: "Blur Brush",
             tip: "Blur Brush (paint localized Gaussian Blur)",
             active: state.blur_brush,
             badge: Badge::None,
             divider_before: false,
         },
         Slot {
-            tool: RailTool::Erase,
-            icon: &icons::ERASE,
-            tip: "Eraser (E)",
-            active: paint_active && state.tool == ToolKind::Erase,
-            badge: Badge::None,
-            divider_before: false,
-        },
-        Slot {
             tool: RailTool::Shape,
             icon: &icons::RECTANGLE_SHAPE,
+            name: "Geometric Shapes",
             tip: "Geometric Shape (Line, Polyline, Bezier, Ellipse, Rect, Polygon, Star, Arrow)",
             active: state.shape_tool,
             badge: Badge::None,
@@ -176,6 +113,7 @@ pub fn show(
         Slot {
             tool: RailTool::Bucket,
             icon: &icons::COLOR_FILL,
+            name: "Bucket Fill",
             tip: "Bucket Fill (click canvas to fill)",
             active: state.bucket,
             badge: Badge::None,
@@ -187,6 +125,7 @@ pub fn show(
         slots.push(Slot {
             tool: RailTool::LassoFill,
             icon: &icons::FREEHAND,
+            name: "Lasso Fill",
             tip: "Lasso Fill (right-click for Surrounding Fill)",
             active: matches!(state.lasso, Some(LassoAction::Fill | LassoAction::SurroundingFill)),
             badge: Badge::FillDot,
@@ -195,6 +134,7 @@ pub fn show(
         slots.push(Slot {
             tool: RailTool::LassoErase,
             icon: &icons::FREEHAND,
+            name: "Lasso Erase",
             tip: "Lasso Erase (right-click for Surrounding Erase)",
             active: matches!(state.lasso, Some(LassoAction::Erase | LassoAction::SurroundingErase)),
             badge: Badge::Minus,
@@ -206,30 +146,16 @@ pub fn show(
         Slot {
             tool: RailTool::MagicWand,
             icon: &icons::AUTOMATIC,
+            name: "Magic Wand",
             tip: "Magic Wand selection",
-            active: magic_wand_active,
-            badge: Badge::None,
-            divider_before: false,
-        },
-        Slot {
-            tool: RailTool::Selection,
-            icon: &icons::SELECTION,
-            tip: "Selection (S)",
-            active: select_active,
-            badge: Badge::None,
-            divider_before: false,
-        },
-        Slot {
-            tool: RailTool::Transform,
-            icon: &icons::TRANSFORM,
-            tip: "Transform (V)",
-            active: state.transform,
+            active: state.select_kind == Some(SelectKind::Automatic),
             badge: Badge::None,
             divider_before: false,
         },
         Slot {
             tool: RailTool::Eyedropper,
             icon: &icons::GESTURE_EYEDROPPER,
+            name: "Eyedropper",
             tip: "Eyedropper",
             active: state.eyedropper,
             badge: Badge::None,
@@ -238,6 +164,7 @@ pub fn show(
         Slot {
             tool: RailTool::Text,
             icon: &icons::TEXT_LAYER,
+            name: "Add Text",
             tip: "Add Text",
             active: false,
             badge: Badge::None,
@@ -246,6 +173,7 @@ pub fn show(
         Slot {
             tool: RailTool::Symmetry,
             icon: &icons::GUIDE_SYMMETRY,
+            name: "Ruler / Guide",
             tip: "Ruler / Guide (right-click to configure)",
             active: state.guide_on,
             badge: Badge::None,
@@ -254,12 +182,63 @@ pub fn show(
         Slot {
             tool: RailTool::Comic,
             icon: &icons::SHAPE_ELLIPSE,
+            name: "Comic & Manga Tools",
             tip: "Comic & Manga Tools",
             active: state.comic_open,
             badge: Badge::None,
             divider_before: false,
         },
     ]);
+    slots
+}
+
+fn alternate(tool: RailTool, state: &RailState) -> Option<(RailTool, &'static str, bool)> {
+    match tool {
+        RailTool::LassoFill => {
+            Some((RailTool::SurroundingFill, "Surrounding Fill", state.lasso == Some(LassoAction::SurroundingFill)))
+        }
+        RailTool::LassoErase => {
+            Some((RailTool::SurroundingErase, "Surrounding Erase", state.lasso == Some(LassoAction::SurroundingErase)))
+        }
+        RailTool::Symmetry => Some((RailTool::SymmetryEdit, "Configure Ruler / Guide…", false)),
+        _ => None,
+    }
+}
+
+pub fn tools_menu(response: &egui::Response, state: &RailState) -> Option<RailTool> {
+    egui::Popup::menu(response)
+        .show(|ui| {
+            for slot in slots(state) {
+                if slot.divider_before {
+                    ui.separator();
+                }
+                let alternative = alternate(slot.tool, state);
+                if ui.selectable_label(slot.active && !alternative.is_some_and(|(_, _, on)| on), slot.name).clicked() {
+                    ui.close();
+                    return Some(slot.tool);
+                }
+                if let Some((tool, name, on)) = alternative
+                    && ui.selectable_label(on, name).clicked()
+                {
+                    ui.close();
+                    return Some(tool);
+                }
+            }
+            None
+        })
+        .and_then(|result| result.inner)
+}
+
+/// Draws the docked vertical Tool Rail at `area` and returns any clicked [`RailTool`].
+pub fn show(
+    ctx: &egui::Context,
+    look: &mut Look,
+    area: Rect,
+    right_handed: bool,
+    state: &RailState,
+) -> Option<RailTool> {
+    let dim = panel::chrome_dim(ctx);
+    let slots = slots(state);
 
     let mut chosen = None;
     egui::Area::new(Id::unique("sumi tool rail"))
@@ -286,25 +265,20 @@ pub fn show(
             let btn_w = BUTTON_W.min(area.width() - 8.0);
 
             let mut y = area.top() + 8.0;
-            for (idx, slot) in slots.iter().enumerate() {
+            for slot in &slots {
                 if slot.divider_before {
-                    if y + 9.0 + btn_h > area.bottom() - 6.0 {
-                        break;
-                    }
                     painter.line_segment(
                         [pos2(area.left() + 8.0, y + 3.0), pos2(area.right() - 8.0, y + 3.0)],
                         Stroke::new(1.0, argb(panel::DOCK_EDGE)),
                     );
                     y += 9.0;
                 }
-                if y + btn_h > area.bottom() - 6.0 {
-                    break;
-                }
                 let btn = Rect::from_center_size(pos2(area.center().x, y + btn_h * 0.5), vec2(btn_w, btn_h));
                 let resp = ui
-                    .interact(btn, ui.scope_id().with(("rail slot", idx)), Sense::click())
+                    .interact(btn, ui.scope_id().with(("rail slot", slot.tool)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(slot.tip);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, slot.active, slot.name));
 
                 let pressed = resp.is_pointer_button_down_on();
                 let visual = if pressed { btn.shrink(1.0) } else { btn };
@@ -314,6 +288,14 @@ pub fn show(
                     painter.rect_filled(visual, 9.0, argb(PRESS_FILL));
                 } else if resp.hovered() {
                     painter.rect_filled(visual, 9.0, argb(HOVER_FILL));
+                }
+                if resp.has_focus() {
+                    painter.rect_stroke(
+                        btn.shrink(1.0),
+                        9.0,
+                        Stroke::new(1.0, argb(pc::TEXT)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
 
                 let ink = if slot.active { argb(pc::ACCENT_INK) } else { argb(pc::BAR_TEXT) };
@@ -340,12 +322,7 @@ pub fn show(
                 if resp.clicked() {
                     chosen = Some(slot.tool);
                 } else if resp.secondary_clicked() {
-                    chosen = match slot.tool {
-                        RailTool::Symmetry => Some(RailTool::SymmetryEdit),
-                        RailTool::LassoFill => Some(RailTool::SurroundingFill),
-                        RailTool::LassoErase => Some(RailTool::SurroundingErase),
-                        _ => chosen,
-                    };
+                    chosen = alternate(slot.tool, state).map(|(tool, _, _)| tool).or(chosen);
                 }
 
                 y += btn_h + BUTTON_GAP;
@@ -365,7 +342,7 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let mut look = Look::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0));
-        let area = rect(screen, 70.0, false).expect("wide screen fits tool rail");
+        let area = rect(screen, 70.0, false, None).expect("wide screen fits tool rail");
         let state = RailState { bucket: true, guide_on: true, ..RailState::default() };
 
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };

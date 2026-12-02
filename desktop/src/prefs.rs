@@ -23,6 +23,19 @@ pub enum CursorStyle {
     Brush,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioTab {
+    Colour,
+    Brushes,
+    Nav,
+    Comic,
+}
+
+const STUDIO_TABS: [StudioTab; 4] = [StudioTab::Colour, StudioTab::Brushes, StudioTab::Nav, StudioTab::Comic];
+pub const STUDIO_HEIGHT: f32 = 248.0;
+pub const STUDIO_MIN_HEIGHT: f32 = 214.0;
+pub const STUDIO_MAX_HEIGHT: f32 = 360.0;
+
 /// What an artwork dragged out of the gallery becomes, and a picture's format when one is wanted.
 pub const DRAG_FORMATS: [&str; 5] = ["Sumi (.sumi)", "PSD", "JPEG", "PNG", "TIFF"];
 pub const DRAG_IMAGE_FORMATS: [&str; 3] = ["JPEG", "PNG", "TIFF"];
@@ -40,6 +53,9 @@ pub struct Prefs {
     pub right_handed: bool,
     /// The Layers dock is shown (on a wide enough window; narrower ones keep the popover).
     pub layers_dock: bool,
+    pub studio_tab: StudioTab,
+    pub studio_top_open: bool,
+    pub studio_height: f32,
     /// Brush sizes relative to the screen (else to the canvas).
     pub brush_on_screen: bool,
     pub brush_cursor: bool,
@@ -107,6 +123,9 @@ impl Default for Prefs {
             selection_x_ray: false,
             right_handed: false,
             layers_dock: true,
+            studio_tab: StudioTab::Colour,
+            studio_top_open: true,
+            studio_height: STUDIO_HEIGHT,
             brush_on_screen: false,
             brush_cursor: true,
             cursor_shows: CursorShows::Hovering,
@@ -169,6 +188,11 @@ impl Prefs {
                 "selection_x_ray" => p.selection_x_ray = on,
                 "right_handed" => p.right_handed = on,
                 "layers_dock" => p.layers_dock = on,
+                "studio_tab" => p.studio_tab = pick(&STUDIO_TABS, value).unwrap_or(p.studio_tab),
+                "studio_top_open" => p.studio_top_open = on,
+                "studio_height" => {
+                    p.studio_height = number.map_or(STUDIO_HEIGHT, |v| v.clamp(STUDIO_MIN_HEIGHT, STUDIO_MAX_HEIGHT));
+                }
                 "brush_on_screen" => p.brush_on_screen = on,
                 "brush_cursor" => p.brush_cursor = on,
                 "cursor_shows" => p.cursor_shows = pick(&SHOWS, value).unwrap_or(p.cursor_shows),
@@ -234,6 +258,9 @@ impl Prefs {
             format!("selection_x_ray {}", self.selection_x_ray),
             format!("right_handed {}", self.right_handed),
             format!("layers_dock {}", self.layers_dock),
+            format!("studio_tab {}", place(&STUDIO_TABS, self.studio_tab)),
+            format!("studio_top_open {}", self.studio_top_open),
+            format!("studio_height {}", self.studio_height),
             format!("brush_on_screen {}", self.brush_on_screen),
             format!("brush_cursor {}", self.brush_cursor),
             format!("cursor_shows {}", place(&SHOWS, self.cursor_shows)),

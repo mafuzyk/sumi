@@ -84,8 +84,22 @@ impl Format {
 
 /// Where the app keeps what it keeps between runs (palettes and the like): the platform's place
 /// for an app's data.
+#[cfg(not(test))]
 pub fn app_dir() -> PathBuf {
     app_dir_named(if cfg!(any(windows, target_os = "macos")) { "Sumi" } else { "sumi" })
+}
+
+/// UI tests open real documents; they must not consume pending files from the user's profile.
+#[cfg(test)]
+pub fn app_dir() -> PathBuf {
+    static PROFILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            let time =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            std::env::temp_dir().join(format!("sumi-desktop-tests-{}-{time}", std::process::id()))
+        })
+        .clone()
 }
 
 /// The folder the app used before it was named Sumi.
@@ -162,7 +176,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Shows a passing message with an OK button.
 pub fn say(text: &str) {
-    if cfg!(target_os = "linux") {
+    if cfg!(any(test, target_os = "linux")) {
         note_later("Sumi", text);
         return;
     }
@@ -229,7 +243,7 @@ pub fn take_pending_brushes() -> Vec<(Vec<u8>, String)> {
 pub fn tell(title: &str, text: &str) {
     log::error!("{title}: {text}");
     eprintln!("{title}: {text}");
-    if cfg!(target_os = "linux") {
+    if cfg!(any(test, target_os = "linux")) {
         // The external RFD portal/Zenity fallback can block the UI for minutes
         // when D-Bus has no FileChooser provider. Use the existing egui notice.
         note_later(title, text);

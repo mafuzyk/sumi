@@ -28,6 +28,7 @@ const SLIDE: f32 = 0.3;
 const BAND_HEIGHT: f32 = 36.0;
 const ROW_HEIGHT: f32 = 24.0;
 const LINE_HEIGHT: f32 = 4.0;
+pub const BUCKET_COMPACT_WIDTH: f32 = 580.0;
 /// The band, translucent over the canvas, and the threshold's row under it.
 const BAND_FILL: Themed = Themed(0xD63B3B3B, 0xD6EEEEEE);
 const ROW_FILL: Themed = Themed(0xCC4A4A4A, 0xCCDCDCDC);
@@ -331,7 +332,7 @@ impl ColourDrop {
 
     /// Draws the band hanging from `top` and the dragged colour's dot; keeps the touches filling
     /// with the colour (`current`, unless a swatch was dropped) while filling goes on.
-    pub fn show(&mut self, ctx: &egui::Context, session: &CanvasSession, current: u32, top: f32) {
+    pub fn show(&mut self, ctx: &egui::Context, session: &CanvasSession, current: u32, window: Rect) {
         // a press whose colour went away (a swatch taken out, a panel closed) ends with the pointer
         if self.press.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
             let at = ctx.input(|i| i.pointer.interact_pos());
@@ -365,34 +366,44 @@ impl ColourDrop {
             // it springs and wobbles on its own
             ctx.request_repaint();
         }
-        let out = ease(ctx.animate_bool_with_time(Id::unique("colour drop band"), self.band != Band::None, SLIDE));
+        let out = if self.band == Band::Filling || self.shown == Band::Filling || reduce_motion() {
+            if self.band == Band::None { 0.0 } else { 1.0 }
+        } else {
+            ease(ctx.animate_bool_with_time(Id::unique("colour drop band"), self.band != Band::None, SLIDE))
+        };
         if out <= 0.0 {
             ctx.data_mut(|d| d.insert_temp(Id::unique("colour drop band rect"), None::<Rect>));
             return;
         }
-        let window = ctx.content_rect();
         let what = self.shown;
         let lined = matches!(what, Band::Dragging | Band::Filling);
-        let height = BAND_HEIGHT + if self.sliding { ROW_HEIGHT } else { 0.0 } + if lined { LINE_HEIGHT } else { 0.0 };
+        let compact = what == Band::Filling && window.width() < BUCKET_COMPACT_WIDTH;
+        let body_height = BAND_HEIGHT + if compact { 30.0 } else { 0.0 };
+        let height = body_height + if self.sliding { ROW_HEIGHT } else { 0.0 } + if lined { LINE_HEIGHT } else { 0.0 };
+        let top = window.top();
         let y = top - (1.0 - out) * height;
         let band_rect = Rect::from_min_size(pos2(window.left(), y), vec2(window.width(), height));
-        ctx.data_mut(|d| d.insert_temp(Id::unique("colour drop band rect"), Some(band_rect)));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("colour drop band rect"), Some(band_rect.intersect(window))));
         egui::Area::new(Id::unique("colour drop band"))
             .fixed_pos(pos2(window.left(), y))
+            .default_size(band_rect.size())
+            .constrain(false)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                ui.set_clip_rect(Rect::from_min_max(pos2(window.left(), top), window.max));
-                let band = Rect::from_min_size(pos2(window.left(), y), vec2(window.width(), BAND_HEIGHT));
-                ui.allocate_rect(band, Sense::click());
+                ui.set_clip_rect(window);
+                let band = band_rect.with_max_y(y + body_height);
+                ui.allocate_rect(band_rect.intersect(window), Sense::click());
                 let painter = ui.painter().clone();
-                painter.rect_filled(band, 0, argb(BAND_FILL));
+                let background = if what == Band::Filling { crate::panel::DOCK_HEADER_FILL } else { BAND_FILL };
+                painter.rect_filled(band, 0, argb(background));
                 let ink = argb(INK);
                 let blue = argb(pc::ACCENT);
                 if what == Band::Filling {
-                    let cy = band.center().y;
-                    let total_w = 54.0 + 10.0 + 124.0 + 6.0 + 122.0 + 6.0 + 78.0 + 6.0 + 96.0 + 10.0 + 22.0;
+                    let mut cy = band.top() + BAND_HEIGHT / 2.0;
+                    let total_w = 54.0 + 10.0 + 124.0 + 6.0 + 122.0 + 6.0 + 78.0 + 6.0 + 96.0 + 10.0 + 58.0;
+                    let total_w = if compact { 316.0 } else { total_w };
                     let mut x = (band.center().x - total_w / 2.0).max(band.left() + 8.0);
-                    text(&painter, pos2(x, cy), Align2::LEFT_CENTER, "Bucket", 15.5, Weight::Bold, ink);
+                    text(&painter, pos2(x, cy), Align2::LEFT_CENTER, "Bucket", 14.0, Weight::Bold, argb(pc::TEXT));
                     x += 64.0;
 
                     // 1) Threshold pill (minus / drag label / plus)
@@ -403,15 +414,6 @@ impl ColourDrop {
                     let t_mid = Rect::from_min_size(pos2(t_minus.right(), thresh_pill.top()), vec2(80.0, 24.0));
                     let t_plus = Rect::from_min_size(pos2(t_mid.right(), thresh_pill.top()), vec2(22.0, 24.0));
                     text(&painter, t_minus.center(), Align2::CENTER_CENTER, "\u{2212}", 13.0, Weight::SemiBold, ink);
-                    text(
-                        &painter,
-                        t_mid.center(),
-                        Align2::CENTER_CENTER,
-                        &format!("Thresh {}%", (self.threshold * 100.0).round() as i32),
-                        11.5,
-                        Weight::Medium,
-                        ink,
-                    );
                     text(&painter, t_plus.center(), Align2::CENTER_CENTER, "+", 13.0, Weight::SemiBold, ink);
                     if ui
                         .interact(t_minus, ui.scope_id().with("bucket thresh minus"), Sense::click())
@@ -423,12 +425,13 @@ impl ColourDrop {
                         let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
                         session.set_touch_filling(Some(Fill { r, g, b, threshold: self.threshold }));
                     }
+                    let mut percent = self.threshold * 100.0;
                     let t_drag = ui
-                        .interact(t_mid, ui.scope_id().with("bucket thresh drag"), Sense::drag())
-                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-                        .on_hover_text("Drag left/right to adjust flood tolerance");
-                    if t_drag.dragged() {
-                        self.threshold = (self.threshold + t_drag.drag_delta().x / 180.0).clamp(0.0, 1.0);
+                        .put(t_mid, egui::DragValue::new(&mut percent).speed(0.5).range(0.0..=100.0).suffix("%"))
+                        .on_hover_text("Flood tolerance — drag or click to type a percentage");
+                    t_drag.widget_info(|| egui::WidgetInfo::slider(true, f64::from(percent), "Flood tolerance"));
+                    if t_drag.changed() {
+                        self.threshold = percent / 100.0;
                         session.pour_threshold(self.threshold);
                         let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
                         session.set_touch_filling(Some(Fill { r, g, b, threshold: self.threshold }));
@@ -478,6 +481,11 @@ impl ColourDrop {
                     }
                     x += 122.0 + 6.0;
 
+                    if compact {
+                        cy += 30.0;
+                        x = (band.center().x - 248.0 / 2.0).max(band.left() + 8.0);
+                    }
+
                     // 3) Close Gap cycler (Off -> 1px -> 2px -> 4px -> 6px)
                     let gap_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(78.0, 24.0));
                     let gap_on = self.options.close_gap_px > 0;
@@ -521,9 +529,9 @@ impl ColourDrop {
                     // 4) Boundary Source cycler
                     let src_pill = Rect::from_min_size(pos2(x, cy - 12.0), vec2(96.0, 24.0));
                     let src_label = match self.options.source {
-                        PourSource::ActiveOrReference => "Src: Ref",
-                        PourSource::AllLayers => "Src: All",
-                        PourSource::ActiveOnly => "Src: Layer",
+                        PourSource::ActiveOrReference => "Reference",
+                        PourSource::AllLayers => "All Layers",
+                        PourSource::ActiveOnly => "Active Layer",
                     };
                     let src_highlight = self.options.source != PourSource::ActiveOrReference;
                     painter.rect_filled(src_pill, 12.0, if src_highlight { blue } else { argb(PILL_FILL) });
@@ -560,23 +568,12 @@ impl ColourDrop {
                     x += 96.0 + 10.0;
 
                     // 5) Exit bucket mode tick button
-                    let done = Rect::from_min_size(pos2(x, cy - 11.0), vec2(22.0, 22.0));
-                    painter.circle_filled(done.center(), 11.0, blue);
-                    let c = done.center();
-                    let (start, end) = (c + vec2(-4.2, 0.1), c + vec2(4.0, -2.8));
-                    painter.circle_filled(start, 1.0, argb(pc::ACCENT_INK));
-                    painter.circle_filled(end, 1.0, argb(pc::ACCENT_INK));
-                    painter.add(egui::Shape::line(
-                        vec![start, c + vec2(-1.4, 2.6), end],
-                        Stroke::new(2.0, argb(pc::ACCENT_INK)),
-                    ));
-                    if ui
-                        .interact(done, ui.scope_id().with("colour drop button"), Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Exit Bucket Fill")
-                        .clicked()
-                    {
+                    let done = Rect::from_min_size(pos2(x, cy - 12.0), vec2(58.0, 24.0));
+                    let label = egui::RichText::new("Done").size(11.5).color(argb(pc::ACCENT_INK));
+                    if ui.put(done, egui::Button::new(label).fill(blue)).on_hover_text("Exit Bucket Fill").clicked() {
                         self.end_filling();
+                        session.set_touch_filling(None);
+                        ctx.request_repaint();
                     }
                 } else {
                     // "ColorDrop", then the offer to continue filling
@@ -602,12 +599,15 @@ impl ColourDrop {
                         "Continue filling",
                         11.7,
                         Weight::Regular,
-                        Color32::WHITE,
+                        argb(pc::ACCENT_INK),
                     );
                     if ui.interact(button, ui.scope_id().with("colour drop button"), Sense::click()).clicked()
                         && matches!(self.band, Band::Dropped(_))
                     {
                         self.band = Band::Filling;
+                        let [r, g, b] = of_hex(self.swatch.unwrap_or(current));
+                        session.set_touch_filling(Some(Fill { r, g, b, threshold: self.threshold }));
+                        ctx.request_repaint();
                     }
                 }
                 let mut below = band.bottom();
@@ -632,13 +632,19 @@ impl ColourDrop {
     }
 }
 
+pub fn top_bar_at(ctx: &egui::Context, bottom: f32) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("colour drop top bar bottom"), bottom));
+}
+
+pub fn band_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Option<Rect>>(Id::unique("colour drop band rect")).flatten())
+}
+
 /// Whether window point `p` (points) is over one of the bars or the Layers dock: the top bar, the
 /// side bar, or the dock's opaque body.
 fn over_bar(ctx: &egui::Context, p: Pos2) -> bool {
-    p.y <= pc::BAR_HEIGHT
-        || ctx
-            .data(|d| d.get_temp::<Option<Rect>>(Id::unique("colour drop band rect")).flatten())
-            .is_some_and(|band| band.contains(p))
+    p.y <= ctx.data(|d| d.get_temp(Id::unique("colour drop top bar bottom"))).unwrap_or(pc::BAR_HEIGHT)
+        || band_rect(ctx).is_some_and(|band| band.contains(p))
         || crate::panel::side_bar_shown_at(ctx).is_some_and(|bar| bar.contains(p))
         || crate::tool_rail::shown_at(ctx).is_some_and(|rail| rail.contains(p))
         || crate::panel::layers_dock_shown_at(ctx).is_some_and(|dock| dock.contains(p))

@@ -275,7 +275,7 @@ pub mod pc {
     pub const SIDE_BAR_CENTRE: f32 = 0.5234;
     /// Left under the side bar in a window too short for its measured tracks, and how short they go.
     const SHORT_SIDE_BAR_FOOT: f32 = 17.0;
-    const SHORTEST_TRACK: f32 = 44.0;
+    const SHORTEST_TRACK: f32 = 54.0;
     pub const SLIDER_WIDTH: f32 = 40.0;
     pub const SLIDER_HEIGHT: f32 = 170.0;
     pub const SLIDER_CORNER: f32 = 13.0;

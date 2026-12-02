@@ -419,38 +419,12 @@ impl Screen {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let canvas_after = session.and_then(|s| s.draw(&view, format, size, screen, started));
 
-        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let jobs = self.egui.egui_ctx().tessellate(shapes, pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("interface") });
-        let uploads = self.renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("interface"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    // over the canvas just drawn (the gallery covers the whole window)
-                    ops: wgpu::Operations {
-                        load: if session.is_some() {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
-        }
-        queue.submit(uploads.into_iter().chain([encoder.finish()]));
+        let load = if session.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
+        paint_interface(&self.gpu, &mut self.renderer, &view, load, &jobs, &screen);
         self.window.pre_present_notify();
-        queue.present(frame);
+        self.gpu.queue.present(frame);
         if suboptimal && !self.gpu.is_lost() {
             let live = self.window.inner_size();
             self.resize(live.width, live.height);
@@ -477,6 +451,37 @@ impl Screen {
             (canvas, interface) => canvas.or(interface),
         }
     }
+}
+
+/// Draws egui over a canvas or into a cleared gallery, independently of surface presentation.
+pub(crate) fn paint_interface(
+    gpu: &Gpu,
+    renderer: &mut egui_wgpu::Renderer,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    jobs: &[egui::ClippedPrimitive],
+    screen: &egui_wgpu::ScreenDescriptor,
+) {
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("interface") });
+    let uploads = renderer.update_buffers(device, queue, &mut encoder, jobs, screen);
+    {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("interface"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.render(&mut pass.forget_lifetime(), jobs, screen);
+    }
+    queue.submit(uploads.into_iter().chain([encoder.finish()]));
 }
 
 #[cfg(test)]

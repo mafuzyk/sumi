@@ -24,6 +24,7 @@ pub enum BarButton {
     Erase,
     Layers,
     Colour,
+    Tools,
     /// The central brush pill: the same Brushes popover the tool buttons open, for the tool in use.
     Brushes,
 }
@@ -40,6 +41,7 @@ pub struct Lit {
     pub layers_docked: bool,
     /// A panel takes the highlight from the current tool while open.
     pub panel_open: bool,
+    pub brush_context: bool,
 }
 
 /// The button tapped on the top bar, if any, and where each one is (points); the one held down
@@ -50,6 +52,7 @@ pub struct Bar {
     pub pressed: Option<BarButton>,
     pub rects: Vec<(BarButton, Rect)>,
     pub down: Option<(BarButton, f64)>,
+    pub extra_tool: Option<crate::tool_rail::RailTool>,
 }
 
 impl Bar {
@@ -82,6 +85,7 @@ pub(crate) fn bar_button_tip(which: BarButton) -> &'static str {
         BarButton::Erase => "Erase (default: E) — tap again for brushes",
         BarButton::Layers => "Layers (default: L)",
         BarButton::Colour => "Colours (default: C) — drag to fill, hold for previous",
+        BarButton::Tools => "More tools — fills, shapes, guides and more",
         BarButton::Brushes => "Brushes — choose the brush for the current tool",
     }
 }
@@ -133,6 +137,7 @@ pub fn top_bar(
     colour: Color32,
     brightness: f32,
     lit: &Lit,
+    extra_tools: Option<&crate::tool_rail::RailState>,
 ) -> Bar {
     let tool = info.tool;
     let mut bar = Bar::default();
@@ -144,17 +149,23 @@ pub fn top_bar(
         let now = ctx.input(|i| i.time);
         let warm = ctx.data(|d| d.get_temp::<f64>(tip_warm_id)).is_some_and(|t| now - t <= 0.4);
         ui.style_mut().interaction.tooltip_delay = if warm { 0.0 } else { 0.35 };
-        let (tool_gap, action_gap) = pc::bar_gaps(r.width());
+        let (tool_gap, action_gap) =
+            if extra_tools.is_some() && r.width() < 780.0 { (8.0, 8.0) } else { pc::bar_gaps(r.width()) };
+        let margin = if extra_tools.is_some() && r.width() < 780.0 { 20.0 } else { pc::BAR_MARGIN };
         let cy = r.center().y;
         let button = |x: f32, width: f32| {
             Rect::from_min_size(pos2(x, cy - pc::BAR_BUTTON_HEIGHT / 2.0), vec2(width, pc::BAR_BUTTON_HEIGHT))
         };
-        let mut tap = |ui: &Ui, which: BarButton, rect: Rect| -> (bool, bool) {
+        let tap = |bar: &mut Bar, ui: &Ui, which: BarButton, rect: Rect| -> (bool, bool) {
             bar.rects.push((which, rect));
             let response = ui
                 .interact(rect, ui.scope_id().with(which), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(bar_button_tip(which));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, bar_button_tip(which)));
+            if response.has_focus() {
+                ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, argb(pc::TEXT)), egui::StrokeKind::Inside);
+            }
             if response.hovered() {
                 ui.ctx().data_mut(|d| d.insert_temp(tip_warm_id, now));
             }
@@ -172,9 +183,9 @@ pub fn top_bar(
             (response.hovered(), down)
         };
 
-        let mut x = r.left() + pc::BAR_MARGIN;
+        let mut x = r.left() + margin;
         let gallery = button(x, pc::GALLERY_WIDTH);
-        let (gallery_hovered, gallery_down) = tap(ui, BarButton::Gallery, gallery);
+        let (gallery_hovered, gallery_down) = tap(&mut bar, ui, BarButton::Gallery, gallery);
         let gallery_ink = if gallery_down {
             argb(pc::TEXT)
         } else if gallery_hovered {
@@ -202,7 +213,7 @@ pub fn top_bar(
         ];
         for (which, icon, glyph, on) in actions {
             let rect = button(x, pc::BAR_BUTTON_WIDTH);
-            let (hovered, down) = tap(ui, which, rect);
+            let (hovered, down) = tap(&mut bar, ui, which, rect);
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
             let base_disc = if hovered && l < 0.5 {
                 mix(argb(pc::ACTION_DISC), argb(pc::TEXT), 0.08)
@@ -215,10 +226,25 @@ pub fn top_bar(
             look.icon(ui, icon, rect.center(), glyph * scale, mix(argb(pc::ACTION_GLYPH), argb(pc::ACCENT_INK), l));
             x += pc::BAR_BUTTON_WIDTH + action_gap;
         }
+        if let Some(state) = extra_tools {
+            let rect = button(x, pc::BAR_BUTTON_WIDTH);
+            let response = ui
+                .interact(rect, ui.scope_id().with(BarButton::Tools), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(bar_button_tip(BarButton::Tools));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More tools"));
+            let active = response.hovered() || response.has_focus() || egui::Popup::menu(&response).is_open();
+            let fill = if active { argb(pc::BAR_PILL) } else { argb(pc::ACTION_DISC) };
+            ui.painter().circle_filled(rect.center(), pc::ACTION_DISC_SIZE / 2.0, fill);
+            look.icon(ui, &icons::MORE, rect.center(), 20.0, argb(pc::ACTION_GLYPH));
+            bar.extra_tool = crate::tool_rail::tools_menu(&response, state);
+            bar.rects.push((BarButton::Tools, rect));
+            x += pc::BAR_BUTTON_WIDTH + action_gap;
+        }
         let actions_end = x - action_gap;
 
         // from the colour leftwards
-        let mut x = r.right() - pc::BAR_MARGIN - pc::BAR_BUTTON_WIDTH;
+        let mut x = r.right() - margin - pc::BAR_BUTTON_WIDTH;
         let rect = button(x, pc::BAR_BUTTON_WIDTH);
         let colour_rect = rect;
         ui.painter().circle_filled(rect.center(), pc::COLOR_DOT / 2.0, colour);
@@ -238,7 +264,7 @@ pub fn top_bar(
         for (which, icon, on) in tools {
             x -= pc::BAR_BUTTON_WIDTH + tool_gap;
             let rect = button(x, pc::BAR_BUTTON_WIDTH);
-            let (hovered, down) = tap(ui, which, rect);
+            let (hovered, down) = tap(&mut bar, ui, which, rect);
             let docked = which == BarButton::Layers && lit.layers_docked && !on;
             let l = highlight(&ctx, ui.scope_id().with(("lit", which)), on);
             if l > 0.01 || docked || hovered {
@@ -267,7 +293,7 @@ pub fn top_bar(
         bar.rects.push((BarButton::Colour, colour_rect));
         let left_end = x;
         let band = left_end - actions_end;
-        if band >= PILL_MIN_BAND {
+        if lit.brush_context && band >= PILL_MIN_BAND {
             let width = (band - PILL_SIDE_GAP * 2.0).min(PILL_MAX_WIDTH);
             let pill = Rect::from_center_size(pos2(actions_end + band / 2.0, cy), vec2(width, PILL_HEIGHT));
             // the whole top bar height takes the tap, while the visual pill stays quiet and short
@@ -531,7 +557,7 @@ pub fn status_bar(ctx: &egui::Context, session: &CanvasSession, info: &CanvasInf
         Some(d) => (None, Some(d)),
         None => (None, None),
     };
-    status_bar_with(ctx, session, info, left, right, false, None)
+    status_bar_with(ctx, session, info, left, right, false, None, None)
 }
 
 /// Interactive desktop status bar along the bottom of the workspace, staying clear of `left_dock`
@@ -545,6 +571,7 @@ pub fn status_bar_with(
     right_dock: Option<Rect>,
     unsaved: bool,
     recovery_note: Option<&str>,
+    active_tool: Option<&str>,
 ) -> Option<Rect> {
     let rect = status_bar_rect_between(ctx.content_rect(), left_dock, right_dock)?;
     let dim = crate::panel::chrome_dim(ctx);
@@ -580,16 +607,6 @@ pub fn status_bar_with(
                 current_name,
                 recovery_suffix,
             );
-            text(
-                painter,
-                pos2(rect.left() + 14.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                &left_summary,
-                12.0,
-                Weight::Regular,
-                argb(STATUS_BAR_INK),
-            );
-
             let zoom_pct = (info.zoom * 100.0).round().clamp(1.0, 6400.0) as i32;
             let zoom_text = format!("{zoom_pct}%");
             let zoom_w = (text_width(painter, &zoom_text, 12.0, Weight::SemiBold) + 12.0).max(40.0);
@@ -673,20 +690,42 @@ pub fn status_bar_with(
                 tool_right = rot_btn.left() - 12.0;
             }
 
-            let tool_name = match info.tool {
+            let tool_name = active_tool.unwrap_or(match info.tool {
                 ToolKind::Paint => "Brush",
                 ToolKind::Smudge => "Smudge",
                 ToolKind::Erase => "Eraser",
-            };
-            text(
-                painter,
-                pos2(tool_right, rect.center().y),
-                Align2::RIGHT_CENTER,
-                tool_name,
-                11.5,
-                Weight::Regular,
-                argb(STATUS_BAR_MUTED),
+            });
+            let tool_width = text_width(painter, tool_name, 11.5, Weight::Regular);
+            let summary_left = rect.left() + 14.0;
+            let mut summary_right = tool_right;
+            if tool_right - tool_width - 12.0 - summary_left >= 110.0 {
+                text(
+                    painter,
+                    pos2(tool_right, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    tool_name,
+                    11.5,
+                    Weight::Regular,
+                    argb(STATUS_BAR_MUTED),
+                );
+                summary_right -= tool_width + 12.0;
+            }
+            let summary = Rect::from_min_max(pos2(summary_left, rect.top()), pos2(summary_right, rect.bottom()));
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                left_summary.clone(),
+                Weight::Regular.font(12.0),
+                argb(STATUS_BAR_INK),
             );
+            job.wrap.max_width = summary.width().max(0.0);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = painter.layout_job(job);
+            painter.with_clip_rect(summary).galley(
+                pos2(summary.left(), summary.center().y - galley.size().y / 2.0),
+                galley,
+                argb(STATUS_BAR_INK),
+            );
+            ui.interact(summary, ui.scope_id().with("status summary"), Sense::hover()).on_hover_text(left_summary);
         });
     fit_rect
 }
@@ -694,17 +733,21 @@ pub fn status_bar_with(
 /// Where the side bar is in `window`, against its right edge or its left.
 #[allow(dead_code)]
 pub fn side_bar_rect(window: Rect, right: bool) -> Rect {
-    side_bar_rect_inset(window, right, 0.0)
+    brush_bar_rect(window.with_min_y(window.top() + pc::BAR_HEIGHT), right, 0.0).0
 }
 
 /// Where the side bar is in `window`, offset inward from that edge by `edge_inset` (e.g. for the
 /// docked Tool Rail).
-pub fn side_bar_rect_inset(window: Rect, right: bool, edge_inset: f32) -> Rect {
-    let (top, track_height) = pc::side_bar_fit(window.height());
+fn brush_bar_rect(window: Rect, right: bool, edge_inset: f32) -> (Rect, f32) {
+    let (top, track_height) = pc::side_bar_fit(window.height() + pc::BAR_HEIGHT);
     // shorter tracks bring what is under each up with them
     let shorter = pc::SLIDER_HEIGHT - track_height;
     let left = if right { window.right() - edge_inset - pc::SIDE_BAR_WIDTH } else { window.left() + edge_inset };
-    Rect::from_min_size(pos2(left, window.top() + top), vec2(pc::SIDE_BAR_WIDTH, pc::SIDE_BAR_HEIGHT - shorter * 2.0))
+    let rect = Rect::from_min_size(
+        pos2(left, window.top() + top - pc::BAR_HEIGHT),
+        vec2(pc::SIDE_BAR_WIDTH, pc::SIDE_BAR_HEIGHT - shorter * 2.0),
+    );
+    (rect, track_height)
 }
 
 /// The side bar's body fill, stepping back by the chrome's dim like the top bar, status bar and
@@ -759,6 +802,8 @@ const NOTCH_MARK: u32 = 0x1AFFFFFF;
 const SLIDER_LEFT: f32 = 5.0;
 const SIZE_TRACK_TOP: f32 = 6.0;
 const OPACITY_TRACK_TOP: f32 = 248.0;
+const SLIDER_LABEL_HEIGHT: f32 = 26.0;
+const COMPACT_SIDE_HEIGHT: f32 = 132.0;
 const SLIDER_PANEL_SIDE: f32 = 190.0;
 const SLIDER_PANEL_GAP: f32 = 8.0;
 const SLIDER_PANEL_RISE: f32 = 10.0;
@@ -779,22 +824,32 @@ impl SideBar {
         info: &CanvasInfo,
         modify_lit: bool,
         right: bool,
+        window: Rect,
+        edge_inset: f32,
+        brush_controls: bool,
         backdrops: &mut Vec<f32>,
         windows: &mut Vec<f32>,
     ) -> SideTaps {
         let mut taps = SideTaps::default();
         let ctx = ui.ctx().clone();
-        let window = ctx.content_rect();
-        let (_, track_height) = pc::side_bar_fit(window.height());
+        let (full_bar, track_height) = brush_bar_rect(window, right, edge_inset);
         // shorter tracks bring what is under each up with them
         let shorter = pc::SLIDER_HEIGHT - track_height;
         let opacity_top = OPACITY_TRACK_TOP - shorter;
-        let edge_inset = crate::tool_rail::shown_at(&ctx).map_or(0.0, |r| r.width() + 6.0);
-        let bar = side_bar_rect_inset(window, right, edge_inset);
+        let bar = if brush_controls {
+            full_bar
+        } else {
+            self.changed |= self.pressed.take().is_some();
+            self.panel = None;
+            full_bar.with_min_y(full_bar.bottom() - COMPACT_SIDE_HEIGHT)
+        };
+        crate::panel::side_bar_at(&ctx, Some(bar), right);
         // a control's left edge in the bar, mirrored on the right
         let x = |left: f32, width: f32| if right { pc::SIDE_BAR_WIDTH - left - width } else { left };
         let at = |l: f32, y: f32, w: f32, h: f32| Rect::from_min_size(bar.min + vec2(x(l, w), y), vec2(w, h));
-        let tracks = [(Slider::Size, SIZE_TRACK_TOP, info.size), (Slider::Opacity, opacity_top, info.opacity)];
+        let tracks = brush_controls
+            .then_some([(Slider::Size, SIZE_TRACK_TOP, info.size), (Slider::Opacity, opacity_top, info.opacity)]);
+        let track_height = track_height - SLIDER_LABEL_HEIGHT;
         // its frost goes past the window's edge when flush, so that side's corners are square
         let ppp = ctx.pixels_per_point();
         let floating = edge_inset > 0.0;
@@ -806,90 +861,141 @@ impl SideBar {
             bar.with_min_x(bar.left() - pc::SIDE_BAR_CORNER)
         };
         frost(backdrops, past, pc::SIDE_BAR_CORNER, ppp);
-        for (_, y, _) in tracks {
-            frost(windows, at(SLIDER_LEFT, y, pc::SLIDER_WIDTH, track_height), pc::SLIDER_CORNER, ppp);
-        }
-        egui::Area::new(egui::Id::unique("side bar")).fixed_pos(bar.min).order(egui::Order::Middle).show(&ctx, |ui| {
-            ui.set_min_size(bar.size());
-            // translucent, with windows where the slider tracks are: they show what is behind.
-            // The body is the largest chrome surface next to the canvas: it recedes by the same
-            // per-frame dim as the bars and dock. The dim is in the key so the cached fill is
-            // redrawn as it settles and reused once it is still.
-            let dim = crate::panel::chrome_dim(&ctx);
-            look.shape(ui, "side bar", (right, floating, track_height.to_bits(), dim.to_bits()), bar, |pixmap, t| {
-                let mut pb = tiny_skia::PathBuilder::new();
-                let c = pc::SIDE_BAR_CORNER;
-                let corners = if floating {
-                    [c; 4]
-                } else if right {
-                    [c, 0.0, 0.0, c]
-                } else {
-                    [0.0, c, c, 0.0]
-                };
-                round_rect(&mut pb, Rect::from_min_size(pos2(0.0, 0.0), bar.size()), corners);
-                for (_, y, _) in tracks {
-                    let track = Rect::from_min_size(
-                        pos2(x(SLIDER_LEFT, pc::SLIDER_WIDTH), y),
-                        vec2(pc::SLIDER_WIDTH, track_height),
-                    );
-                    round_rect(&mut pb, track, [pc::SLIDER_CORNER; 4]);
-                }
-                fill(pixmap, pb.finish(), side_bar_fill(dim), t);
-            });
-            for (which, y, value) in tracks {
-                let rect = at(SLIDER_LEFT, y, pc::SLIDER_WIDTH, track_height);
-                self.slider(ui, look, session, which, rect, value);
-            }
-            // a slider held still keeps its panel up, until the next press elsewhere
-            if let Some(press) = self.pressed.filter(|p| !p.moved) {
-                if press.since.elapsed() >= HOLD {
-                    self.panel = Some((press.which, true));
-                } else {
-                    ui.ctx().request_repaint_after(HOLD - press.since.elapsed());
-                }
-            }
-            // the modify button: held, it changes what a canvas touch does; tapped, it does what
-            // Tap □ is set to
-            let modify = at(5.0, 191.0 - shorter, 40.0, 41.0);
-            let response = ui
-                .interact(modify, ui.scope_id().with("modify"), Sense::click_and_drag())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Modify — tap or hold for configured action");
-            taps.modify_down = response.is_pointer_button_down_on();
-            taps.modify_tapped = response.clicked();
-            let square = egui::Rect::from_center_size(modify.center(), vec2(pc::MODIFY_SIZE, pc::MODIFY_SIZE));
-            let w = pc::MODIFY_STROKE;
-            ui.painter().rect_stroke(
-                square.shrink(w / 2.0),
-                pc::MODIFY_CORNER - w / 2.0,
-                Stroke::new(w, if modify_lit { argb(pc::ACCENT) } else { argb(pc::SIDE_GLYPH) }),
-                egui::StrokeKind::Middle,
+        for (_, y, _) in tracks.iter().flatten() {
+            frost(
+                windows,
+                at(SLIDER_LEFT, y + SLIDER_LABEL_HEIGHT, pc::SLIDER_WIDTH, track_height),
+                pc::SLIDER_CORNER,
+                ppp,
             );
-            for (icon, enabled, y, undo) in
-                [(&icons::UNDO, info.can_undo, 430.5, true), (&icons::REDO, info.can_redo, 472.5, false)]
-            {
-                let rect = at(5.0, y - shorter * 2.0, 40.0, 41.0);
-                let tip = if undo { "Undo (default: Ctrl+Z)" } else { "Redo (default: Ctrl+Shift+Z, Ctrl+Y)" };
-                let resp = ui.interact(rect, ui.scope_id().with(("side", undo)), Sense::click()).on_hover_text(tip);
-                let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-                let tapped = resp.clicked();
-                if tapped && enabled {
-                    if undo {
-                        taps.undo = true;
+        }
+        egui::Area::new(egui::Id::unique("side bar"))
+            .fixed_pos(bar.min)
+            .default_size(bar.size())
+            .constrain(false)
+            .order(egui::Order::Middle)
+            .show(&ctx, |ui| {
+                ui.set_min_size(bar.size());
+                // translucent, with windows where the slider tracks are: they show what is behind.
+                // The body is the largest chrome surface next to the canvas: it recedes by the same
+                // per-frame dim as the bars and dock. The dim is in the key so the cached fill is
+                // redrawn as it settles and reused once it is still.
+                let dim = crate::panel::chrome_dim(&ctx);
+                look.shape(
+                    ui,
+                    "side bar",
+                    (right, floating, brush_controls, track_height.to_bits(), dim.to_bits()),
+                    bar,
+                    |pixmap, t| {
+                        let mut pb = tiny_skia::PathBuilder::new();
+                        let c = pc::SIDE_BAR_CORNER;
+                        let corners = if floating {
+                            [c; 4]
+                        } else if right {
+                            [c, 0.0, 0.0, c]
+                        } else {
+                            [0.0, c, c, 0.0]
+                        };
+                        round_rect(&mut pb, Rect::from_min_size(pos2(0.0, 0.0), bar.size()), corners);
+                        for (_, y, _) in tracks.iter().flatten() {
+                            let track = Rect::from_min_size(
+                                pos2(x(SLIDER_LEFT, pc::SLIDER_WIDTH), y + SLIDER_LABEL_HEIGHT),
+                                vec2(pc::SLIDER_WIDTH, track_height),
+                            );
+                            round_rect(&mut pb, track, [pc::SLIDER_CORNER; 4]);
+                        }
+                        fill(pixmap, pb.finish(), side_bar_fill(dim), t);
+                    },
+                );
+                for (which, y, value) in tracks.into_iter().flatten() {
+                    let label = if which == Slider::Size { "Size" } else { "Opacity" };
+                    text(
+                        ui.painter(),
+                        at(SLIDER_LEFT, y, pc::SLIDER_WIDTH, 10.0).center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        9.5,
+                        Weight::Medium,
+                        argb(pc::TEXT),
+                    );
+                    let mut percent = value * 100.0;
+                    let field = at(SLIDER_LEFT, y + 10.0, pc::SLIDER_WIDTH, SLIDER_LABEL_HEIGHT - 11.0);
+                    let edit = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding = vec2(0.0, 1.0);
+                            ui.spacing_mut().interact_size = vec2(0.0, 0.0);
+                            ui.put(
+                                field,
+                                egui::DragValue::new(&mut percent)
+                                    .speed(0.5)
+                                    .range(0.0..=100.0)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                        })
+                        .inner;
+                    edit.widget_info(|| egui::WidgetInfo::slider(true, f64::from(percent), label));
+                    if edit.changed() {
+                        match which {
+                            Slider::Size => session.set_brush_size(percent / 100.0),
+                            Slider::Opacity => session.set_brush_opacity(percent / 100.0),
+                        }
+                        self.changed = true;
+                    }
+                    let rect = at(SLIDER_LEFT, y + SLIDER_LABEL_HEIGHT, pc::SLIDER_WIDTH, track_height);
+                    self.slider(ui, look, session, which, rect, value);
+                }
+                // a slider held still keeps its panel up, until the next press elsewhere
+                if let Some(press) = self.pressed.filter(|p| !p.moved) {
+                    if press.since.elapsed() >= HOLD {
+                        self.panel = Some((press.which, true));
                     } else {
-                        taps.redo = true;
+                        ui.ctx().request_repaint_after(HOLD - press.since.elapsed());
                     }
                 }
-                // a 50 frame shown 36 across: undo and redo are frequent, so the state is
-                // immediate
-                let ink = if enabled { argb(pc::SIDE_GLYPH) } else { argb(pc::SIDE_GLYPH_DISABLED) };
-                look.icon(ui, icon, rect.center(), 36.0, ink);
-            }
-        });
+                // the modify button: held, it changes what a canvas touch does; tapped, it does what
+                // Tap □ is set to
+                let modify_y = if brush_controls { 191.0 - shorter } else { 4.0 };
+                let modify = at(5.0, modify_y, 40.0, 41.0);
+                let response = ui
+                    .interact(modify, ui.scope_id().with("modify"), Sense::click_and_drag())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Modify — tap or hold for configured action");
+                taps.modify_down = response.is_pointer_button_down_on();
+                taps.modify_tapped = response.clicked();
+                let square = egui::Rect::from_center_size(modify.center(), vec2(pc::MODIFY_SIZE, pc::MODIFY_SIZE));
+                let w = pc::MODIFY_STROKE;
+                ui.painter().rect_stroke(
+                    square.shrink(w / 2.0),
+                    pc::MODIFY_CORNER - w / 2.0,
+                    Stroke::new(w, if modify_lit { argb(pc::ACCENT) } else { argb(pc::SIDE_GLYPH) }),
+                    egui::StrokeKind::Middle,
+                );
+                for (icon, enabled, y, undo) in
+                    [(&icons::UNDO, info.can_undo, 430.5, true), (&icons::REDO, info.can_redo, 472.5, false)]
+                {
+                    let rect = at(5.0, y - shorter * 2.0 - (bar.top() - full_bar.top()), 40.0, 41.0);
+                    let tip = if undo { "Undo (default: Ctrl+Z)" } else { "Redo (default: Ctrl+Shift+Z, Ctrl+Y)" };
+                    let resp = ui.interact(rect, ui.scope_id().with(("side", undo)), Sense::click()).on_hover_text(tip);
+                    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                    let tapped = resp.clicked();
+                    if tapped && enabled {
+                        if undo {
+                            taps.undo = true;
+                        } else {
+                            taps.redo = true;
+                        }
+                    }
+                    // a 50 frame shown 36 across: undo and redo are frequent, so the state is
+                    // immediate
+                    let ink = if enabled { argb(pc::SIDE_GLYPH) } else { argb(pc::SIDE_GLYPH_DISABLED) };
+                    look.icon(ui, icon, rect.center(), 36.0, ink);
+                }
+            });
         if let Some((which, kept)) = self.panel {
             let y = if which == Slider::Size { SIZE_TRACK_TOP } else { opacity_top };
             let left = x(SLIDER_LEFT + pc::SLIDER_WIDTH + SLIDER_PANEL_GAP, SLIDER_PANEL_SIDE);
-            let min = bar.min + vec2(left, y - SLIDER_PANEL_RISE);
+            let min = bar.min + vec2(left, y + SLIDER_LABEL_HEIGHT - SLIDER_PANEL_RISE);
             let rect = Rect::from_min_size(min, vec2(SLIDER_PANEL_SIDE, SLIDER_PANEL_SIDE));
             self.changed |= slider_panel(&ctx, look, session, which, rect, info, backdrops);
             // kept up, it goes at the next press anywhere but on it and its slider
@@ -1110,6 +1216,7 @@ mod tests {
             BarButton::Layers,
             BarButton::Colour,
             BarButton::Brushes,
+            BarButton::Tools,
         ];
         for b in all {
             let tip = bar_button_tip(b);

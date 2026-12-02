@@ -746,10 +746,10 @@ impl Library {
     pub fn show_docked(
         &mut self,
         ctx: &egui::Context,
-        _look: &mut Look,
         session: &Arc<CanvasSession>,
         area: Rect,
         left_border: bool,
+        bucket_active: bool,
     ) {
         if std::mem::take(&mut self.stale) {
             self.previews.clear();
@@ -888,12 +888,27 @@ impl Library {
                 }
 
                 // Scrollable brush cards list
+                let list_top = if bucket_active {
+                    text(
+                        &painter,
+                        pos2(area.left() + 10.0, head.bottom() + 11.0),
+                        Align2::LEFT_CENTER,
+                        "For painting · Bucket Fill is active",
+                        11.0,
+                        Weight::Regular,
+                        argb(pc::BAR_TEXT),
+                    );
+                    head.bottom() + 22.0
+                } else {
+                    head.bottom()
+                };
                 let list_area =
-                    Rect::from_min_max(pos2(area.left(), head.bottom()), pos2(area.right(), area.bottom() - 2.0));
+                    Rect::from_min_max(pos2(area.left(), list_top), pos2(area.right(), area.bottom() - 2.0));
                 ui.scope_builder(UiBuilder::new().max_rect(list_area), |ui| {
+                    ui.set_clip_rect(list_area);
                     ScrollArea::vertical()
                         .id_salt(("dock brushes", if recent { usize::MAX } else { shown }))
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .max_height(list_area.height())
                         .show(ui, |ui| {
                             ui.add_space(6.0);
                             let listed: Vec<&BrushInfo> = if recent {
@@ -910,7 +925,8 @@ impl Library {
                                 let cell = outer.shrink2(vec2(8.0, 0.0));
                                 if ui.is_rect_visible(outer) {
                                     let key = (b.set, b.index);
-                                    let selected = key == (current.set, current.index);
+                                    let is_current = key == (current.set, current.index);
+                                    let selected = is_current && !bucket_active;
                                     let resp = ui
                                         .interact(cell, ui.scope_id().with(("dock brush", key)), Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -934,7 +950,7 @@ impl Library {
                                     }
                                     cell_painter.galley(name_at, galley, ink);
                                     if resp.clicked() {
-                                        brush_tapped = Some((key, selected));
+                                        brush_tapped = Some((key, is_current));
                                     }
                                 }
                                 ui.add_space(5.0);

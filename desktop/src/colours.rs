@@ -1316,14 +1316,14 @@ impl Colours {
         close_clicked
     }
 
-    /// Compact Colours picker inside the stacked right Studio Dock slot (`rect` ~240-320 px tall).
+    /// Colour tools in the Studio Dock, with recent swatches below the disc.
     pub fn draw_compact_slot(
         &mut self,
         ctx: &egui::Context,
         look: &mut Look,
         session: &CanvasSession,
-        drop: &mut ColourDrop,
         rect: Rect,
+        left_border: bool,
     ) {
         let dim = crate::panel::chrome_dim(ctx);
         let mut hex_row = Rect::NOTHING;
@@ -1338,8 +1338,9 @@ impl Colours {
                 ui.set_clip_rect(rect);
                 ui.allocate_exact_size(rect.size(), Sense::hover());
                 ui.painter().rect_filled(rect, 0.0, crate::look::receded(argb(panel::DOCK_FILL), dim));
+                let edge_x = if left_border { rect.left() } else { rect.right() };
                 ui.painter().line_segment(
-                    [pos2(rect.left(), rect.top()), pos2(rect.left(), rect.bottom())],
+                    [pos2(edge_x, rect.top()), pos2(edge_x, rect.bottom())],
                     egui::Stroke::new(1.0, argb(panel::DOCK_EDGE)),
                 );
                 ui.painter().line_segment(
@@ -1374,7 +1375,6 @@ impl Colours {
                 y += 30.0;
 
                 let avail_h = (rect.bottom() - y - 8.0).max(96.0);
-                let side = (rect.width() - 32.0).clamp(140.0, avail_h.min(244.0));
                 let rgb = to_hex(self.rgb());
 
                 match self.mode {
@@ -1382,6 +1382,8 @@ impl Colours {
                         self.palettes_view(ui, look, session, rect, y, avail_h);
                     }
                     Mode::Disc | Mode::Harmony => {
+                        let recent_y = rect.bottom() - 42.0;
+                        let side = (rect.width() - 32.0).min(208.0).min(recent_y - y - 6.0);
                         let picker = Rect::from_min_size(pos2(rect.center().x - side / 2.0, y), vec2(side, side));
                         if self.model_disc(ui, picker) {
                             self.send(session);
@@ -1412,6 +1414,19 @@ impl Colours {
                                 self.pickers.disc_triangle = !self.pickers.disc_triangle;
                                 self.toggled_disc_triangle = true;
                             }
+                        }
+                        if self.history.colours().is_empty() {
+                            text(
+                                ui.painter(),
+                                pos2(rect.center().x, recent_y + 18.0),
+                                Align2::CENTER_CENTER,
+                                "Recent colours appear as you paint",
+                                11.0,
+                                Weight::Regular,
+                                argb(pc::BAR_TEXT),
+                            );
+                        } else {
+                            self.history_strip(ui, session, rect, recent_y);
                         }
                     }
                     Mode::Classic => {
@@ -1493,7 +1508,6 @@ impl Colours {
                         }
                     }
                 }
-                let _ = drop;
             });
 
         if self.mode == Mode::Value

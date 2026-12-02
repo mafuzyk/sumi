@@ -26,20 +26,18 @@ pub const CHEVRON_GLYPH: Themed = Themed(0xFFBDB2B2, 0xFF645C54);
 /// Where the side bar is, for the panels to keep clear of: whether it shows, and on the right.
 #[derive(Clone, Copy, Default)]
 struct SideBarPlace {
-    shown: bool,
+    rect: Option<Rect>,
     right: bool,
 }
 
 /// The side bar shows (or not) on the right (or the left), for the panels placed this frame.
-pub fn side_bar_at(ctx: &egui::Context, shown: bool, right: bool) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("side bar place"), SideBarPlace { shown, right }));
+pub fn side_bar_at(ctx: &egui::Context, rect: Option<Rect>, right: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("side bar place"), SideBarPlace { rect, right }));
 }
 
 /// Where the side bar is this frame, if it shows.
 pub fn side_bar_shown_at(ctx: &egui::Context) -> Option<Rect> {
-    let side = ctx.data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place")))?;
-    let inset = crate::tool_rail::shown_at(ctx).map_or(0.0, |r| r.width() + 6.0);
-    side.shown.then(|| crate::chrome::side_bar_rect_inset(ctx.content_rect(), side.right, inset))
+    ctx.data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place")))?.rect
 }
 
 /// The Layers dock: how wide it is, and the narrowest window that shows it. Narrower windows keep
@@ -159,11 +157,11 @@ pub fn layers_dock_shown_at(ctx: &egui::Context) -> Option<Rect> {
 /// on whichever side it is.
 pub fn place(ctx: &egui::Context, width: f32, button_x: f32) -> (f32, f32) {
     let screen = ctx.content_rect();
-    let side = ctx
-        .data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place")))
-        .unwrap_or(SideBarPlace { shown: true, right: false });
+    let side = ctx.data(|d| d.get_temp::<SideBarPlace>(egui::Id::unique("side bar place"))).unwrap_or_default();
     let rail = crate::tool_rail::shown_at(ctx).map_or(0.0, |r| r.width() + 6.0);
-    let clear = rail + if side.shown { pc::SIDE_BAR_WIDTH + POPOVER_GAP } else { POPOVER_GAP };
+    let clear =
+        side.rect.map_or(rail, |r| if side.right { screen.right() - r.left() } else { r.right() - screen.left() })
+            + POPOVER_GAP;
     let (min_left, min_right) = if side.right { (POPOVER_GAP, clear) } else { (clear, POPOVER_GAP) };
     let tip = button_x + ARROW_SHIFT;
     let lo = screen.left() + min_left;
